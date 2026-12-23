@@ -39,6 +39,8 @@ pub linear struct SignalRClient {
     priv liveness: bsignalr_protocol.LivenessTracker
     priv pending_frames: Vec<TransportFrame>
     priv pending_frames_head: u64
+    priv encode_buf: std.bytes.Bytes
+    priv encode_payload_buf: std.bytes.Bytes
     priv last_disconnect_error: Option<Error>
 }
 
@@ -72,6 +74,8 @@ pub fn SignalRClient.new(config: ConnectionConfiguration) -> SignalRClient
         liveness: bsignalr_protocol.LivenessTracker.new(config.liveness, 0u64)
         pending_frames: []
         pending_frames_head: 0u64
+        encode_buf: std.bytes.Bytes.with_capacity(256u64)
+        encode_payload_buf: std.bytes.Bytes.with_capacity(256u64)
         last_disconnect_error: .None
     }
 }
@@ -827,6 +831,150 @@ priv fn default_invocation_headers(config: ConnectionConfiguration) -> Map<str, 
     hdrs
 }
 
+priv fn mp_push_str(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n <= 31u64 {
+        out.push_byte((0xa0u64 | n).to_u8())
+    } else if n <= 255u64 {
+        out.push_byte(0xd9u8)
+        out.push_byte(n.to_u8())
+    } else if n <= 65535u64 {
+        out.push_byte(0xdau8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(0xdbu8)
+        out.push_u32_be(n.to_u32())
+    }
+    out.push_bytes(raw)
+}
+
+priv fn mp_push_array_len(mut out: std.bytes.Bytes, n: u64) {
+    if n <= 15u64 {
+        out.push_byte((0x90u64 | n).to_u8())
+    } else if n <= 65535u64 {
+        out.push_byte(0xdcu8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(0xddu8)
+        out.push_u32_be(n.to_u32())
+    }
+}
+
+priv fn mp_push_varint(mut out: std.bytes.Bytes, value: u64) {
+    let v = value
+    loop {
+        let byte = (v & 0x7fu64).to_u8()
+        v = v >> 7u64
+        if v != 0u64 {
+            out.push_byte(byte | 0x80u8)
+        } else {
+            out.push_byte(byte)
+            break
+        }
+    }
+}
+
+priv fn encode_invocation_direct_into(
+    protocol: bsignalr_protocol.HubProtocolKind,
+    target: str,
+    invocation_id: Option<str>,
+    args: [bsignalr_protocol.Payload],
+    mut out: std.bytes.Bytes,
+    mut scratch: std.bytes.Bytes,
+) fails { Error } {
+    out.clear()
+    match protocol {
+        .Json => {
+            out.push_str("{\"type\":1")
+            if invocation_id is .Some(id) {
+                out.push_str(",\"invocationId\":")
+                std.json.push_str(mut out, id)
+            }
+            out.push_str(",\"target\":")
+            std.json.push_str(mut out, target)
+            out.push_str(",\"arguments\":[")
+            for i in 0u64..args.len() {
+                if i > 0u64 {
+                    out.push_byte(0x2cu8)
+                }
+                match args[i] {
+                    .Json { raw } => out.push_str(raw)
+                    .MessagePack { .. } => fail Error.serialization("cannot encode MessagePack payload as JSON")
+                }
+            }
+            out.push_str("]}\x1e")
+        }
+        .MessagePack => {
+            scratch.clear()
+            scratch.push_byte(0x96u8) // 6-element array
+            scratch.push_byte(0x01u8) // type = Invocation (1)
+            scratch.push_byte(0x80u8) // empty headers map {}
+            match invocation_id {
+                .Some(id) => mp_push_str(mut scratch, id)
+                .None => scratch.push_byte(0xc0u8) // nil
+            }
+            mp_push_str(mut scratch, target)
+            mp_push_array_len(mut scratch, args.len())
+            for i in 0u64..args.len() {
+                match args[i] {
+                    .MessagePack { bytes } => scratch.push_bytes(bytes.view_of())
+                    .Json { .. } => fail Error.serialization("cannot encode JSON payload as MessagePack")
+                }
+            }
+            scratch.push_byte(0x90u8) // empty streamIds []
+            mp_push_varint(mut out, scratch.len())
+            out.push_bytes(scratch.view_of())
+        }
+    }
+}
+
+priv fn try_send_live_ws_direct(
+    mut client: SignalRClient,
+    target: str,
+    invocation_id: Option<str>,
+    args: [bsignalr_protocol.Payload],
+) -> bool
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    if client.stateful_enabled || !client.config.invocation_headers.is_empty() {
+        return false
+    }
+    let is_live_ws = client.active_kind == .Some(.WebSockets) && client.transport is .LiveWs { .. }
+    if !is_live_ws {
+        return false
+    }
+    encode_invocation_direct_into(
+        client.config.protocol,
+        target,
+        invocation_id,
+        args,
+        mut client.encode_buf,
+        mut client.encode_payload_buf,
+    )?
+    let is_text = client.config.protocol == .Json
+    let current = std.mem.replace(mut client.transport, .None)
+    match move current {
+        .LiveWs { session } => {
+            let res: Result<(), Error> = try {
+                session.send_raw_bytes(is_text, client.encode_buf.view_of())?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            put_back_transport(mut client.transport, .LiveWs { session: move session })
+            match res {
+                .Ok(()) => true
+                .Err(e) => fail e
+            }
+        }
+        other => {
+            put_back_transport(mut client.transport, move other)
+            false
+        }
+    }
+}
+
 /// Sends a fire-and-forget hub invocation (no completion awaited).
 pub fn SignalRClient.send_raw(
     mut client: SignalRClient,
@@ -837,6 +985,9 @@ pub fn SignalRClient.send_raw(
     fails { Error } {
     if !(client.lifecycle.current_status() is .Connected) {
         fail Error.invalid_state("cannot send while not connected")
+    }
+    if try_send_live_ws_direct(mut client, target, .None, args)? {
+        return
     }
     let hdrs = default_invocation_headers(client.config)
     let frame = encode_invocation_frame(client.config.protocol, target, .None, args, [], hdrs)?
@@ -856,9 +1007,11 @@ pub fn SignalRClient.invoke_raw(
         fail Error.invalid_state("cannot invoke while not connected")
     }
     let inv_id = client.invocations.register_unary()
-    let hdrs = default_invocation_headers(client.config)
-    let frame = encode_invocation_frame(client.config.protocol, target, .Some(inv_id.clone()), args, [], hdrs)?
-    send_serialized(mut client, .Invocation, frame)?
+    if !try_send_live_ws_direct(mut client, target, .Some(inv_id.clone()), args)? {
+        let hdrs = default_invocation_headers(client.config)
+        let frame = encode_invocation_frame(client.config.protocol, target, .Some(inv_id.clone()), args, [], hdrs)?
+        send_serialized(mut client, .Invocation, frame)?
+    }
     let remaining_polls = 256u64
     loop {
         if client.invocations.take_completion(inv_id) is .Some(res) {
@@ -1288,6 +1441,8 @@ pub fn SignalRClient.close(move client: SignalRClient)
         liveness: _,
         pending_frames: _,
         pending_frames_head: _,
+        encode_buf: _,
+        encode_payload_buf: _,
         last_disconnect_error: _,
     } = move client
     close_active_transport(move transport)

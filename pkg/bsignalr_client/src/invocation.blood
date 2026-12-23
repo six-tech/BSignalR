@@ -37,6 +37,7 @@ priv fn empty_pending_entry(id: str, kind: PendingKind) -> PendingEntry {
 pub struct InvocationRegistry {
     priv index: std.SecureMap<str, u64>
     priv entries: Vec<PendingEntry>
+    priv free_slots: Vec<u64>
     priv next_id: u64
 }
 
@@ -48,6 +49,7 @@ pub fn InvocationRegistry.new() -> InvocationRegistry needs { std.sys.Random } f
     InvocationRegistry {
         index: map
         entries: []
+        free_slots: []
         next_id: 1u64
     }
 }
@@ -57,6 +59,7 @@ pub fn InvocationRegistry.with_key(key: std.crypto.SipKey) -> InvocationRegistry
     InvocationRegistry {
         index: std.SecureMap.with_key<str, u64>(key)
         entries: []
+        free_slots: []
         next_id: 1u64
     }
 }
@@ -64,8 +67,23 @@ pub fn InvocationRegistry.with_key(key: std.crypto.SipKey) -> InvocationRegistry
 priv fn register_kind(mut reg: InvocationRegistry, kind: PendingKind) -> str {
     let id = "${reg.next_id}"
     reg.next_id += 1u64
-    let slot = reg.entries.len()
-    reg.entries.push(empty_pending_entry(id, kind))
+    let slot: u64 = match (try reg.free_slots.pop()) {
+        .Ok(s) => {
+            reg.entries[s].invocation_id = id.clone()
+            reg.entries[s].kind = kind
+            reg.entries[s].completed = false
+            reg.entries[s].outcome = .None
+            reg.entries[s].error = .None
+            reg.entries[s].stream_items.clear()
+            reg.entries[s].active = true
+            s
+        }
+        .Err(_) => {
+            let s = reg.entries.len()
+            reg.entries.push(empty_pending_entry(id, kind))
+            s
+        }
+    }
     reg.index.insert(id.clone(), slot)
     id
 }
@@ -91,34 +109,6 @@ pub fn InvocationRegistry.pending_count(reg: InvocationRegistry) -> u64 {
     count
 }
 
-priv fn duplicate_pending(e: PendingEntry) -> PendingEntry {
-    let copied_items: Vec<bsignalr_protocol.Payload> = Vec.with_capacity(e.stream_items.len())
-    for i in 0u64..e.stream_items.len() {
-        copied_items.push(e.stream_items[i].duplicate())
-    }
-    let out_copy: Option<bsignalr_protocol.CompletionOutcome> = match e.outcome {
-        .Some(o) => .Some(o.duplicate())
-        .None => .None
-    }
-    let err_copy: Option<Error> = match e.error {
-        .Some(er) => .Some(er.duplicate())
-        .None => .None
-    }
-    PendingEntry {
-        invocation_id: e.invocation_id.clone()
-        kind: e.kind
-        completed: e.completed
-        outcome: out_copy
-        error: err_copy
-        stream_items: copied_items
-        active: e.active
-    }
-}
-
-priv fn replace_entry(mut entries: Vec<PendingEntry>, slot: u64, move entry: PendingEntry) {
-    let _ = try { entries.replace(slot, move entry)?; true } catch { std.NotFound { .. } => false }
-}
-
 /// Records an inbound `Completion` message. Returns `true` if the ID matched an active entry.
 pub fn InvocationRegistry.on_completion(
     mut reg: InvocationRegistry,
@@ -126,13 +116,11 @@ pub fn InvocationRegistry.on_completion(
     outcome: bsignalr_protocol.CompletionOutcome,
 ) -> bool {
     let .Some(slot) = reg.index.get_cloned_str(invocation_id) else { return false }
-    let entry = duplicate_pending(reg.entries[slot])
-    if !entry.active || entry.completed {
+    if !reg.entries[slot].active || reg.entries[slot].completed {
         return false
     }
-    entry.completed = true
-    entry.outcome = .Some(outcome.duplicate())
-    replace_entry(mut reg.entries, slot, move entry)
+    reg.entries[slot].completed = true
+    reg.entries[slot].outcome = .Some(outcome.duplicate())
     true
 }
 
@@ -143,23 +131,19 @@ pub fn InvocationRegistry.on_stream_item(
     item: bsignalr_protocol.Payload,
 ) -> bool {
     let .Some(slot) = reg.index.get_cloned_str(invocation_id) else { return false }
-    let entry = duplicate_pending(reg.entries[slot])
-    if !entry.active || entry.completed {
+    if !reg.entries[slot].active || reg.entries[slot].completed {
         return false
     }
-    entry.stream_items.push(item.duplicate())
-    replace_entry(mut reg.entries, slot, move entry)
+    reg.entries[slot].stream_items.push(item.duplicate())
     true
 }
 
 /// Fails all active pending invocations and streams with `err` (on transport drop or close).
 pub fn InvocationRegistry.fail_all(mut reg: InvocationRegistry, err: Error) {
     for i in 0u64..reg.entries.len() {
-        let entry = duplicate_pending(reg.entries[i])
-        if entry.active && !entry.completed {
-            entry.completed = true
-            entry.error = .Some(err.duplicate())
-            replace_entry(mut reg.entries, i, move entry)
+        if reg.entries[i].active && !reg.entries[i].completed {
+            reg.entries[i].completed = true
+            reg.entries[i].error = .Some(err.duplicate())
         }
     }
 }
@@ -167,10 +151,8 @@ pub fn InvocationRegistry.fail_all(mut reg: InvocationRegistry, err: Error) {
 /// Cancels and deactivates a pending invocation or stream.
 pub fn InvocationRegistry.cancel(mut reg: InvocationRegistry, invocation_id: str) {
     let .Some(slot) = reg.index.get_cloned_str(invocation_id) else { return }
-    let entry = duplicate_pending(reg.entries[slot])
-    entry.active = false
-    entry.completed = true
-    replace_entry(mut reg.entries, slot, move entry)
+    reg.entries[slot].active = false
+    reg.entries[slot].completed = true
 }
 
 /// Returns and retires a completed unary invocation's outcome or transport error, if ready.
@@ -179,20 +161,22 @@ pub fn InvocationRegistry.take_completion(
     invocation_id: str,
 ) -> Option<Result<bsignalr_protocol.CompletionOutcome, Error>> {
     let .Some(slot) = reg.index.get_cloned_str(invocation_id) else { return .None }
-    let entry = duplicate_pending(reg.entries[slot])
-    if !entry.active || !entry.completed {
+    if !reg.entries[slot].active || !reg.entries[slot].completed {
         return .None
     }
-    let result: Result<bsignalr_protocol.CompletionOutcome, Error> = match entry.error {
-        .Some(e) => .Err(e.duplicate())
-        .None => match entry.outcome {
-            .Some(o) => .Ok(o.duplicate())
+    let err_opt = std.mem.replace(mut reg.entries[slot].error, .None)
+    let out_opt = std.mem.replace(mut reg.entries[slot].outcome, .None)
+    let result: Result<bsignalr_protocol.CompletionOutcome, Error> = match move err_opt {
+        .Some(e) => .Err(move e)
+        .None => match move out_opt {
+            .Some(o) => .Ok(move o)
             .None => .Ok(.Void)
         }
     }
-    entry.active = false
-    replace_entry(mut reg.entries, slot, move entry)
-    .Some(result)
+    reg.entries[slot].active = false
+    let _ = reg.index.remove(invocation_id)
+    reg.free_slots.push(slot)
+    .Some(move result)
 }
 
 /// Drains buffered items for `stream_id` in arrival order.
@@ -201,11 +185,7 @@ pub fn InvocationRegistry.drain_stream_items(
     stream_id: str,
 ) -> Vec<bsignalr_protocol.Payload> {
     let .Some(slot) = reg.index.get_cloned_str(stream_id) else { return [] }
-    let entry = duplicate_pending(reg.entries[slot])
-    let items = entry.stream_items
-    entry.stream_items = []
-    replace_entry(mut reg.entries, slot, move entry)
-    items
+    std.mem.replace(mut reg.entries[slot].stream_items, [])
 }
 
 /// Checks whether a stream has finished and returns its terminal error (if any).

@@ -670,6 +670,40 @@ priv fn ws_apply_cmd(
     }
 }
 
+/// Encodes one already-framed SignalR payload (`is_text`: UTF-8 JSON, else binary MessagePack)
+/// directly into `s`'s scratch buffer and flushes to the socket with zero intermediate allocations.
+pub fn WsSession.send_raw_bytes(mut s: WsSession, is_text: bool, data: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { Error } {
+    if s.closed {
+        fail Error.closed_locally()
+    }
+    let mask = ws_next_mask(mut s.mask_pool, mut s.mask_pos)?
+    let fast_direct = !s.client.has_tx() && !s.client.has_pending_reply() && s.client.phase() is http.WsPhase.Open
+    let new_ww: bool = if fast_direct {
+        s.tx_scratch.clear()
+        let opcode = if is_text { http.WS_OPCODE_TEXT } else { http.WS_OPCODE_BINARY }
+        http.ws_encode_frame_into(mut s.tx_scratch, true, opcode, data, .Some(mask))
+        ws_send_scratch_now(s.fd, mut s.client, s.tx_scratch)?
+    } else {
+        if is_text {
+            let text = try { std.text.from_utf8_slice(data)? } catch {
+                std.Malformed { .. } => fail Error.protocol("non-UTF-8 text frame")
+            }
+            try { s.client.send_text(text, mask)? } catch {
+                err => fail Error.transport_failure(.Some(.WebSockets), "send_text failed: $err")
+            }
+        } else {
+            try { s.client.send_binary(data, mask)? } catch {
+                err => fail Error.transport_failure(.Some(.WebSockets), "send_binary failed: $err")
+            }
+        }
+        ws_flush_tx(s.fd, mut s.client, mut s.tx_scratch, mut s.mask_pool, mut s.mask_pos)?
+    }
+    s.liveness.on_sent(ws_now_ms())
+    ws_rearm_io_if_changed(mut s.slot, s.fd, mut s.io_src, mut s.want_write, new_ww)?
+}
+
 /// Sends one `TransportFrame` immediately through the sans-I/O `WsClient` and flushes to socket.
 pub fn WsSession.send(mut s: WsSession, frame: TransportFrame)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random }
