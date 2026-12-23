@@ -1,7 +1,7 @@
 /// BSignalR client example 05 client: dynamic AccessTokenProvider, Basic auth, headers, and skip_negotiation.
 Package {
     name: "ex_client_05_client"
-    version: "1.2.0"
+    version: "1.2.1"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "bsignalr_protocol" }

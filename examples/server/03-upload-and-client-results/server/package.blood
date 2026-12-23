@@ -1,7 +1,7 @@
 /// BSignalR example server 03: client upload streaming and server-to-client results.
 Package {
     name: "ex_server_03_server"
-    version: "1.2.0"
+    version: "1.2.1"
     entry: "ex_server_03_server.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

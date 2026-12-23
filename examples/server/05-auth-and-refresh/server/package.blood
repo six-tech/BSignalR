@@ -1,7 +1,7 @@
 /// BSignalR example server 05: Bearer auth, AuthorizePolicy, POST /refresh, and Clients.User.
 Package {
     name: "ex_server_05_server"
-    version: "1.2.0"
+    version: "1.2.1"
     entry: "ex_server_05_server.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

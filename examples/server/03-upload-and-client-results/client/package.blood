@@ -1,7 +1,7 @@
 /// BSignalR example client 03: upload streaming and ClientResult worker dashboard.
 Package {
     name: "ex_server_03_client"
-    version: "1.2.0"
+    version: "1.2.1"
     entry: "ex_server_03_client.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

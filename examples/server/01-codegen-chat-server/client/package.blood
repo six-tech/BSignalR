@@ -1,7 +1,7 @@
 /// BSignalR example client 01: bsignalr_gen typed client and live room chat dashboard.
 Package {
     name: "ex_server_01_client"
-    version: "1.2.0"
+    version: "1.2.1"
     entry: "ex_server_01_client.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
