@@ -1,0 +1,242 @@
+namespace ex_server_02_client
+
+priv struct DashboardState {
+    pub html: str
+    pub status_json: str
+}
+
+priv fn json_quote(s: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str(mut buf, s)
+    buf.to_str() ?? "\"\""
+}
+
+priv fn parse_flag_or_env(args: [str], flag: str, env_name: str, fallback: str) -> str needs { std.sys.Env } {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    match std.sys.Env.var(env_name) {
+        .Some(v) => if v.trim().is_empty() { fallback.clone() } else { v.trim().clone() }
+        .None => fallback.clone()
+    }
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0u64..args.len() {
+        if args[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_u16_or(raw: str, fallback: u16) -> u16 {
+    let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+    if parsed is .Some(v) && v <= 65535u64 { v.to_u16() } else { fallback }
+}
+
+priv fn mp_str(s: str) -> bsignalr_protocol.Payload {
+    let raw: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(raw.len() + 5u64)
+    if raw.len() <= 31u64 {
+        out.push((0xa0u64 + raw.len()).to_u8())
+    } else if raw.len() <= 255u64 {
+        out.push(0xd9u8)
+        out.push(raw.len().to_u8())
+    } else {
+        out.push(0xdau8)
+        out.push((raw.len() >> 8).to_u8())
+        out.push((raw.len() & 0xffu64).to_u8())
+    }
+    for i in 0u64..raw.len() {
+        out.push(raw[i])
+    }
+    bsignalr_protocol.Payload.msgpack(out)
+}
+
+priv fn make_cfg(base_url: str, protocol: bsignalr_protocol.HubProtocolKind) -> bsignalr_client.ConnectionConfiguration fails { bsignalr_client.Error } {
+    let trimmed = if base_url.ends_with("/") { base_url[0u64..base_url.len() - 1u64].clone() } else { base_url.clone() }
+    let cfg = bsignalr_client.ConnectionConfiguration.from_url("$trimmed/hubs/ticker")?
+    cfg.with_allow_private_ips(true)
+    cfg.with_protocol(protocol)
+    cfg.with_transports(bsignalr_protocol.Transports.web_sockets())
+    cfg.with_connect_timeout_ms(5_000u64)
+    cfg.with_handshake_timeout_ms(5_000u64)
+    cfg
+}
+
+priv fn wait_for_tick(
+    mut client: bsignalr_client.SignalRClient,
+    max_polls: u64,
+) -> bool
+    needs { bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    let i: u64 = 0u64
+    while i < max_polls {
+        while client.take_event() is .Some(ev) {
+            if ev is .Invocation { target, .. } {
+                if bsignalr_protocol.eq_ignore_case(target, "MarketTick") {
+                    return true
+                }
+            }
+        }
+        let _ = client.poll_once(250u64)?
+        i += 1u64
+    }
+    false
+}
+
+priv fn run_smoke(base_url: str) -> Result<str, str>
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let res = try {
+        let json_client = bsignalr_client.SignalRClient.new(make_cfg(base_url, .Json)?)?
+        defer bsignalr_client.SignalRClient.close(move json_client)
+        let mp_client = bsignalr_client.SignalRClient.new(make_cfg(base_url, .MessagePack)?)?
+        defer bsignalr_client.SignalRClient.close(move mp_client)
+
+        json_client.start_live()?
+        mp_client.start_live()?
+
+        // JSON quote + stats.
+        let quote_raw = json_client.invoke_raw("GetQuote", [bsignalr_protocol.Payload.from_json("AAPL")], 3_000u64)?
+        let quote_ok = match quote_raw {
+            .Value { value } => (value.as_raw_json() ?? "").contains("AAPL")
+            _ => false
+        }
+        if !quote_ok {
+            fail bsignalr_client.Error.invalid_state("JSON GetQuote(AAPL) failed")
+        }
+
+        let stats_raw = json_client.invoke_raw("GetStats", [], 3_000u64)?
+        let stats_ok = match stats_raw {
+            .Value { value } => (value.as_raw_json() ?? "").contains("messagepack")
+            _ => false
+        }
+        if !stats_ok {
+            fail bsignalr_client.Error.invalid_state("JSON GetStats() missing protocols")
+        }
+
+        // MessagePack quote.
+        let mp_quote_raw = mp_client.invoke_raw("GetQuote", [mp_str("NVDA")], 3_000u64)?
+        let mp_ok = match mp_quote_raw {
+            .Value { value } => (value.as_raw_msgpack() ?? []).len() > 0u64
+            _ => false
+        }
+        if !mp_ok {
+            fail bsignalr_client.Error.invalid_state("MessagePack GetQuote(NVDA) failed")
+        }
+
+        // ServerStream consumption + early CancelInvocation.
+        let stream = json_client.start_server_stream("StreamQuotes", [
+            bsignalr_protocol.Payload.from_json("NVDA"),
+            bsignalr_protocol.Payload.from_json(5i64),
+        ])?
+        let stream_items: u64 = 0u64
+        let attempts: u64 = 0u64
+        while stream_items < 2u64 && attempts < 16u64 {
+            json_client.advance_stream(mut stream, 300u64)?
+            while stream.next_payload()? is .Some(_) {
+                stream_items += 1u64
+            }
+            attempts += 1u64
+        }
+        if stream_items < 2u64 {
+            fail bsignalr_client.Error.invalid_state("expected >=2 ServerStream items, got $stream_items")
+        }
+        json_client.cancel_stream(mut stream)?
+
+        // TriggerMarketShock broadcasts MarketTick to BOTH JSON and MessagePack subscribers.
+        let _ = json_client.invoke_raw("TriggerMarketShock", [
+            bsignalr_protocol.Payload.from_json("BTC"),
+            bsignalr_protocol.Payload.from_json(500i64),
+        ], 3_000u64)?
+        let json_tick = wait_for_tick(mut json_client, 16u64)?
+        let mp_tick = wait_for_tick(mut mp_client, 16u64)?
+        if !json_tick || !mp_tick {
+            fail bsignalr_client.Error.invalid_state("MarketTick missing (json=$json_tick, msgpack=$mp_tick)")
+        }
+
+        json_client.disconnect()
+        mp_client.disconnect()
+        "{\"ok\":true,\"example\":\"02-builder-stock-ticker\",\"jsonQuoteOk\":true,\"msgpackQuoteOk\":true,\"streamItemsRead\":$stream_items,\"streamCancelled\":true,\"jsonMarketTick\":true,\"msgpackMarketTick\":true}"
+    }
+    match res {
+        .Ok(json) => .Ok(json)
+        .Err(err) => .Err(err.message)
+    }
+}
+
+priv fn on_dashboard_http(
+    mut state: DashboardState,
+    move req: bsignalr_server_http.DispatchRequest,
+) -> Option<bsignalr_server_http.DispatchResponse> {
+    if !bsignalr_server.eq_ignore_ascii_case(req.method, "GET") {
+        return .None
+    }
+    if req.path == "/" || req.path == "/index.html" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "text/html; charset=utf-8", state.html))
+    }
+    if req.path == "/api/status" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", state.status_json))
+    }
+    .None
+}
+
+priv fn serve_dashboard(client_port: u16, html: str, status_json: str)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let routes: Vec<bsignalr_server_http.SignalRRoute> = Vec.new_linear<bsignalr_server_http.SignalRRoute>()
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind_routes(http.LOOPBACK, client_port, move routes, .Some("/health"), 500u64, .Some(25u64))?
+    let bound_port = srv.port()
+    handle.release()
+    let listen = std.bytes.of_str("LISTENING http://127.0.0.1:$bound_port\n")
+    std.sys.Stdio.write_out(listen.view_of()) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("warning: stdout write failed: $kind")
+    }
+    srv.run_with_http(DashboardState { html: html.clone(), status_json: status_json.clone() }, on_dashboard_http)?
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        bsignalr_client.NoTokenProvider,
+        bsignalr_client.NoopClientHandler,
+        bsignalr_client.NoopClientTransport,
+    } {
+        let args = std.os.args()
+        let smoke = has_flag(args.view_of(), "--smoke")
+        let base_url = parse_flag_or_env(args.view_of(), "--url", "SIGNALR_URL", "http://127.0.0.1:5052")
+        let status_json = match run_smoke(base_url) {
+            .Ok(summary) => summary
+            .Err(err_msg) => {
+                let q = json_quote(err_msg)
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error\":$q}")
+                if smoke {
+                    return 1u8
+                }
+                "{\"ok\":false,\"example\":\"02-builder-stock-ticker\",\"error\":$q}"
+            }
+        }
+        let line = std.bytes.of_str("$status_json\n")
+        std.sys.Stdio.write_out(line.view_of()) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        if smoke {
+            return 0u8
+        }
+        let client_port = parse_u16_or(parse_flag_or_env(args.view_of(), "--port", "CLIENT_PORT", "0"), 0u16)
+        let web_root = parse_flag_or_env(args.view_of(), "--web-root", "WEB_ROOT", "web")
+        let html_path = std.path.join(web_root, "index.html")
+        let html = (try std.sys.Fs.read_text(html_path)).ok() ?? "<html><body><h1>02-builder-stock-ticker</h1><pre>$status_json</pre></body></html>"
+        serve_dashboard(client_port, html, status_json) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        0u8
+    }
+}

@@ -1,0 +1,231 @@
+namespace ex_server_03_client
+
+@derive(std.Json, Eq, Show)
+priv struct WorkerAck {
+    pub batch_id: str
+    pub accepted: bool
+    pub worker: str
+}
+
+priv layer WorkerHandler: bsignalr_client.ClientHandler {
+    fn on_invoke(target: str, args: [bsignalr_protocol.Payload]) -> Option<bsignalr_protocol.Payload> fails { bsignalr_protocol.ProtocolError } {
+        if bsignalr_protocol.eq_ignore_case(target, "ConfirmBatch") && args.len() == 1u64 {
+            let batch_id = args[0].decode_json<str>()?
+            let ack = WorkerAck {
+                batch_id
+                accepted: true
+                worker: "blood-edge-01"
+            }
+            return .Some(bsignalr_protocol.Payload.from_json(ack))
+        }
+        .None
+    }
+}
+
+priv struct DashboardState {
+    pub html: str
+    pub status_json: str
+}
+
+priv fn json_quote(s: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str(mut buf, s)
+    buf.to_str() ?? "\"\""
+}
+
+priv fn parse_flag_or_env(args: [str], flag: str, env_name: str, fallback: str) -> str needs { std.sys.Env } {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    match std.sys.Env.var(env_name) {
+        .Some(v) => if v.trim().is_empty() { fallback.clone() } else { v.trim().clone() }
+        .None => fallback.clone()
+    }
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0u64..args.len() {
+        if args[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_u16_or(raw: str, fallback: u16) -> u16 {
+    let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+    if parsed is .Some(v) && v <= 65535u64 { v.to_u16() } else { fallback }
+}
+
+priv fn raw_http_request(host: str, port: u16, method: str, path: str) -> str needs { std.sys.Net } fails { bsignalr_client.Error } {
+    let fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+    } catch {
+        err => fail bsignalr_client.Error.transport_failure(.None, "HTTP connect failed: ${err.kind}")
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let req = "$method $path HTTP/1.1\r\nHost: $host:$port\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    let rb: [u8] = req
+    let _ = try { std.sys.Net.send(fd, rb)? } catch {
+        err => fail bsignalr_client.Error.transport_failure(.None, "HTTP send failed: ${err.kind}")
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Net.recv_upto(fd, mut out, 8192u64)? } catch {
+            err => fail bsignalr_client.Error.transport_failure(.None, "HTTP recv failed: ${err.kind}")
+        }
+        if n == 0u64 { break }
+    }
+    let full = try { std.bytes.to_str(out.view_of())? } catch {
+        std.Malformed { .. } => fail bsignalr_client.Error.protocol("invalid UTF-8 HTTP response")
+    }
+    match (try full.find("\r\n\r\n")) {
+        .Ok(idx) => full[idx + 4u64..full.len()].clone()
+        .Err(_) => full
+    }
+}
+
+priv fn run_smoke(base_url: str) -> Result<str, str>
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let res = try {
+        let trimmed = if base_url.ends_with("/") { base_url[0u64..base_url.len() - 1u64].clone() } else { base_url.clone() }
+        let cfg = bsignalr_client.ConnectionConfiguration.from_url("$trimmed/hubs/telemetry")?
+        cfg.with_allow_private_ips(true)
+        cfg.with_transports(bsignalr_protocol.Transports.web_sockets())
+        cfg.with_connect_timeout_ms(5_000u64)
+        cfg.with_handshake_timeout_ms(5_000u64)
+        let host = cfg.domain.clone()
+        let port = cfg.port ?? 5053u16
+
+        let client = bsignalr_client.SignalRClient.new(cfg)?
+        defer bsignalr_client.SignalRClient.close(move client)
+        client.start_live()?
+
+        // 1. Pure client-to-server upload stream (IngestReadings).
+        let cid = client.invoke_json<str>("WhoAmI", [], 3_000u64)?
+        let w1 = client.start_upload_stream("IngestReadings", [])?
+        client.send_upload_item(mut w1, bsignalr_protocol.Payload.from_json(10i64))?
+        client.send_upload_item(mut w1, bsignalr_protocol.Payload.from_json(20i64))?
+        client.send_upload_item(mut w1, bsignalr_protocol.Payload.from_json(30i64))?
+        client.send_upload_item(mut w1, bsignalr_protocol.Payload.from_json(40i64))?
+        client.complete_upload_stream(mut w1)?
+
+        // 2. Mixed positional arg + upload stream (UploadChunks).
+        let w2 = client.start_upload_stream("UploadChunks", [bsignalr_protocol.Payload.from_json("sensor.log")])?
+        client.send_upload_item(mut w2, bsignalr_protocol.Payload.from_json("alpha"))?
+        client.send_upload_item(mut w2, bsignalr_protocol.Payload.from_json("beta"))?
+        client.send_upload_item(mut w2, bsignalr_protocol.Payload.from_json("gamma"))?
+        client.complete_upload_stream(mut w2)?
+
+        // 3. Server-initiated ClientResult RPC (ConfirmBatch -> WorkerHandler -> WorkerAck).
+        let tok = client.connection_token() ?? ""
+        let trigger_body = raw_http_request(host, port, "POST", "/api/confirm-batch?connectionToken=$tok&batchId=batch-42")?
+        let inv_id = try {
+            let c = std.json.Cursor.new(trigger_body)
+            let f = c.field("invocationId")?
+            f.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail bsignalr_client.Error.protocol("missing invocationId in $trigger_body")
+        }
+
+        // Pump frames so ClientHandler answers ConfirmBatch with WorkerAck.
+        let ack_json = ""
+        let attempt: u64 = 0u64
+        while attempt < 20u64 {
+            let _ = client.poll_once(200u64)?
+            let res_body = raw_http_request(host, port, "GET", "/api/result?invocationId=$inv_id")?
+            if res_body.contains("\"ready\":true") {
+                ack_json = res_body
+                break
+            }
+            attempt += 1u64
+        }
+        if !ack_json.contains("\"accepted\":true") || !ack_json.contains("batch-42") {
+            fail bsignalr_client.Error.invalid_state("unexpected client result: $ack_json")
+        }
+
+        client.disconnect()
+        let q_cid = json_quote(cid)
+        let q_inv = json_quote(inv_id)
+        "{\"ok\":true,\"example\":\"03-upload-and-client-results\",\"connectionId\":$q_cid,\"ingestUploaded\":4,\"chunksUploaded\":3,\"clientResultInvocationId\":$q_inv,\"clientResultAccepted\":true}"
+    }
+    match res {
+        .Ok(json) => .Ok(json)
+        .Err(err) => .Err(err.message)
+    }
+}
+
+priv fn on_dashboard_http(
+    mut state: DashboardState,
+    move req: bsignalr_server_http.DispatchRequest,
+) -> Option<bsignalr_server_http.DispatchResponse> {
+    if !bsignalr_server.eq_ignore_ascii_case(req.method, "GET") {
+        return .None
+    }
+    if req.path == "/" || req.path == "/index.html" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "text/html; charset=utf-8", state.html))
+    }
+    if req.path == "/api/status" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", state.status_json))
+    }
+    .None
+}
+
+priv fn serve_dashboard(client_port: u16, html: str, status_json: str)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let routes: Vec<bsignalr_server_http.SignalRRoute> = Vec.new_linear<bsignalr_server_http.SignalRRoute>()
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind_routes(http.LOOPBACK, client_port, move routes, .Some("/health"), 500u64, .Some(25u64))?
+    let bound_port = srv.port()
+    handle.release()
+    let listen = std.bytes.of_str("LISTENING http://127.0.0.1:$bound_port\n")
+    std.sys.Stdio.write_out(listen.view_of()) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("warning: stdout write failed: $kind")
+    }
+    srv.run_with_http(DashboardState { html: html.clone(), status_json: status_json.clone() }, on_dashboard_http)?
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        bsignalr_client.NoTokenProvider,
+        bsignalr_client.NoopClientTransport,
+        WorkerHandler,
+    } {
+        let args = std.os.args()
+        let smoke = has_flag(args.view_of(), "--smoke")
+        let base_url = parse_flag_or_env(args.view_of(), "--url", "SIGNALR_URL", "http://127.0.0.1:5053")
+        let status_json = match run_smoke(base_url) {
+            .Ok(summary) => summary
+            .Err(err_msg) => {
+                let q = json_quote(err_msg)
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error\":$q}")
+                if smoke {
+                    return 1u8
+                }
+                "{\"ok\":false,\"example\":\"03-upload-and-client-results\",\"error\":$q}"
+            }
+        }
+        let line = std.bytes.of_str("$status_json\n")
+        std.sys.Stdio.write_out(line.view_of()) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        if smoke {
+            return 0u8
+        }
+        let client_port = parse_u16_or(parse_flag_or_env(args.view_of(), "--port", "CLIENT_PORT", "0"), 0u16)
+        let web_root = parse_flag_or_env(args.view_of(), "--web-root", "WEB_ROOT", "web")
+        let html_path = std.path.join(web_root, "index.html")
+        let html = (try std.sys.Fs.read_text(html_path)).ok() ?? "<html><body><h1>03-upload-and-client-results</h1><pre>$status_json</pre></body></html>"
+        serve_dashboard(client_port, html, status_json) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        0u8
+    }
+}

@@ -1,0 +1,155 @@
+namespace ex_server_06_server
+
+priv linear struct TransportServerState {
+    pub manager: bsignalr_server_http.HttpConnectionManager
+    pub info_hits: u64
+}
+
+priv fn release_state(move state: TransportServerState) {
+    let TransportServerState { manager, .. } = move state
+    manager.release()
+}
+
+priv fn echo_method(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.is_empty() {
+        return .Ok(.Some(.from_str("")))
+    }
+    .Ok(.Some(args[0].duplicate()))
+}
+
+priv fn ping_info_method(
+    mut ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let cid = ctx.context.connection_id()
+    let json = "{\"connectionId\":\"$cid\",\"httpVersion\":\"HTTP/1.1\",\"tls\":false,\"http2Rfc8441\":false}"
+    .Ok(.Some(bsignalr_server.EncodedArg.from_raw_json(json)))
+}
+
+priv fn broadcast_message_method(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 2u64 {
+        return .Err(.InvalidArguments { message: "BroadcastMessage expects (sender, text)" })
+    }
+    let sender = try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    let text = try { bsignalr_server.EncodedArg.decode<str>(args[1])? } catch { e => return .Err(e) }
+    ctx.send_to(.All, "ReceiveBroadcast", [
+        bsignalr_server.EncodedArg.from_str(sender),
+        bsignalr_server.EncodedArg.from_str(text),
+    ])
+    .Ok(.Some(bsignalr_server.EncodedArg.from_str("broadcast")))
+}
+
+priv fn on_http(
+    mut state: TransportServerState,
+    move req: bsignalr_server_http.DispatchRequest,
+) -> Option<bsignalr_server_http.DispatchResponse> {
+    if !bsignalr_server.eq_ignore_ascii_case(req.method, "GET") {
+        return .None
+    }
+    if req.path == "/" {
+        let body = "{\"service\":\"ex_server_06_server\",\"hub\":\"/hubs/transport\",\"httpVersion\":\"HTTP/1.1\",\"tls\":false,\"http2Rfc8441\":false,\"statefulReconnect\":true}"
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", body))
+    }
+    if req.path == "/api/info" {
+        state.info_hits += 1u64
+        let metrics = state.manager.metrics()
+        let body = "{\"httpVersion\":\"HTTP/1.1\",\"tls\":false,\"tlsNote\":\"pkg/tls is pre-alpha and unaudited\",\"http2Rfc8441\":false,\"transports\":[\"WebSockets\",\"ServerSentEvents\",\"LongPolling\"],\"protocols\":[\"json\",\"messagepack\"],\"statefulReconnect\":true,\"activeConnections\":${metrics.current_connections},\"totalStarted\":${metrics.total_started},\"totalStopped\":${metrics.total_stopped},\"infoHits\":${state.info_hits}}"
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", body))
+    }
+    .None
+}
+
+priv fn parse_port(args: [str]) -> u16 needs { std.sys.Env } {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--port" && i + 1u64 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            if parsed is .Some(v) && v <= 65535u64 {
+                return v.to_u16()
+            }
+        }
+        i += 1u64
+    }
+    match std.sys.Env.var("PORT") {
+        .Some(raw) => {
+            let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+            if parsed is .Some(v) && v <= 65535u64 { v.to_u16() } else { 0u16 }
+        }
+        .None => 0u16
+    }
+}
+
+priv fn build_descriptor(sip_key: std.crypto.SipKey) -> bsignalr_server.HubDescriptor fails { bsignalr_server.ServerError } {
+    let builder = bsignalr_server.HubBuilder.with_sip_key("TransportWorkbenchHub", sip_key)
+    builder.method("Echo", echo_method)?
+    builder.method("PingInfo", ping_info_method)?
+    builder.method("BroadcastMessage", broadcast_message_method)?
+    builder.build()
+}
+
+priv fn run_server(port: u16) -> u8
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, bsignalr_server.ServerError } {
+    let manager = bsignalr_server_http.HttpConnectionManager.new(bsignalr_server_http.ConnectionOptions.new())?
+    let sip_key = manager.sip_key()
+    let desc = build_descriptor(sip_key) catch {
+        err => {
+            manager.release()
+            fail err
+        }
+    }
+    let opts = bsignalr_server_http.HttpConnectionDispatcherOptions.new()
+    opts.allow_stateful_reconnects = true
+    let host = bsignalr_server_http.LiveHubHost.with_sip_key(
+        move desc,
+        bsignalr_server.HubOptions.new(),
+        bsignalr_server.ServiceProvider.with_sip_key(sip_key),
+        sip_key,
+    )
+    let route = bsignalr_server_http.SignalRRoute.new(
+        "/hubs/transport",
+        opts,
+        bsignalr_server_http.LiveFrameHandler.hub(move host),
+        manager.share(),
+    )
+    let routes: Vec<bsignalr_server_http.SignalRRoute> = Vec.new_linear<bsignalr_server_http.SignalRRoute>()
+    routes.push(move route)
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind_routes(http.LOOPBACK, port, move routes, .Some("/health"), 500u64, .Some(25u64)) catch {
+        err => {
+            manager.release()
+            fail err
+        }
+    }
+    let bound_port = srv.port()
+    handle.release()
+    let line = std.bytes.of_str("LISTENING http://127.0.0.1:$bound_port\n")
+    std.sys.Stdio.write_out(line.view_of()) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("warning: stdout write failed: $kind")
+    }
+    let state = TransportServerState { manager, info_hits: 0u64 }
+    srv.run_with_http_linear(move state, on_http, release_state)?
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let port = parse_port(args.view_of())
+        run_server(port) catch {
+            std.sys.IoError { .. } => 1u8
+            err => {
+                std.sys.Stdio.eprintln("error: ${bsignalr_server.server_error_message(err)}")
+                1u8
+            }
+        }
+    }
+}

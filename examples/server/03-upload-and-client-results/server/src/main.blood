@@ -1,0 +1,254 @@
+namespace ex_server_03_server
+
+@derive(Copy, std.Json, Eq, Show)
+priv struct IngestReport {
+    pub count: u64
+    pub sum: i64
+    pub avg: i64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct UploadSummary {
+    pub file_name: str
+    pub chunks: u64
+    pub total_bytes: u64
+    pub checksum: u64
+}
+
+priv linear struct TelemetryServerState {
+    pub host: bsignalr_server_http.LiveHubHost
+    pub manager: bsignalr_server_http.HttpConnectionManager
+    pub invocations: u64
+}
+
+priv fn release_server_state(move state: TelemetryServerState) {
+    let TelemetryServerState { host, manager, .. } = move state
+    host.release()
+    manager.release()
+}
+
+priv fn who_am_i_method(
+    mut ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    .Ok(.Some(bsignalr_server.EncodedArg.from_str(ctx.context.connection_id())))
+}
+
+priv fn ingest_readings_method(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if streams.is_empty() {
+        return .Err(.InvalidArguments { message: "IngestReadings expects 1 upload stream" })
+    }
+    let rx = std.mem.replace(mut streams[0], bsignalr_server.ClientStreamReceiver.new(""))
+    let entries = rx.drain_all()
+    let count: u64 = 0u64
+    let sum: i64 = 0i64
+    for i in 0u64..entries.len() {
+        if entries[i] is .Item { payload } {
+            let v = payload.decode_json<i64>() ?? 0i64
+            sum += v
+            count += 1u64
+        }
+    }
+    let avg: i64 = if count == 0u64 { 0i64 } else { sum / count.to_i64() }
+    let report = IngestReport { count, sum, avg }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(report)))
+}
+
+priv fn upload_chunks_method(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 1u64 || streams.is_empty() {
+        return .Err(.InvalidArguments { message: "UploadChunks expects (fileName, stream)" })
+    }
+    let file_name = try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    let rx = std.mem.replace(mut streams[0], bsignalr_server.ClientStreamReceiver.new(""))
+    let entries = rx.drain_all()
+    let chunks: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let checksum: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if entries[i] is .Item { payload } {
+            let line = payload.decode_json<str>() ?? ""
+            let raw: [u8] = line
+            chunks += 1u64
+            total_bytes += raw.len()
+            for j in 0u64..raw.len() {
+                checksum = (checksum + raw[j].to_u64()) % 65521u64
+            }
+        }
+    }
+    let summary = UploadSummary { file_name, chunks, total_bytes, checksum }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(summary)))
+}
+
+priv fn json_quote(s: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str(mut buf, s)
+    buf.to_str() ?? "\"\""
+}
+
+priv fn deliver_frames_to_conn(
+    conn: bsignalr_server_http.HttpConnectionContext,
+    frames: [bsignalr_server.RawFrame],
+) {
+    for i in 0u64..frames.len() {
+        if (try conn.send_outbound_frame(frames[i].duplicate())) is .Err(err) {
+            let _ = bsignalr_server.server_error_message(err)
+        }
+    }
+}
+
+priv fn on_http(
+    mut state: TelemetryServerState,
+    move req: bsignalr_server_http.DispatchRequest,
+) -> Option<bsignalr_server_http.DispatchResponse> {
+    if req.path == "/" && bsignalr_server.eq_ignore_ascii_case(req.method, "GET") {
+        let body = "{\"service\":\"ex_server_03_server\",\"hub\":\"/hubs/telemetry\",\"clientInvocations\":${state.invocations}}"
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", body))
+    }
+    if req.path == "/api/confirm-batch" && bsignalr_server.eq_ignore_ascii_case(req.method, "POST") {
+        let tok = req.query_param("connectionToken") ?? ""
+        let batch_id = req.query_param("batchId") ?? "batch-1"
+        if tok.is_empty() {
+            return .Some(bsignalr_server_http.DispatchResponse.text(400u16, "application/json", "{\"error\":\"missing connectionToken\"}"))
+        }
+        let .Some(conn) = state.manager.try_get_connection(tok) else {
+            return .Some(bsignalr_server_http.DispatchResponse.text(404u16, "application/json", "{\"error\":\"connection not found\"}"))
+        }
+        defer conn.release()
+        let cid = conn.connection_id()
+        let inv_res = try state.host.start_invoke_connection(
+            cid,
+            "ConfirmBatch",
+            [bsignalr_server.EncodedArg.from_str(batch_id)],
+            bsignalr_server.CancellationToken.none(),
+        )
+        match inv_res {
+            .Ok(inv_id) => {
+                let frames = state.host.drain_outbound(cid)
+                deliver_frames_to_conn(conn, frames.view_of())
+                state.invocations += 1u64
+                let q = json_quote(inv_id)
+                return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", "{\"invocationId\":$q}"))
+            }
+            .Err(err) => {
+                let q = json_quote(bsignalr_server.server_error_message(err))
+                return .Some(bsignalr_server_http.DispatchResponse.text(404u16, "application/json", "{\"error\":$q}"))
+            }
+        }
+    }
+    if req.path == "/api/result" && bsignalr_server.eq_ignore_ascii_case(req.method, "GET") {
+        let inv_id = req.query_param("invocationId") ?? ""
+        if inv_id.is_empty() {
+            return .Some(bsignalr_server_http.DispatchResponse.text(400u16, "application/json", "{\"error\":\"missing invocationId\"}"))
+        }
+        match state.host.take_invocation_result(inv_id) {
+            .None => return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", "{\"ready\":false}"))
+            .Some(.Ok(payload)) => {
+                let raw = payload.as_raw_json() ?? "null"
+                return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", "{\"ready\":true,\"ack\":$raw}"))
+            }
+            .Some(.Err(err)) => {
+                let q = json_quote(bsignalr_server.server_error_message(err))
+                return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", "{\"ready\":true,\"error\":$q}"))
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_port(args: [str]) -> u16 needs { std.sys.Env } {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--port" && i + 1u64 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            if parsed is .Some(v) && v <= 65535u64 {
+                return v.to_u16()
+            }
+        }
+        i += 1u64
+    }
+    match std.sys.Env.var("PORT") {
+        .Some(raw) => {
+            let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+            if parsed is .Some(v) && v <= 65535u64 { v.to_u16() } else { 0u16 }
+        }
+        .None => 0u16
+    }
+}
+
+priv fn build_descriptor(sip_key: std.crypto.SipKey) -> bsignalr_server.HubDescriptor fails { bsignalr_server.ServerError } {
+    let builder = bsignalr_server.HubBuilder.with_sip_key("TelemetryUploadHub", sip_key)
+    builder.method("WhoAmI", who_am_i_method)?
+    let ingest = bsignalr_server.HubMethodDescriptor.unary("IngestReadings", [], ingest_readings_method)
+        .with_upload_streams(1u64)
+    builder.descriptor(ingest)?
+    let chunks = bsignalr_server.HubMethodDescriptor.unary("UploadChunks", [], upload_chunks_method)
+        .with_upload_streams(1u64)
+    builder.descriptor(chunks)?
+    builder.build()
+}
+
+priv fn run_server(port: u16) -> u8
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, bsignalr_server.ServerError } {
+    let manager = bsignalr_server_http.HttpConnectionManager.new(bsignalr_server_http.ConnectionOptions.new())?
+    let sip_key = manager.sip_key()
+    let desc = build_descriptor(sip_key) catch {
+        err => {
+            manager.release()
+            fail err
+        }
+    }
+    let host = bsignalr_server_http.LiveHubHost.with_sip_key(
+        move desc,
+        bsignalr_server.HubOptions.new(),
+        bsignalr_server.ServiceProvider.with_sip_key(sip_key),
+        sip_key,
+    )
+    let route = bsignalr_server_http.SignalRRoute.new(
+        "/hubs/telemetry",
+        bsignalr_server_http.HttpConnectionDispatcherOptions.new(),
+        bsignalr_server_http.LiveFrameHandler.hub(host.share()),
+        manager.share(),
+    )
+    let routes: Vec<bsignalr_server_http.SignalRRoute> = Vec.new_linear<bsignalr_server_http.SignalRRoute>()
+    routes.push(move route)
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind_routes(http.LOOPBACK, port, move routes, .Some("/health"), 500u64, .Some(25u64)) catch {
+        err => {
+            host.release()
+            manager.release()
+            fail err
+        }
+    }
+    let bound_port = srv.port()
+    handle.release()
+    let line = std.bytes.of_str("LISTENING http://127.0.0.1:$bound_port\n")
+    std.sys.Stdio.write_out(line.view_of()) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("warning: stdout write failed: $kind")
+    }
+    let state = TelemetryServerState { host, manager, invocations: 0u64 }
+    srv.run_with_http_linear(move state, on_http, release_server_state)?
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let port = parse_port(args.view_of())
+        run_server(port) catch {
+            std.sys.IoError { .. } => 1u8
+            err => {
+                std.sys.Stdio.eprintln("error: ${bsignalr_server.server_error_message(err)}")
+                1u8
+            }
+        }
+    }
+}

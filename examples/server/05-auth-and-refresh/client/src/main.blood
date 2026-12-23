@@ -1,0 +1,286 @@
+namespace ex_server_05_client
+
+@derive(std.Json, Eq, Show)
+priv struct IdentityInfo {
+    pub user: str
+    pub role: str
+    pub token_gen: str
+    pub connection_id: str
+}
+
+priv struct DashboardState {
+    pub html: str
+    pub status_json: str
+}
+
+priv fn json_quote(s: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str(mut buf, s)
+    buf.to_str() ?? "\"\""
+}
+
+priv fn parse_flag_or_env(args: [str], flag: str, env_name: str, fallback: str) -> str needs { std.sys.Env } {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    match std.sys.Env.var(env_name) {
+        .Some(v) => if v.trim().is_empty() { fallback.clone() } else { v.trim().clone() }
+        .None => fallback.clone()
+    }
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0u64..args.len() {
+        if args[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_u16_or(raw: str, fallback: u16) -> u16 {
+    let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+    if parsed is .Some(v) && v <= 65535u64 { v.to_u16() } else { fallback }
+}
+
+priv fn raw_http_post(host: str, port: u16, path: str, extra_headers: str) -> (u16, str) needs { std.sys.Net } fails { bsignalr_client.Error } {
+    let fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+    } catch {
+        err => fail bsignalr_client.Error.transport_failure(.None, "HTTP connect failed: ${err.kind}")
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let req = "POST $path HTTP/1.1\r\nHost: $host:$port\r\n${extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    let rb: [u8] = req
+    let _ = try { std.sys.Net.send(fd, rb)? } catch {
+        err => fail bsignalr_client.Error.transport_failure(.None, "HTTP send failed: ${err.kind}")
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Net.recv_upto(fd, mut out, 8192u64)? } catch {
+            err => fail bsignalr_client.Error.transport_failure(.None, "HTTP recv failed: ${err.kind}")
+        }
+        if n == 0u64 { break }
+    }
+    let full = try { std.bytes.to_str(out.view_of())? } catch {
+        std.Malformed { .. } => fail bsignalr_client.Error.protocol("invalid UTF-8 HTTP response")
+    }
+    let status: u16 = 0u16
+    let eol = (try full.find("\r\n")).ok() ?? full.len()
+    let line = full[0u64..eol]
+    if line.contains(" 200 ") { status = 200u16 }
+    else if line.contains(" 400 ") { status = 400u16 }
+    else if line.contains(" 401 ") { status = 401u16 }
+    else if line.contains(" 403 ") { status = 403u16 }
+    else if line.contains(" 404 ") { status = 404u16 }
+    let body = match (try full.find("\r\n\r\n")) {
+        .Ok(idx) => full[idx + 4u64..full.len()].clone()
+        .Err(_) => ""
+    }
+    (status, body)
+}
+
+priv fn mint_token(host: str, port: u16, user: str, role: str, gen: u64) -> str needs { std.sys.Net } fails { bsignalr_client.Error } {
+    let (status, body) = raw_http_post(host, port, "/auth/token?user=$user&role=$role&gen=$gen", "")?
+    if status != 200u16 {
+        fail bsignalr_client.Error.invalid_state("mint_token failed ($status): $body")
+    }
+    try {
+        let c = std.json.Cursor.new(body)
+        let f = c.field("token")?
+        f.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail bsignalr_client.Error.protocol("missing token field in $body")
+    }
+}
+
+priv fn wait_for_event(
+    mut client: bsignalr_client.SignalRClient,
+    target: str,
+    max_polls: u64,
+) -> Option<Vec<bsignalr_protocol.Payload>>
+    needs { bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    let i: u64 = 0u64
+    while i < max_polls {
+        while client.take_event() is .Some(ev) {
+            if ev is .Invocation { target: ev_target, args, .. } {
+                if bsignalr_protocol.eq_ignore_case(ev_target, target) {
+                    return .Some(args)
+                }
+            }
+        }
+        let _ = client.poll_once(250u64)?
+        i += 1u64
+    }
+    .None
+}
+
+priv fn make_auth_cfg(base_url: str, token: str) -> bsignalr_client.ConnectionConfiguration fails { bsignalr_client.Error } {
+    let trimmed = if base_url.ends_with("/") { base_url[0u64..base_url.len() - 1u64].clone() } else { base_url.clone() }
+    let cfg = bsignalr_client.ConnectionConfiguration.from_url("$trimmed/hubs/enterprise")?
+    cfg.with_allow_private_ips(true)
+    cfg.with_transports(bsignalr_protocol.Transports.web_sockets())
+    cfg.authenticate_bearer(token)
+    cfg.with_connect_timeout_ms(5_000u64)
+    cfg.with_handshake_timeout_ms(5_000u64)
+    cfg
+}
+
+priv fn run_smoke(base_url: str) -> Result<str, str>
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let res = try {
+        let base_cfg = bsignalr_client.ConnectionConfiguration.from_url(base_url)?
+        let host = base_cfg.domain.clone()
+        let port = base_cfg.port ?? 5055u16
+
+        let alice_user_tok = mint_token(host, port, "alice", "User", 1u64)?
+        let alice_admin_tok = mint_token(host, port, "alice", "Admin", 2u64)?
+        let bob_tok = mint_token(host, port, "bob", "User", 1u64)?
+
+        let alice = bsignalr_client.SignalRClient.new(make_auth_cfg(base_url, alice_user_tok)?)?
+        defer bsignalr_client.SignalRClient.close(move alice)
+        let bob = bsignalr_client.SignalRClient.new(make_auth_cfg(base_url, bob_tok)?)?
+        defer bsignalr_client.SignalRClient.close(move bob)
+        alice.start_live()?
+        bob.start_live()?
+
+        let alice_token = alice.connection_token() ?? ""
+        let pub_status = alice.invoke_json<str>("PublicStatus", [], 3_000u64)?
+        if pub_status != "public-ok" {
+            fail bsignalr_client.Error.invalid_state("unexpected PublicStatus: $pub_status")
+        }
+
+        let who_before = alice.invoke_json<IdentityInfo>("WhoAmI", [], 3_000u64)?
+        if who_before.role != "User" {
+            fail bsignalr_client.Error.invalid_state("expected initial role User, got ${who_before.role}")
+        }
+
+        // Denied as User.
+        let denied = alice.invoke_raw("BroadcastAdminAlert", [bsignalr_protocol.Payload.from_json("nope")], 3_000u64)?
+        if !(denied is .Error { .. }) {
+            fail bsignalr_client.Error.invalid_state("expected BroadcastAdminAlert to be denied for User")
+        }
+
+        // Guard 1: query-only ?id= (no X-SignalR-Connection-Token header) -> 400.
+        let (s400, _) = raw_http_post(host, port, "/hubs/enterprise/refresh?id=$alice_token", "Authorization: Bearer $alice_admin_tok\r\n")?
+        if s400 != 400u16 {
+            fail bsignalr_client.Error.invalid_state("expected 400 on query-only refresh, got $s400")
+        }
+
+        // Guard 2: cross-user token swap (bob on alice's connection) -> 403.
+        let (s403, _) = raw_http_post(host, port, "/hubs/enterprise/refresh", "Authorization: Bearer $bob_tok\r\nX-SignalR-Connection-Token: $alice_token\r\n")?
+        if s403 != 403u16 {
+            fail bsignalr_client.Error.invalid_state("expected 403 on cross-user refresh, got $s403")
+        }
+
+        // Live zero-disconnect elevation: alice User (gen 1) -> Admin (gen 2) -> 200.
+        let (s200, _) = raw_http_post(host, port, "/hubs/enterprise/refresh", "Authorization: Bearer $alice_admin_tok\r\nX-SignalR-Connection-Token: $alice_token\r\n")?
+        if s200 != 200u16 {
+            fail bsignalr_client.Error.invalid_state("expected 200 on elevation refresh, got $s200")
+        }
+
+        let who_after = alice.invoke_json<IdentityInfo>("WhoAmI", [], 3_000u64)?
+        if who_after.connection_id != who_before.connection_id || who_after.role != "Admin" {
+            fail bsignalr_client.Error.invalid_state("elevation failed: role=${who_after.role}")
+        }
+
+        let alert_res = alice.invoke_json<str>("BroadcastAdminAlert", [bsignalr_protocol.Payload.from_json("elevated-ok")], 3_000u64)?
+        if alert_res != "alert-sent" {
+            fail bsignalr_client.Error.invalid_state("expected alert-sent, got $alert_res")
+        }
+
+        // Targeted Clients.User("bob") delivery.
+        let _ = alice.invoke_json<str>("NotifyUser", [
+            bsignalr_protocol.Payload.from_json("bob"),
+            bsignalr_protocol.Payload.from_json("ping-bob"),
+        ], 3_000u64)?
+        let notice_opt = wait_for_event(mut bob, "DirectNotice", 16u64)?
+        if notice_opt is .None {
+            fail bsignalr_client.Error.invalid_state("bob did not receive Clients.User DirectNotice")
+        }
+
+        alice.disconnect()
+        bob.disconnect()
+        "{\"ok\":true,\"example\":\"05-auth-and-refresh\",\"deniedAsUser\":true,\"refreshMissingHeaderStatus\":$s400,\"refreshCrossUserStatus\":$s403,\"refreshElevationStatus\":$s200,\"sameConnectionId\":true,\"elevatedRole\":\"Admin\",\"clientsUserDelivered\":true}"
+    }
+    match res {
+        .Ok(json) => .Ok(json)
+        .Err(err) => .Err(err.message)
+    }
+}
+
+priv fn on_dashboard_http(
+    mut state: DashboardState,
+    move req: bsignalr_server_http.DispatchRequest,
+) -> Option<bsignalr_server_http.DispatchResponse> {
+    if !bsignalr_server.eq_ignore_ascii_case(req.method, "GET") {
+        return .None
+    }
+    if req.path == "/" || req.path == "/index.html" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "text/html; charset=utf-8", state.html))
+    }
+    if req.path == "/api/status" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", state.status_json))
+    }
+    .None
+}
+
+priv fn serve_dashboard(client_port: u16, html: str, status_json: str)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let routes: Vec<bsignalr_server_http.SignalRRoute> = Vec.new_linear<bsignalr_server_http.SignalRRoute>()
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind_routes(http.LOOPBACK, client_port, move routes, .Some("/health"), 500u64, .Some(25u64))?
+    let bound_port = srv.port()
+    handle.release()
+    let listen = std.bytes.of_str("LISTENING http://127.0.0.1:$bound_port\n")
+    std.sys.Stdio.write_out(listen.view_of()) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("warning: stdout write failed: $kind")
+    }
+    srv.run_with_http(DashboardState { html: html.clone(), status_json: status_json.clone() }, on_dashboard_http)?
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        bsignalr_client.NoTokenProvider,
+        bsignalr_client.NoopClientHandler,
+        bsignalr_client.NoopClientTransport,
+    } {
+        let args = std.os.args()
+        let smoke = has_flag(args.view_of(), "--smoke")
+        let base_url = parse_flag_or_env(args.view_of(), "--url", "SIGNALR_URL", "http://127.0.0.1:5055")
+        let status_json = match run_smoke(base_url) {
+            .Ok(summary) => summary
+            .Err(err_msg) => {
+                let q = json_quote(err_msg)
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error\":$q}")
+                if smoke {
+                    return 1u8
+                }
+                "{\"ok\":false,\"example\":\"05-auth-and-refresh\",\"error\":$q}"
+            }
+        }
+        let line = std.bytes.of_str("$status_json\n")
+        std.sys.Stdio.write_out(line.view_of()) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        if smoke {
+            return 0u8
+        }
+        let client_port = parse_u16_or(parse_flag_or_env(args.view_of(), "--port", "CLIENT_PORT", "0"), 0u16)
+        let web_root = parse_flag_or_env(args.view_of(), "--web-root", "WEB_ROOT", "web")
+        let html_path = std.path.join(web_root, "index.html")
+        let html = (try std.sys.Fs.read_text(html_path)).ok() ?? "<html><body><h1>05-auth-and-refresh</h1><pre>$status_json</pre></body></html>"
+        serve_dashboard(client_port, html, status_json) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        0u8
+    }
+}

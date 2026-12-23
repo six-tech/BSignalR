@@ -1,0 +1,225 @@
+namespace ex_server_06_client
+
+priv struct DashboardState {
+    pub html: str
+    pub status_json: str
+}
+
+priv fn json_quote(s: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str(mut buf, s)
+    buf.to_str() ?? "\"\""
+}
+
+priv fn parse_flag_or_env(args: [str], flag: str, env_name: str, fallback: str) -> str needs { std.sys.Env } {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    match std.sys.Env.var(env_name) {
+        .Some(v) => if v.trim().is_empty() { fallback.clone() } else { v.trim().clone() }
+        .None => fallback.clone()
+    }
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0u64..args.len() {
+        if args[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_u16_or(raw: str, fallback: u16) -> u16 {
+    let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+    if parsed is .Some(v) && v <= 65535u64 { v.to_u16() } else { fallback }
+}
+
+priv fn mp_str(s: str) -> bsignalr_protocol.Payload {
+    let raw: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(raw.len() + 5u64)
+    if raw.len() <= 31u64 {
+        out.push((0xa0u64 + raw.len()).to_u8())
+    } else if raw.len() <= 255u64 {
+        out.push(0xd9u8)
+        out.push(raw.len().to_u8())
+    } else {
+        out.push(0xdau8)
+        out.push((raw.len() >> 8).to_u8())
+        out.push((raw.len() & 0xffu64).to_u8())
+    }
+    for i in 0u64..raw.len() {
+        out.push(raw[i])
+    }
+    bsignalr_protocol.Payload.msgpack(out)
+}
+
+priv fn make_cfg(
+    base_url: str,
+    protocol: bsignalr_protocol.HubProtocolKind,
+    transports: bsignalr_protocol.Transports,
+    stateful: bool,
+) -> bsignalr_client.ConnectionConfiguration fails { bsignalr_client.Error } {
+    let trimmed = if base_url.ends_with("/") { base_url[0u64..base_url.len() - 1u64].clone() } else { base_url.clone() }
+    let cfg = bsignalr_client.ConnectionConfiguration.from_url("$trimmed/hubs/transport")?
+    cfg.with_allow_private_ips(true)
+    cfg.with_protocol(protocol)
+    cfg.with_transports(transports)
+    cfg.with_connect_timeout_ms(5_000u64)
+    cfg.with_handshake_timeout_ms(5_000u64)
+    cfg.with_long_polling_timeout_ms(2_000u64)
+    if stateful {
+        cfg.with_stateful_reconnect(bsignalr_client.StatefulReconnectConfig.default())
+    }
+    cfg
+}
+
+priv fn verify_echo(
+    base_url: str,
+    protocol: bsignalr_protocol.HubProtocolKind,
+    transports: bsignalr_protocol.Transports,
+    label: str,
+)
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    let c = bsignalr_client.SignalRClient.new(make_cfg(base_url, protocol, transports, false)?)?
+    defer bsignalr_client.SignalRClient.close(move c)
+    c.start_live()?
+    match protocol {
+        .Json => {
+            let got = c.invoke_json<str>("Echo", [bsignalr_protocol.Payload.from_json(label)], 3_000u64)?
+            if got != label {
+                fail bsignalr_client.Error.invalid_state("$label echo mismatch: $got")
+            }
+        }
+        .MessagePack => {
+            let outcome = c.invoke_raw("Echo", [mp_str(label)], 3_000u64)?
+            let ok = match outcome {
+                .Value { value } => (value.as_raw_msgpack() ?? []).len() > 0u64
+                _ => false
+            }
+            if !ok {
+                fail bsignalr_client.Error.invalid_state("$label msgpack echo failed")
+            }
+        }
+    }
+    c.disconnect()
+}
+
+priv fn run_smoke(base_url: str) -> Result<str, str>
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let res = try {
+        verify_echo(base_url, .Json, bsignalr_protocol.Transports.web_sockets(), "ws-json")?
+        verify_echo(base_url, .MessagePack, bsignalr_protocol.Transports.web_sockets(), "ws-mp")?
+        verify_echo(base_url, .Json, bsignalr_protocol.Transports.server_sent_events(), "sse-json")?
+        verify_echo(base_url, .Json, bsignalr_protocol.Transports.long_polling(), "lp-json")?
+        verify_echo(base_url, .MessagePack, bsignalr_protocol.Transports.long_polling(), "lp-mp")?
+
+        // Stateful reconnect on HTTP/1.1 WebSockets without re-handshaking.
+        let sr = bsignalr_client.SignalRClient.new(make_cfg(base_url, .Json, bsignalr_protocol.Transports.web_sockets(), true)?)?
+        defer bsignalr_client.SignalRClient.close(move sr)
+        sr.start_live()?
+        if !sr.is_stateful() {
+            fail bsignalr_client.Error.invalid_state("expected stateful reconnect enabled")
+        }
+        let cid_before = sr.connection_id() ?? ""
+        let tok_before = sr.connection_token() ?? ""
+        let r1 = sr.invoke_json<str>("Echo", [bsignalr_protocol.Payload.from_json("before-drop")], 3_000u64)?
+        if r1 != "before-drop" {
+            fail bsignalr_client.Error.invalid_state("unexpected pre-drop echo: $r1")
+        }
+        sr.drop_transport()?
+        sr.resume_live()?
+        let cid_after = sr.connection_id() ?? ""
+        let tok_after = sr.connection_token() ?? ""
+        if cid_after != cid_before || tok_after != tok_before {
+            fail bsignalr_client.Error.invalid_state("connection identity changed across resume_live")
+        }
+        let r2 = sr.invoke_json<str>("Echo", [bsignalr_protocol.Payload.from_json("after-resume")], 3_000u64)?
+        if r2 != "after-resume" {
+            fail bsignalr_client.Error.invalid_state("unexpected post-resume echo: $r2")
+        }
+        sr.disconnect()
+
+        "{\"ok\":true,\"example\":\"06-all-transports-stateful\",\"wsJson\":true,\"wsMsgPack\":true,\"sseJson\":true,\"lpJson\":true,\"lpMsgPack\":true,\"statefulReconnect\":true,\"httpVersion\":\"HTTP/1.1\",\"tls\":false,\"http2Rfc8441\":false}"
+    }
+    match res {
+        .Ok(json) => .Ok(json)
+        .Err(err) => .Err(err.message)
+    }
+}
+
+priv fn on_dashboard_http(
+    mut state: DashboardState,
+    move req: bsignalr_server_http.DispatchRequest,
+) -> Option<bsignalr_server_http.DispatchResponse> {
+    if !bsignalr_server.eq_ignore_ascii_case(req.method, "GET") {
+        return .None
+    }
+    if req.path == "/" || req.path == "/index.html" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "text/html; charset=utf-8", state.html))
+    }
+    if req.path == "/api/status" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", state.status_json))
+    }
+    .None
+}
+
+priv fn serve_dashboard(client_port: u16, html: str, status_json: str)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let routes: Vec<bsignalr_server_http.SignalRRoute> = Vec.new_linear<bsignalr_server_http.SignalRRoute>()
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind_routes(http.LOOPBACK, client_port, move routes, .Some("/health"), 500u64, .Some(25u64))?
+    let bound_port = srv.port()
+    handle.release()
+    let listen = std.bytes.of_str("LISTENING http://127.0.0.1:$bound_port\n")
+    std.sys.Stdio.write_out(listen.view_of()) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("warning: stdout write failed: $kind")
+    }
+    srv.run_with_http(DashboardState { html: html.clone(), status_json: status_json.clone() }, on_dashboard_http)?
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        bsignalr_client.NoTokenProvider,
+        bsignalr_client.NoopClientHandler,
+        bsignalr_client.NoopClientTransport,
+    } {
+        let args = std.os.args()
+        let smoke = has_flag(args.view_of(), "--smoke")
+        let base_url = parse_flag_or_env(args.view_of(), "--url", "SIGNALR_URL", "http://127.0.0.1:5056")
+        let status_json = match run_smoke(base_url) {
+            .Ok(summary) => summary
+            .Err(err_msg) => {
+                let q = json_quote(err_msg)
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error\":$q}")
+                if smoke {
+                    return 1u8
+                }
+                "{\"ok\":false,\"example\":\"06-all-transports-stateful\",\"error\":$q}"
+            }
+        }
+        let line = std.bytes.of_str("$status_json\n")
+        std.sys.Stdio.write_out(line.view_of()) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        if smoke {
+            return 0u8
+        }
+        let client_port = parse_u16_or(parse_flag_or_env(args.view_of(), "--port", "CLIENT_PORT", "0"), 0u16)
+        let web_root = parse_flag_or_env(args.view_of(), "--web-root", "WEB_ROOT", "web")
+        let html_path = std.path.join(web_root, "index.html")
+        let html = (try std.sys.Fs.read_text(html_path)).ok() ?? "<html><body><h1>06-all-transports-stateful</h1><pre>$status_json</pre></body></html>"
+        serve_dashboard(client_port, html, status_json) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        0u8
+    }
+}

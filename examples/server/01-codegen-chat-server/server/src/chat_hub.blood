@@ -1,0 +1,26 @@
+namespace ex_server_01_server
+
+/// @hub("ChatHub")
+@derive(std.Json, Eq, Show)
+pub struct ChatHub {
+    pub server_name: str
+}
+
+/// Returns the caller connection ID and server label.
+/// @hub_method("WhoAmI")
+pub fn ChatHub.who_am_i(me: ChatHub, ctx: bsignalr_server.HubCallerContext) -> str {
+    "${me.server_name}:${ctx.connection_id()}"
+}
+
+/// Formats a room chat greeting message using server metadata.
+/// @hub_method("FormatGreeting")
+pub fn ChatHub.format_greeting(me: ChatHub, room: str, user: str) -> str {
+    "[${me.server_name}/$room] $user joined"
+}
+
+/// Returns the curated room catalog exposed by this server.
+/// @hub_method("GetRooms")
+pub fn ChatHub.get_rooms(me: ChatHub) -> Vec<str> {
+    let _ = me
+    ["#blood-room", "#general", "#ops"]
+}

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BSignalR 04 — Hub Filters &amp; Audit Middleware</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 780px; margin: 2rem auto; padding: 0 1rem; color: #1f2937; background: #f8fafc; }
+    h1 { font-size: 1.4rem; margin-bottom: 0.25rem; }
+    .sub { color: #475569; margin-bottom: 1.5rem; font-size: 0.92rem; }
+    .card { background: #fff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 1rem; margin-bottom: 1rem; }
+    pre { background: #0f172a; color: #e2e8f0; padding: 0.9rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; }
+    .ok { color: #15803d; font-weight: 600; }
+    .err { color: #b91c1c; font-weight: 600; }
+    button { background: #2563eb; color: #fff; border: 0; border-radius: 6px; padding: 0.45rem 0.9rem; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <h1>04 — Hub Filters &amp; Audit Middleware</h1>
+  <p class="sub">3-stage composed <code>HubFilterHooks</code> pipeline: audit, validation/rate-limit, and argument normalization.</p>
+  <div class="card">
+    <div>Status: <span id="badge">loading...</span> <button id="refresh">Refresh</button></div>
+  </div>
+  <div class="card">
+    <pre id="payload">Fetching /api/status...</pre>
+  </div>
+  <script>
+    async function load() {
+      const badge = document.getElementById("badge");
+      const out = document.getElementById("payload");
+      try {
+        const res = await fetch("/api/status");
+        const data = await res.json();
+        badge.textContent = data.ok ? "PASS" : "FAIL";
+        badge.className = data.ok ? "ok" : "err";
+        out.textContent = JSON.stringify(data, null, 2);
+      } catch (e) {
+        badge.textContent = "ERROR";
+        badge.className = "err";
+        out.textContent = String(e);
+      }
+    }
+    document.getElementById("refresh").addEventListener("click", load);
+    load();
+  </script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+namespace ex_server_01_client
+
+/// @hub_client("ChatClient")
+pub service ChatClient {
+    /// @hub_method("ReceiveRoomMessage")
+    fn receive_room_message(room: str, sender: str, text: str)
+    /// @hub_method("ReceiveAnnouncement")
+    fn receive_announcement(text: str)
+    /// @hub_method("RoomChanged")
+    fn room_changed(room: str, action: str)
+}

@@ -1,0 +1,355 @@
+namespace ex_server_04_server
+
+@derive(std.Json, Eq, Show)
+priv struct OrderReceipt {
+    pub symbol: str
+    pub quantity: i64
+    pub note: str
+    pub audit_trail: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct BurstReport {
+    pub requested: i64
+    pub accepted: i64
+    pub rejected: i64
+    pub last_error: str
+}
+
+priv fn to_ascii_upper(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn append_audit(mut ctx: bsignalr_server.HubCallerContext, tag: str) {
+    let prev = ctx.get_item("audit") ?? ""
+    let next = if prev.is_empty() { tag.clone() } else { "$prev>$tag" }
+    ctx.set_item("audit", next)
+}
+
+// Stage 1 (outermost): AuditLoggingFilter
+priv fn audit_before(mut ctx: bsignalr_server.HubInvocationContext) -> bsignalr_server.FilterBeforeOutcome {
+    append_audit(mut ctx.context, "audit:in")
+    .Continue
+}
+
+priv fn audit_after(
+    ctx: bsignalr_server.HubInvocationContext,
+    res: Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    res.clone()
+}
+
+// Stage 2 (middle): ValidationAndRateLimitFilter
+priv fn validate_before(mut ctx: bsignalr_server.HubInvocationContext) -> bsignalr_server.FilterBeforeOutcome {
+    append_audit(mut ctx.context, "validate:in")
+    if ctx.hub_method_name != "SubmitOrderInner" {
+        return .Continue
+    }
+    if ctx.hub_method_arguments.len() != 3u64 {
+        return .Fail { error: bsignalr_server.hub_exception_err("SubmitOrder expects (symbol, quantity, note).") }
+    }
+    let sym = (try bsignalr_server.EncodedArg.decode<str>(ctx.hub_method_arguments[0])).ok() ?? ""
+    if sym.trim().is_empty() {
+        return .Fail { error: bsignalr_server.hub_exception_err("Order symbol must not be empty.") }
+    }
+    let qty = (try bsignalr_server.EncodedArg.decode<i64>(ctx.hub_method_arguments[1])).ok() ?? 0i64
+    if qty <= 0i64 || qty > 1000i64 {
+        return .Fail { error: bsignalr_server.hub_exception_err("Order quantity must be between 1 and 1000.") }
+    }
+    let count_raw = ctx.context.get_item("rate_count") ?? "0"
+    let count = (try std.num.parse_u64(count_raw)).ok() ?? 0u64
+    if count >= 3u64 {
+        return .Fail { error: bsignalr_server.hub_exception_err("Rate limit exceeded: max 3 orders per 2s.") }
+    }
+    let next_count = count + 1u64
+    let count_str = ""
+    std.text.push_u64(mut count_str, next_count)
+    ctx.context.set_item("rate_count", count_str)
+    .Continue
+}
+
+// Stage 3 (innermost): ArgumentNormalizationFilter
+priv fn normalize_before(mut ctx: bsignalr_server.HubInvocationContext) -> bsignalr_server.FilterBeforeOutcome {
+    append_audit(mut ctx.context, "normalize:in")
+    if ctx.hub_method_name == "SubmitOrderInner" && ctx.hub_method_arguments.len() == 3u64 {
+        let sym = (try bsignalr_server.EncodedArg.decode<str>(ctx.hub_method_arguments[0])).ok() ?? ""
+        let note = (try bsignalr_server.EncodedArg.decode<str>(ctx.hub_method_arguments[2])).ok() ?? ""
+        ctx.hub_method_arguments[0] = bsignalr_server.EncodedArg.from_str(to_ascii_upper(sym.trim()))
+        ctx.hub_method_arguments[2] = bsignalr_server.EncodedArg.from_str(note.trim())
+    }
+    .Continue
+}
+
+priv fn submit_order_inner(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let symbol = try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    let quantity = try { bsignalr_server.EncodedArg.decode<i64>(args[1])? } catch { e => return .Err(e) }
+    let note = try { bsignalr_server.EncodedArg.decode<str>(args[2])? } catch { e => return .Err(e) }
+    let audit = ctx.context.get_item("audit") ?? ""
+    let receipt = OrderReceipt {
+        symbol
+        quantity
+        note
+        audit_trail: "$audit>hub:ok"
+    }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(receipt)))
+}
+
+priv fn make_filtered_dispatcher() -> bsignalr_server.DefaultHubDispatcher fails { bsignalr_server.ServerError } {
+    let inner_builder = bsignalr_server.HubBuilder.new("OrderPipelineHub")
+    inner_builder.method("SubmitOrderInner", submit_order_inner)?
+    let opts = bsignalr_server.HubOptions.new()
+    opts.enable_detailed_errors = .Some(false)
+    let disp = bsignalr_server.DefaultHubDispatcher.new(inner_builder.build(), opts, bsignalr_server.ServiceProvider.new())
+    let f1 = bsignalr_server.HubFilterHooks.pass_through("AuditLoggingFilter")
+    f1.before_invoke = audit_before
+    f1.after_invoke = audit_after
+    let f2 = bsignalr_server.HubFilterHooks.pass_through("ValidationAndRateLimitFilter")
+    f2.before_invoke = validate_before
+    let f3 = bsignalr_server.HubFilterHooks.pass_through("ArgumentNormalizationFilter")
+    f3.before_invoke = normalize_before
+    disp.add_filter(f1)
+    disp.add_filter(f2)
+    disp.add_filter(f3)
+    disp
+}
+
+priv fn extract_completion_value(frames: [bsignalr_server.RawFrame]) -> Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError> {
+    for i in 0u64..frames.len() {
+        let text = frames[i].as_text() ?? ""
+        if text.contains("\"type\":3") {
+            let trimmed = text.trim()
+            let end = trimmed.len()
+            while end > 0u64 && trimmed.byte(end - 1u64) == 0x1Eu8 {
+                end -= 1u64
+            }
+            let slice: str = trimmed[0u64..end]
+            let msg_opt = try bsignalr_protocol.decode_json(slice)
+            if msg_opt is .Ok(.Message { message: .Completion { outcome, .. } }) {
+                match outcome {
+                    .Value { value } => return .Ok(bsignalr_server.EncodedArg.from_raw_json(value.as_raw_json() ?? "null"))
+                    .Error { message } => return .Err(bsignalr_server.hub_exception_err(message))
+                    .Void => return .Ok(bsignalr_server.EncodedArg.null())
+                }
+            }
+        }
+    }
+    .Err(.Internal { message: "pipeline produced no completion" })
+}
+
+priv fn submit_order_method(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let disp = try { make_filtered_dispatcher()? } catch { e => return .Err(e) }
+    let conn = ctx.context.connection()
+    conn.set_protocol(.Json)
+    disp.lifetime_manager.on_connected(conn.duplicate())
+    let payloads: Vec<bsignalr_protocol.Payload> = []
+    for i in 0u64..args.len() {
+        let raw = match args[i] {
+            .Json { raw: r } => r.clone()
+            .Bytes { .. } => "\"\""
+        }
+        payloads.push(bsignalr_protocol.Payload.json(raw))
+    }
+    let act: bsignalr_server.ServerAction = .InvokeHub {
+        invocation_id: .Some("ord-1")
+        target: "SubmitOrderInner"
+        arguments: payloads
+        headers: Map.new()
+        stream_ids: []
+    }
+    let disp_res = provide {
+        bsignalr_server.AuthorizationPolicyProvider.Default,
+        bsignalr_server.HubAuthorizationService.Default,
+    } {
+        try disp.dispatch_action(conn.duplicate(), act)
+    }
+    let frames = disp.drain_outbound(conn.connection_id)
+    if frames.is_empty() {
+        if disp_res is .Err(err) {
+            return .Err(err)
+        }
+    }
+    let val = extract_completion_value(frames.view_of())?
+    .Ok(.Some(val))
+}
+
+priv fn submit_order_burst_method(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 3u64 {
+        return .Err(.InvalidArguments { message: "SubmitOrderBurst expects (symbol, quantity, count)" })
+    }
+    let symbol = try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    let qty = try { bsignalr_server.EncodedArg.decode<i64>(args[1])? } catch { e => return .Err(e) }
+    let raw_count = try { bsignalr_server.EncodedArg.decode<i64>(args[2])? } catch { e => return .Err(e) }
+    let count: i64 = if raw_count < 1i64 { 1i64 } else if raw_count > 10i64 { 10i64 } else { raw_count }
+
+    let disp = try { make_filtered_dispatcher()? } catch { e => return .Err(e) }
+    let cid = ctx.context.connection_id()
+    let base_conn = ctx.context.connection()
+    base_conn.set_protocol(.Json)
+    disp.lifetime_manager.on_connected(base_conn.duplicate())
+
+    let accepted: i64 = 0i64
+    let rejected: i64 = 0i64
+    let last_error = ""
+    let i: i64 = 0i64
+    while i < count {
+        let cur_conn = disp.lifetime_manager.connections.get(cid) ?? base_conn.duplicate()
+        let act: bsignalr_server.ServerAction = .InvokeHub {
+            invocation_id: .Some("burst-$i")
+            target: "SubmitOrderInner"
+            arguments: [
+                bsignalr_protocol.Payload.from_json(symbol),
+                bsignalr_protocol.Payload.from_json(qty),
+                bsignalr_protocol.Payload.from_json("burst-$i"),
+            ]
+            headers: Map.new()
+            stream_ids: []
+        }
+        let dispatch_res = provide {
+            bsignalr_server.AuthorizationPolicyProvider.Default,
+            bsignalr_server.HubAuthorizationService.Default,
+        } {
+            try disp.dispatch_action(cur_conn, act)
+        }
+        let _ = disp.drain_outbound(cid)
+        match dispatch_res {
+            .Ok(()) => accepted += 1i64
+            .Err(err) => {
+                rejected += 1i64
+                last_error = err.wire_message(false)
+            }
+        }
+        i += 1i64
+    }
+    let report = BurstReport { requested: count, accepted, rejected, last_error }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(report)))
+}
+
+priv fn trigger_internal_error_method(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    .Err(.Internal { message: "secret-db-password-leak" })
+}
+
+priv fn get_pipeline_info_method(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let json = "{\"filters\":[\"AuditLoggingFilter\",\"ValidationAndRateLimitFilter\",\"ArgumentNormalizationFilter\"],\"rateLimit\":\"3/burst\",\"detailedErrors\":false}"
+    .Ok(.Some(bsignalr_server.EncodedArg.from_raw_json(json)))
+}
+
+@derive(Copy)
+priv struct PipelineHttpState {
+    pub requests: u64
+}
+
+priv fn on_http(
+    mut state: PipelineHttpState,
+    move req: bsignalr_server_http.DispatchRequest,
+) -> Option<bsignalr_server_http.DispatchResponse> {
+    if !bsignalr_server.eq_ignore_ascii_case(req.method, "GET") {
+        return .None
+    }
+    state.requests += 1u64
+    if req.path == "/" {
+        let body = "{\"service\":\"ex_server_04_server\",\"hub\":\"/hubs/orders\",\"requests\":${state.requests}}"
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", body))
+    }
+    if req.path == "/api/pipeline" {
+        let body = "{\"filters\":[\"AuditLoggingFilter\",\"ValidationAndRateLimitFilter\",\"ArgumentNormalizationFilter\"],\"rateLimit\":\"3/burst\",\"detailedErrors\":false}"
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", body))
+    }
+    .None
+}
+
+priv fn parse_port(args: [str]) -> u16 needs { std.sys.Env } {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--port" && i + 1u64 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            if parsed is .Some(v) && v <= 65535u64 {
+                return v.to_u16()
+            }
+        }
+        i += 1u64
+    }
+    match std.sys.Env.var("PORT") {
+        .Some(raw) => {
+            let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+            if parsed is .Some(v) && v <= 65535u64 { v.to_u16() } else { 0u16 }
+        }
+        .None => 0u16
+    }
+}
+
+priv fn build_descriptor(sip_key: std.crypto.SipKey) -> bsignalr_server.HubDescriptor fails { bsignalr_server.ServerError } {
+    let builder = bsignalr_server.HubBuilder.with_sip_key("OrderHub", sip_key)
+    builder.method("SubmitOrder", submit_order_method)?
+    builder.method("SubmitOrderBurst", submit_order_burst_method)?
+    builder.method("TriggerInternalError", trigger_internal_error_method)?
+    builder.method("GetPipelineInfo", get_pipeline_info_method)?
+    builder.build()
+}
+
+priv fn run_server(port: u16) -> u8
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, bsignalr_server.ServerError } {
+    let sip_key = std.crypto.SipKey.random() catch {
+        err => fail bsignalr_server.ServerError.Io { message: "SipKey.random failed: errno ${err.code}" }
+    }
+    let desc = build_descriptor(sip_key)?
+    let hub_opts = bsignalr_server.HubOptions.new()
+    hub_opts.enable_detailed_errors = .Some(false)
+    let cfg = bsignalr_server_http.SignalRServerConfig.new("/hubs/orders", bsignalr_server_http.HttpConnectionDispatcherOptions.new())
+        .with_health_path("/health")
+    cfg.port = port
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind_hub_with_config(cfg, move desc, hub_opts, bsignalr_server.ServiceProvider.with_sip_key(sip_key))?
+    let bound_port = srv.port()
+    handle.release()
+    let line = std.bytes.of_str("LISTENING http://127.0.0.1:$bound_port\n")
+    std.sys.Stdio.write_out(line.view_of()) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("warning: stdout write failed: $kind")
+    }
+    srv.run_with_http(PipelineHttpState { requests: 0u64 }, on_http)?
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let port = parse_port(args.view_of())
+        run_server(port) catch {
+            std.sys.IoError { .. } => 1u8
+            err => {
+                std.sys.Stdio.eprintln("error: ${bsignalr_server.server_error_message(err)}")
+                1u8
+            }
+        }
+    }
+}

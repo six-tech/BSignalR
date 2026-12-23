@@ -1,0 +1,15 @@
+/// BSignalR example server 06: WebSockets, SSE, Long Polling, and Stateful Reconnect (HTTP/1.1).
+Package {
+    name: "ex_server_06_server"
+    version: "1.2.0"
+    entry: "ex_server_06_server.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bsignalr_protocol" }
+        Dep { name: "bsignalr_msgpack" }
+        Dep { name: "bsignalr_server" }
+        Dep { name: "bsignalr_server_http", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+    ]
+}

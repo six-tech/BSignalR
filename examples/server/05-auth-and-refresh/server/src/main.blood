@@ -1,0 +1,248 @@
+namespace ex_server_05_server
+
+// Opaque local loopback dev token format: "bsr-v1:<user>:<role>:<gen>:<expires_utc_ms>"
+// NOTE: Blood's crypto and TLS packages are pre-alpha and unaudited; never reuse this
+// example token format in production.
+
+priv const BASE_EXPIRES_MS: i64 = 2_000_000_000_000i64
+
+priv fn make_dev_token(user: str, role: str, gen: i64) -> (str, i64) {
+    let exp_ms = BASE_EXPIRES_MS + gen * 300_000i64
+    ("bsr-v1:$user:$role:$gen:$exp_ms", exp_ms)
+}
+
+priv fn parse_dev_token(raw: str) -> Option<bsignalr_server.ClaimsPrincipal> {
+    let parts = raw.trim().split(":")
+    if parts.len() != 5u64 || parts[0] != "bsr-v1" {
+        return .None
+    }
+    let user = parts[1]
+    let role = parts[2]
+    let gen_str = parts[3]
+    let exp_str = parts[4]
+    if user.is_empty() || role.is_empty() {
+        return .None
+    }
+    let exp_opt: Option<i64> = try std.num.parse_i64(exp_str)
+    let .Some(exp_ms) = exp_opt else { return .None }
+    let principal = bsignalr_server.ClaimsPrincipal.authenticated(
+        "Bearer",
+        [
+            bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, user),
+            bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME, user),
+            bsignalr_server.Claim.new(bsignalr_server.CLAIM_ROLE, role),
+            bsignalr_server.Claim.new("token_gen", gen_str),
+        ],
+    ).with_expiration(exp_ms)
+    .Some(principal)
+}
+
+priv fn auth_hook(req: bsignalr_server_http.DispatchRequest) -> (Option<bsignalr_server.ClaimsPrincipal>, bool) {
+    if req.header("authorization") is .Some(hdr) {
+        let trimmed = hdr.trim()
+        if trimmed.len() > 7u64 && bsignalr_server.eq_ignore_ascii_case(trimmed[0u64..7u64], "Bearer ") {
+            let token = trimmed[7u64..trimmed.len()].trim()
+            if parse_dev_token(token) is .Some(p) {
+                return (.Some(p), true)
+            }
+        }
+    }
+    if req.query_param("access_token") is .Some(tok) {
+        if parse_dev_token(tok) is .Some(p) {
+            return (.Some(p), true)
+        }
+    }
+    (.None, false)
+}
+
+priv fn authorize_policy(
+    user: bsignalr_server.ClaimsPrincipal,
+    policy: bsignalr_server.AuthorizePolicy,
+    method_name: str,
+) fails { bsignalr_server.ServerError } {
+    let allowed = provide { bsignalr_server.HubAuthorizationService.Default } {
+        bsignalr_server.HubAuthorizationService.authorize(user, .None, policy)?
+    }
+    if !allowed {
+        fail bsignalr_server.hub_exception_err("Unauthorized: policy denied access to '$method_name'.")
+    }
+}
+
+priv fn json_quote(s: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str(mut buf, s)
+    buf.to_str() ?? "\"\""
+}
+
+priv fn public_status_method(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    .Ok(.Some(bsignalr_server.EncodedArg.from_str("public-ok")))
+}
+
+priv fn who_am_i_method(
+    mut ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let user = ctx.context.user()
+    let pol = bsignalr_server.AuthorizePolicy.new().require_authenticated_user()
+    try { authorize_policy(user, pol, "WhoAmI")? } catch { e => return .Err(e) }
+    let uid = ctx.context.user_identifier() ?? "anonymous"
+    let role = match user.find_first(bsignalr_server.CLAIM_ROLE) {
+        .Some(c) => c.value
+        .None => "None"
+    }
+    let gen = match user.find_first("token_gen") {
+        .Some(c) => c.value
+        .None => "0"
+    }
+    let cid = ctx.context.connection_id()
+    let q_uid = json_quote(uid)
+    let q_role = json_quote(role)
+    let q_gen = json_quote(gen)
+    let q_cid = json_quote(cid)
+    .Ok(.Some(bsignalr_server.EncodedArg.from_raw_json("{\"user\":$q_uid,\"role\":$q_role,\"token_gen\":$q_gen,\"connection_id\":$q_cid}")))
+}
+
+priv fn broadcast_admin_alert_method(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 1u64 {
+        return .Err(.InvalidArguments { message: "BroadcastAdminAlert expects (text)" })
+    }
+    let user = ctx.context.user()
+    let pol = bsignalr_server.AuthorizePolicy.new().require_authenticated_user().require_roles(["Admin"])
+    try { authorize_policy(user, pol, "BroadcastAdminAlert")? } catch { e => return .Err(e) }
+    let text = try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    ctx.send_to(.All, "AdminAlert", [bsignalr_server.EncodedArg.from_str(text)])
+    .Ok(.Some(bsignalr_server.EncodedArg.from_str("alert-sent")))
+}
+
+priv fn notify_user_method(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 2u64 {
+        return .Err(.InvalidArguments { message: "NotifyUser expects (targetUserId, message)" })
+    }
+    let user = ctx.context.user()
+    let pol = bsignalr_server.AuthorizePolicy.new().require_authenticated_user()
+    try { authorize_policy(user, pol, "NotifyUser")? } catch { e => return .Err(e) }
+    let target_user = try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    let msg = try { bsignalr_server.EncodedArg.decode<str>(args[1])? } catch { e => return .Err(e) }
+    let sender = ctx.context.user_identifier() ?? "unknown"
+    ctx.send_to(.User { user_id: target_user.clone() }, "DirectNotice", [
+        bsignalr_server.EncodedArg.from_str(sender),
+        bsignalr_server.EncodedArg.from_str(msg),
+    ])
+    .Ok(.Some(bsignalr_server.EncodedArg.from_str("notified:$target_user")))
+}
+
+@derive(Copy)
+priv struct AuthHttpState {
+    pub tokens_issued: u64
+}
+
+priv fn on_http(
+    mut state: AuthHttpState,
+    move req: bsignalr_server_http.DispatchRequest,
+) -> Option<bsignalr_server_http.DispatchResponse> {
+    if req.path == "/" && bsignalr_server.eq_ignore_ascii_case(req.method, "GET") {
+        let body = "{\"service\":\"ex_server_05_server\",\"hub\":\"/hubs/enterprise\",\"refresh\":\"/hubs/enterprise/refresh\",\"tokensIssued\":${state.tokens_issued}}"
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", body))
+    }
+    if req.path == "/api/policies" && bsignalr_server.eq_ignore_ascii_case(req.method, "GET") {
+        let body = "{\"PublicStatus\":\"AllowAnonymous\",\"WhoAmI\":\"Authenticated\",\"BroadcastAdminAlert\":\"Admin\",\"NotifyUser\":\"Authenticated\"}"
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", body))
+    }
+    if req.path == "/auth/token" && bsignalr_server.eq_ignore_ascii_case(req.method, "POST") {
+        let user = (req.query_param("user") ?? "alice").trim()
+        let role = (req.query_param("role") ?? "User").trim()
+        let gen_str = (req.query_param("gen") ?? "1").trim()
+        let gen = (try std.num.parse_i64(gen_str)).ok() ?? 1i64
+        if user.is_empty() || user.contains(":") || role.is_empty() || role.contains(":") || gen < 1i64 {
+            return .Some(bsignalr_server_http.DispatchResponse.text(400u16, "application/json", "{\"error\":\"invalid token request\"}"))
+        }
+        let (tok, exp_ms) = make_dev_token(user, role, gen)
+        state.tokens_issued += 1u64
+        let q_tok = json_quote(tok)
+        let q_user = json_quote(user)
+        let q_role = json_quote(role)
+        let body = "{\"token\":$q_tok,\"user\":$q_user,\"role\":$q_role,\"gen\":$gen,\"expiresUtcMs\":$exp_ms}"
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", body))
+    }
+    .None
+}
+
+priv fn parse_port(args: [str]) -> u16 needs { std.sys.Env } {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--port" && i + 1u64 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            if parsed is .Some(v) && v <= 65535u64 {
+                return v.to_u16()
+            }
+        }
+        i += 1u64
+    }
+    match std.sys.Env.var("PORT") {
+        .Some(raw) => {
+            let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+            if parsed is .Some(v) && v <= 65535u64 { v.to_u16() } else { 0u16 }
+        }
+        .None => 0u16
+    }
+}
+
+priv fn build_descriptor(sip_key: std.crypto.SipKey) -> bsignalr_server.HubDescriptor fails { bsignalr_server.ServerError } {
+    let builder = bsignalr_server.HubBuilder.with_sip_key("EnterpriseHub", sip_key)
+    builder.method("PublicStatus", public_status_method)?
+    builder.method("WhoAmI", who_am_i_method)?
+    builder.method("BroadcastAdminAlert", broadcast_admin_alert_method)?
+    builder.method("NotifyUser", notify_user_method)?
+    builder.build()
+}
+
+priv fn run_server(port: u16) -> u8
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, bsignalr_server.ServerError } {
+    let sip_key = std.crypto.SipKey.random() catch {
+        err => fail bsignalr_server.ServerError.Io { message: "SipKey.random failed: errno ${err.code}" }
+    }
+    let desc = build_descriptor(sip_key)?
+    let opts = bsignalr_server_http.HttpConnectionDispatcherOptions.new()
+    opts.enable_authentication_refresh = true
+    let cfg = bsignalr_server_http.SignalRServerConfig.new("/hubs/enterprise", opts)
+        .with_health_path("/health")
+    cfg.port = port
+    cfg.auth_hook = .Some(bsignalr_server_http.RequestAuthHook { extract: auth_hook })
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind_hub_with_config(cfg, move desc, bsignalr_server.HubOptions.new(), bsignalr_server.ServiceProvider.with_sip_key(sip_key))?
+    let bound_port = srv.port()
+    handle.release()
+    let line = std.bytes.of_str("LISTENING http://127.0.0.1:$bound_port\n")
+    std.sys.Stdio.write_out(line.view_of()) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("warning: stdout write failed: $kind")
+    }
+    srv.run_with_http(AuthHttpState { tokens_issued: 0u64 }, on_http)?
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let port = parse_port(args.view_of())
+        run_server(port) catch {
+            std.sys.IoError { .. } => 1u8
+            err => {
+                std.sys.Stdio.eprintln("error: ${bsignalr_server.server_error_message(err)}")
+                1u8
+            }
+        }
+    }
+}

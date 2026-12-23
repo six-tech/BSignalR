@@ -1,0 +1,16 @@
+/// BSignalR example client 05: auth, policy elevation via POST /refresh, and Clients.User dashboard.
+Package {
+    name: "ex_server_05_client"
+    version: "1.2.0"
+    entry: "ex_server_05_client.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bsignalr_protocol" }
+        Dep { name: "bsignalr_msgpack" }
+        Dep { name: "bsignalr_server" }
+        Dep { name: "bsignalr_server_http", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "bsignalr_client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+    ]
+}

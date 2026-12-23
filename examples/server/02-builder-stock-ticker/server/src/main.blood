@@ -1,0 +1,213 @@
+namespace ex_server_02_server
+
+@derive(std.Json, Eq, Show)
+priv struct Quote {
+    pub symbol: str
+    pub price_cents: i64
+    pub change_bps: i64
+    pub volume: u64
+}
+
+priv fn to_ascii_upper(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn baseline_quote(raw_symbol: str) -> Quote {
+    let sym = to_ascii_upper(raw_symbol.trim())
+    if sym == "AAPL" {
+        Quote { symbol: "AAPL", price_cents: 19240i64, change_bps: 85i64, volume: 18420u64 }
+    } else if sym == "MSFT" {
+        Quote { symbol: "MSFT", price_cents: 42110i64, change_bps: 42i64, volume: 12910u64 }
+    } else if sym == "NVDA" {
+        Quote { symbol: "NVDA", price_cents: 13855i64, change_bps: 215i64, volume: 44120u64 }
+    } else if sym == "BTC" {
+        Quote { symbol: "BTC", price_cents: 9410000i64, change_bps: 130i64, volume: 8120u64 }
+    } else if sym == "DXN" {
+        Quote { symbol: "DXN", price_cents: 4200i64, change_bps: 310i64, volume: 9500u64 }
+    } else {
+        Quote { symbol: sym, price_cents: 10000i64, change_bps: 0i64, volume: 1000u64 }
+    }
+}
+
+priv fn get_quote_method(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 1u64 {
+        return .Err(.InvalidArguments { message: "GetQuote expects (symbol)" })
+    }
+    let sym = try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    if sym.trim().is_empty() {
+        return .Err(bsignalr_server.hub_exception_err("Symbol cannot be empty."))
+    }
+    let q = baseline_quote(sym)
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(q)))
+}
+
+priv fn get_stats_method(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let json = "{\"symbolCount\":5,\"protocols\":[\"json\",\"messagepack\"],\"symbols\":[\"AAPL\",\"MSFT\",\"NVDA\",\"BTC\",\"DXN\"]}"
+    .Ok(.Some(bsignalr_server.EncodedArg.from_raw_json(json)))
+}
+
+priv fn trigger_shock_method(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 2u64 {
+        return .Err(.InvalidArguments { message: "TriggerMarketShock expects (symbol, shockBps)" })
+    }
+    let sym = try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    let shock_bps = try { bsignalr_server.EncodedArg.decode<i64>(args[1])? } catch { e => return .Err(e) }
+    let base = baseline_quote(sym)
+    let delta = (base.price_cents * shock_bps) / 10000i64
+    let shocked = Quote {
+        symbol: base.symbol
+        price_cents: base.price_cents + delta
+        change_bps: base.change_bps + shock_bps
+        volume: base.volume + 500u64
+    }
+    let encoded = bsignalr_server.EncodedArg.from_json(shocked)
+    ctx.send_to(.All, "MarketTick", [encoded.duplicate()])
+    .Ok(.Some(encoded))
+}
+
+priv fn stream_quotes_method(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>>, bsignalr_server.ServerError> {
+    if args.len() < 1u64 || args.len() > 2u64 {
+        return .Err(.InvalidArguments { message: "StreamQuotes expects (symbol, count?)" })
+    }
+    let sym = try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    let raw_count: i64 = if args.len() == 2u64 {
+        try { bsignalr_server.EncodedArg.decode<i64>(args[1])? } catch { e => return .Err(e) }
+    } else {
+        5i64
+    }
+    let count: i64 = if raw_count < 1i64 { 1i64 } else if raw_count > 20i64 { 20i64 } else { raw_count }
+    let base = baseline_quote(sym)
+    let out: Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>> = []
+    let i: i64 = 0i64
+    while i < count {
+        let step_bps = (i + 1i64) * 15i64
+        let tick = Quote {
+            symbol: base.symbol.clone()
+            price_cents: base.price_cents + (base.price_cents * step_bps) / 10000i64
+            change_bps: base.change_bps + step_bps
+            volume: base.volume + (i.to_u64() + 1u64) * 25u64
+        }
+        out.push(.Ok(bsignalr_server.EncodedArg.from_json(tick)))
+        i += 1i64
+    }
+    .Ok(out)
+}
+
+priv fn parse_port(args: [str]) -> u16 needs { std.sys.Env } {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--port" && i + 1u64 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            if parsed is .Some(v) && v <= 65535u64 {
+                return v.to_u16()
+            }
+        }
+        i += 1u64
+    }
+    match std.sys.Env.var("PORT") {
+        .Some(raw) => {
+            let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+            if parsed is .Some(v) && v <= 65535u64 { v.to_u16() } else { 0u16 }
+        }
+        .None => 0u16
+    }
+}
+
+@derive(Copy)
+priv struct TickerHttpState {
+    pub requests: u64
+}
+
+priv fn on_http(
+    mut state: TickerHttpState,
+    move req: bsignalr_server_http.DispatchRequest,
+) -> Option<bsignalr_server_http.DispatchResponse> {
+    if !bsignalr_server.eq_ignore_ascii_case(req.method, "GET") {
+        return .None
+    }
+    state.requests += 1u64
+    if req.path == "/" {
+        let body = "{\"service\":\"ex_server_02_server\",\"hub\":\"/hubs/ticker\",\"protocols\":[\"json\",\"messagepack\"],\"requests\":${state.requests}}"
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", body))
+    }
+    if req.path == "/api/symbols" {
+        let syms = ["AAPL", "MSFT", "NVDA", "BTC", "DXN"]
+        let list: Vec<Quote> = []
+        for i in 0u64..syms.len() {
+            list.push(baseline_quote(syms[i]))
+        }
+        let body = std.json.encode(list)
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", body))
+    }
+    .None
+}
+
+priv fn build_descriptor(sip_key: std.crypto.SipKey) -> bsignalr_server.HubDescriptor fails { bsignalr_server.ServerError } {
+    let builder = bsignalr_server.HubBuilder.with_sip_key("StockTickerHub", sip_key)
+    builder.method("GetQuote", get_quote_method)?
+    builder.method("GetStats", get_stats_method)?
+    builder.method("TriggerMarketShock", trigger_shock_method)?
+    builder.stream_method("StreamQuotes", stream_quotes_method)?
+    builder.build()
+}
+
+priv fn run_server(port: u16) -> u8
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, bsignalr_server.ServerError } {
+    let sip_key = std.crypto.SipKey.random() catch {
+        err => fail bsignalr_server.ServerError.Io { message: "SipKey.random failed: errno ${err.code}" }
+    }
+    let desc = build_descriptor(sip_key)?
+    let cfg = bsignalr_server_http.SignalRServerConfig.new("/hubs/ticker", bsignalr_server_http.HttpConnectionDispatcherOptions.new())
+        .with_health_path("/health")
+    cfg.port = port
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind_hub_with_config(cfg, move desc, bsignalr_server.HubOptions.new(), bsignalr_server.ServiceProvider.with_sip_key(sip_key))?
+    let bound_port = srv.port()
+    handle.release()
+    let line = std.bytes.of_str("LISTENING http://127.0.0.1:$bound_port\n")
+    std.sys.Stdio.write_out(line.view_of()) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("warning: stdout write failed: $kind")
+    }
+    srv.run_with_http(TickerHttpState { requests: 0u64 }, on_http)?
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let port = parse_port(args.view_of())
+        run_server(port) catch {
+            std.sys.IoError { .. } => 1u8
+            err => {
+                std.sys.Stdio.eprintln("error: ${bsignalr_server.server_error_message(err)}")
+                1u8
+            }
+        }
+    }
+}
