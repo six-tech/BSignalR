@@ -1,6 +1,0 @@
-namespace bsignalr_msgpack
-
-test "smoke: msgpack protocol kind" {
-    assert kind() == .MessagePack
-    assert transfer_format() == .Binary
-}

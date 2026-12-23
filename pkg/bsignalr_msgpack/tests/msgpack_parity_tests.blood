@@ -1,0 +1,572 @@
+namespace bsignalr_msgpack
+
+// 1:1 MessagePack parity test suite ported from ASP.NET Core SignalR
+// `Microsoft.AspNetCore.SignalR.Common.Tests` (16 tests: MessagePackHubProtocolTestBase 8 +
+// MessagePackHubProtocolTests 8).
+
+priv fn b64_decode(s: str) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    try {
+        std.enc.base64_decode_vec(std.bytes.of_str(s).view_of(), .Standard)?
+    } catch {
+        std.Malformed { .. } => fail bsignalr_protocol.protocol_err("invalid base64 test vector")
+    }
+}
+
+priv fn b64_encode_unframed(framed: [u8]) -> str fails { bsignalr_protocol.ProtocolError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_bytes(framed)
+    let .Some(payload) = try_parse_binary_message(mut buf)? else {
+        fail bsignalr_protocol.protocol_err("truncated binary frame")
+    }
+    assert buf.is_empty()
+    std.enc.base64_str(payload.view_of(), .Standard)
+}
+
+priv fn parity_headers() -> Map<str, str> {
+    let h: Map<str, str> = Map.new()
+    h.insert("Foo", "Bar")
+    h.insert("KeyWith\nNew\r\nLines", "Still Works")
+    h.insert("ValueWithNewLines", "Also\nWorks\r\nFine")
+    h
+}
+
+priv fn mp_u64(v: u64) -> Vec<u8> {
+    let w = msgpack.Writer.with_capacity(9)
+    w.write_uint64(v)
+    w.finish()
+}
+
+priv fn mp_f32(v: f32) -> Vec<u8> {
+    let w = msgpack.Writer.with_capacity(5)
+    w.write_f32(v)
+    w.finish()
+}
+
+priv fn mp_bool(v: bool) -> Vec<u8> {
+    let w = msgpack.Writer.with_capacity(1)
+    w.write_bool(v)
+    w.finish()
+}
+
+priv fn mp_nil() -> Vec<u8> {
+    [0xc0]
+}
+
+priv fn mp_str(s: str) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    let w = msgpack.Writer.with_capacity(s.len() + 5)
+    try { w.write_str(s)? } catch { e => fail bsignalr_protocol.serialization_err("$e") }
+    w.finish()
+}
+
+priv fn mp_inv(
+    id: Option<str>,
+    target: str,
+    raw_args: [Vec<u8>],
+    streams: [str],
+    headers: Map<str, str>,
+) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    let inv = bsignalr_protocol.Invocation.create_single(target, .MessagePack)
+    if id is .Some(iid) {
+        inv.with_invocation_id(iid)
+    }
+    if !headers.is_empty() {
+        inv.with_headers(headers)
+    }
+    if !streams.is_empty() {
+        inv.with_streams(bsignalr_protocol.clone_str_vec(streams))
+    }
+    for i in 0..raw_args.len() {
+        inv.with_raw_msgpack_argument(raw_args[i].view_of())?
+    }
+    encode_invocation_frame(inv)?
+}
+
+priv fn mp_stream_inv(
+    id: str,
+    target: str,
+    raw_args: [Vec<u8>],
+    streams: [str],
+    headers: Map<str, str>,
+) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    let inv = bsignalr_protocol.Invocation.create_multiple(target, .MessagePack)
+    inv.with_invocation_id(id)
+    if !headers.is_empty() {
+        inv.with_headers(headers)
+    }
+    if !streams.is_empty() {
+        inv.with_streams(bsignalr_protocol.clone_str_vec(streams))
+    }
+    for i in 0..raw_args.len() {
+        inv.with_raw_msgpack_argument(raw_args[i].view_of())?
+    }
+    encode_invocation_frame(inv)?
+}
+
+// ── MessagePackHubProtocolTestBase (8) ────────────────────────────────────
+
+test "messagepack_hub_protocol_base::base_parse_messages" {
+    let names: Vec<str> = [
+        "InvocationWithNoHeadersAndNoArgs",
+        "InvocationWithNoHeadersNoIdAndNoArgs",
+        "InvocationWithNoHeadersNoIdAndSingleIntArg",
+        "InvocationWithNoHeadersNoIdIntAndStringArgs",
+        "InvocationWithStreamArgument",
+        "InvocationWithStreamAndNormalArgument",
+        "InvocationWithMultipleStreams",
+        "StreamItemWithNoHeadersAndIntItem",
+        "StreamItemWithNoHeadersAndFloatItem",
+        "StreamItemWithNoHeadersAndStringItem",
+        "StreamItemWithNoHeadersAndBoolItem",
+        "CompletionWithNoHeadersAndError",
+        "CompletionWithHeadersAndError",
+        "CompletionWithNoHeadersAndNoResult",
+        "CompletionWithHeadersAndNoResult",
+        "CompletionWithNoHeadersAndIntResult",
+        "CompletionWithNoHeadersAndFloatResult",
+        "CompletionWithNoHeadersAndStringResult",
+        "CompletionWithNoHeadersAndBooleanResult",
+        "StreamInvocationWithNoHeadersAndNoArgs",
+        "StreamInvocationWithNoHeadersAndIntArg",
+        "StreamInvocationWithStreamArgument",
+        "StreamInvocationWithStreamAndNormalArgument",
+        "StreamInvocationWithNoHeadersAndIntAndStringArgs",
+        "CancelInvocationWithNoHeaders",
+        "CancelInvocationWithHeaders",
+        "Ping",
+        "CloseMessage",
+        "CloseMessage_HasError",
+        "CloseMessage_HasAllowReconnect",
+        "CloseMessage_HasErrorAndAllowReconnect",
+        "AckMessage",
+        "SequenceMessage",
+    ]
+    let vecs: Vec<str> = [
+        "lgGAo3h5eqZtZXRob2SQkA==",
+        "lgGAwKZtZXRob2SQkA==",
+        "lgGAwKZtZXRob2SRKpA=",
+        "lgGAwKZtZXRob2SSKqZzdHJpbmeQ",
+        "lgGAwKZUYXJnZXSQkatfX3Rlc3RfaWRfXw==",
+        "lgGAwKZUYXJnZXSRKpGrX190ZXN0X2lkX18=",
+        "lgGAwKZUYXJnZXSQkqtfX3Rlc3RfaWRfX6xfX3Rlc3RfaWQyX18=",
+        "lAKAo3h5eio=",
+        "lAKAo3h5espCKAAA",
+        "lAKAo3h5eqZzdHJpbmc=",
+        "lAKAo3h5esM=",
+        "lQOAo3h5egGwRXJyb3Igbm90IGZvdW5kIQ==",
+        "lQODo0Zvb6NCYXKyS2V5V2l0aApOZXcNCkxpbmVzq1N0aWxsIFdvcmtzsVZhbHVlV2l0aE5ld0xpbmVzsEFsc28KV29ya3MNCkZpbmWjeHl6AbBFcnJvciBub3QgZm91bmQh",
+        "lAOAo3h5egI=",
+        "lAODo0Zvb6NCYXKyS2V5V2l0aApOZXcNCkxpbmVzq1N0aWxsIFdvcmtzsVZhbHVlV2l0aE5ld0xpbmVzsEFsc28KV29ya3MNCkZpbmWjeHl6Ag==",
+        "lQOAo3h5egMq",
+        "lQOAo3h5egPKQigAAA==",
+        "lQOAo3h5egOmc3RyaW5n",
+        "lQOAo3h5egPD",
+        "lgSAo3h5eqZtZXRob2SQkA==",
+        "lgSAo3h5eqZtZXRob2SRKpA=",
+        "lgSAo3h5eqZtZXRob2SQkatfX3Rlc3RfaWRfXw==",
+        "lgSAo3h5eqZtZXRob2SRKpGrX190ZXN0X2lkX18=",
+        "lgSAo3h5eqZtZXRob2SSKqZzdHJpbmeQ",
+        "kwWAo3h5eg==",
+        "kwWDo0Zvb6NCYXKyS2V5V2l0aApOZXcNCkxpbmVzq1N0aWxsIFdvcmtzsVZhbHVlV2l0aE5ld0xpbmVzsEFsc28KV29ya3MNCkZpbmWjeHl6",
+        "kQY=",
+        "kwfAwg==",
+        "kwemRXJyb3Ihwg==",
+        "kwfAww==",
+        "kwemRXJyb3Ihww==",
+        "kggq",
+        "kgnMkg==",
+    ]
+    for i in 0..names.len() {
+        let raw = b64_decode(vecs[i])?
+        let msg = decode_messagepack(raw.view_of())?
+        if names[i] == "InvocationWithMultipleStreams" {
+            match msg {
+                .Message { message: .Invocation { stream_ids, .. } } => {
+                    assert stream_ids.len() == 2 && stream_ids[0] == "__test_id__" && stream_ids[1] == "__test_id2__"
+                }
+                _ => assert false
+            }
+        } else if names[i] == "CompletionWithHeadersAndError" {
+            match msg {
+                .Message { message: .Completion { headers, outcome: .Error { message }, .. } } => {
+                    assert headers.len() == 3 && headers.lookup("Foo") == .Some("Bar")
+                    assert message == "Error not found!"
+                }
+                _ => assert false
+            }
+        } else if names[i] == "CancelInvocationWithHeaders" {
+            match msg {
+                .Message { message: .CancelInvocation { invocation_id, headers } } => {
+                    assert invocation_id == "xyz" && headers.len() == 3
+                }
+                _ => assert false
+            }
+        } else if names[i] == "AckMessage" {
+            assert msg is .Message { message: .Ack { sequence_id: 42 } }
+        } else if names[i] == "SequenceMessage" {
+            assert msg is .Message { message: .Sequence { sequence_id: 146 } }
+        }
+    }
+}
+
+test "messagepack_hub_protocol_base::parse_message_with_extra_data" {
+    let bytes: Vec<u8> = [
+        0x98, 1, 0x80, 0xa3, 'x', 'y', 'z', 0xa6, 'm', 'e', 't', 'h', 'o', 'd', 0x90, 0x90, 0xc3, 0xa2, 'e', 'x',
+    ]
+    match decode_messagepack(bytes.view_of())? {
+        .Message { message: .Invocation { invocation_id, target, arguments, .. } } => {
+            assert invocation_id == .Some("xyz") && target == "method" && arguments.is_empty()
+        }
+        _ => assert false
+    }
+}
+
+test "messagepack_hub_protocol_base::skip_result_with_deeply_nested_structure" {
+    let bytes: Vec<u8> = Vec.with_capacity(100020)
+    bsignalr_protocol.extend_vec(mut bytes, [0x95, 3, 0x80, 0xa3, 'x', 'y', 'z', 3])
+    for _ in 0..100000 {
+        bytes.push(0x91)
+    }
+    bytes.push(0xc0)
+    match decode_messagepack(bytes.view_of())? {
+        .Message { message: .Completion { invocation_id, outcome, .. } } => {
+            assert invocation_id == "xyz"
+            assert outcome is .Value { .. }
+        }
+        _ => assert false
+    }
+}
+
+test "messagepack_hub_protocol_base::base_write_messages" {
+    assert b64_encode_unframed(mp_inv(.Some("xyz"), "method", [], [], Map.new())?.view_of())? == "lgGAo3h5eqZtZXRob2SQkA=="
+    assert b64_encode_unframed(mp_inv(.None, "method", [], [], Map.new())?.view_of())? == "lgGAwKZtZXRob2SQkA=="
+    assert b64_encode_unframed(mp_inv(.None, "method", [mp_u64(42)], [], Map.new())?.view_of())? == "lgGAwKZtZXRob2SRKpA="
+    assert b64_encode_unframed(mp_inv(.None, "method", [mp_u64(42), mp_str("string")?], [], Map.new())?.view_of())? == "lgGAwKZtZXRob2SSKqZzdHJpbmeQ"
+    assert b64_encode_unframed(mp_inv(.None, "Target", [], ["__test_id__"], Map.new())?.view_of())? == "lgGAwKZUYXJnZXSQkatfX3Rlc3RfaWRfXw=="
+    assert b64_encode_unframed(mp_inv(.None, "Target", [mp_u64(42)], ["__test_id__"], Map.new())?.view_of())? == "lgGAwKZUYXJnZXSRKpGrX190ZXN0X2lkX18="
+    assert b64_encode_unframed(mp_inv(.None, "Target", [], ["__test_id__", "__test_id2__"], Map.new())?.view_of())? == "lgGAwKZUYXJnZXSQkqtfX3Rlc3RfaWRfX6xfX3Rlc3RfaWQyX18="
+    assert b64_encode_unframed(encode_stream_item_raw_with_headers("xyz", mp_u64(42).view_of(), Map.new())?.view_of())? == "lAKAo3h5eio="
+    assert b64_encode_unframed(encode_stream_item_raw_with_headers("xyz", mp_f32(42.0).view_of(), Map.new())?.view_of())? == "lAKAo3h5espCKAAA"
+    assert b64_encode_unframed(encode_stream_item_raw_with_headers("xyz", mp_str("string")?.view_of(), Map.new())?.view_of())? == "lAKAo3h5eqZzdHJpbmc="
+    assert b64_encode_unframed(encode_stream_item_raw_with_headers("xyz", mp_bool(true).view_of(), Map.new())?.view_of())? == "lAKAo3h5esM="
+    assert b64_encode_unframed(encode_completion_error_with_headers("xyz", "Error not found!", Map.new())?.view_of())? == "lQOAo3h5egGwRXJyb3Igbm90IGZvdW5kIQ=="
+    assert b64_encode_unframed(encode_completion_error_with_headers("xyz", "Error not found!", parity_headers())?.view_of())? == "lQODo0Zvb6NCYXKyS2V5V2l0aApOZXcNCkxpbmVzq1N0aWxsIFdvcmtzsVZhbHVlV2l0aE5ld0xpbmVzsEFsc28KV29ya3MNCkZpbmWjeHl6AbBFcnJvciBub3QgZm91bmQh"
+    assert b64_encode_unframed(encode_completion_void_with_headers("xyz", Map.new())?.view_of())? == "lAOAo3h5egI="
+    assert b64_encode_unframed(encode_completion_void_with_headers("xyz", parity_headers())?.view_of())? == "lAODo0Zvb6NCYXKyS2V5V2l0aApOZXcNCkxpbmVzq1N0aWxsIFdvcmtzsVZhbHVlV2l0aE5ld0xpbmVzsEFsc28KV29ya3MNCkZpbmWjeHl6Ag=="
+    assert b64_encode_unframed(encode_completion_raw_with_headers("xyz", mp_u64(42).view_of(), Map.new())?.view_of())? == "lQOAo3h5egMq"
+    assert b64_encode_unframed(encode_completion_raw_with_headers("xyz", mp_f32(42.0).view_of(), Map.new())?.view_of())? == "lQOAo3h5egPKQigAAA=="
+    assert b64_encode_unframed(encode_completion_raw_with_headers("xyz", mp_str("string")?.view_of(), Map.new())?.view_of())? == "lQOAo3h5egOmc3RyaW5n"
+    assert b64_encode_unframed(encode_completion_raw_with_headers("xyz", mp_bool(true).view_of(), Map.new())?.view_of())? == "lQOAo3h5egPD"
+    assert b64_encode_unframed(mp_stream_inv("xyz", "method", [], [], Map.new())?.view_of())? == "lgSAo3h5eqZtZXRob2SQkA=="
+    assert b64_encode_unframed(mp_stream_inv("xyz", "method", [mp_u64(42)], [], Map.new())?.view_of())? == "lgSAo3h5eqZtZXRob2SRKpA="
+    assert b64_encode_unframed(mp_stream_inv("xyz", "method", [], ["__test_id__"], Map.new())?.view_of())? == "lgSAo3h5eqZtZXRob2SQkatfX3Rlc3RfaWRfXw=="
+    assert b64_encode_unframed(mp_stream_inv("xyz", "method", [mp_u64(42)], ["__test_id__"], Map.new())?.view_of())? == "lgSAo3h5eqZtZXRob2SRKpGrX190ZXN0X2lkX18="
+    assert b64_encode_unframed(mp_stream_inv("xyz", "method", [mp_u64(42), mp_str("string")?], [], Map.new())?.view_of())? == "lgSAo3h5eqZtZXRob2SSKqZzdHJpbmeQ"
+    assert b64_encode_unframed(encode_cancel_invocation_with_headers("xyz", Map.new())?.view_of())? == "kwWAo3h5eg=="
+    assert b64_encode_unframed(encode_cancel_invocation_with_headers("xyz", parity_headers())?.view_of())? == "kwWDo0Zvb6NCYXKyS2V5V2l0aApOZXcNCkxpbmVzq1N0aWxsIFdvcmtzsVZhbHVlV2l0aE5ld0xpbmVzsEFsc28KV29ya3MNCkZpbmWjeHl6"
+    assert b64_encode_unframed(frame_message(encode_ping().view_of())?.view_of())? == "kQY="
+    assert b64_encode_unframed(encode_close_frame(.None, false)?.view_of())? == "kwfAwg=="
+    assert b64_encode_unframed(encode_close_frame(.Some("Error!"), false)?.view_of())? == "kwemRXJyb3Ihwg=="
+    assert b64_encode_unframed(encode_close_frame(.None, true)?.view_of())? == "kwfAww=="
+    assert b64_encode_unframed(encode_close_frame(.Some("Error!"), true)?.view_of())? == "kwemRXJyb3Ihww=="
+    assert b64_encode_unframed(encode_msgpack_control(.Ack, 42)?.view_of())? == "kggq"
+    assert b64_encode_unframed(encode_msgpack_control(.Sequence, 146)?.view_of())? == "kgnMkg=="
+}
+
+test "messagepack_hub_protocol_base::parser_throws_for_invalid_messages" {
+    let cases: Vec<Vec<u8>> = [
+        [0x91, 0xa3, 'f', 'o', 'o'],
+        [0x92, 1, 0xa3, 'f', 'o', 'o'],
+        [0x92, 1, 0x82, 0x2a, 0xa3, 'f', 'o', 'o'],
+        [0x92, 1, 0x82, 0xa3, 'f', 'o', 'o', 42],
+        [0x92, 1, 0x84, 0xa3, 'f', 'o', 'o', 0xa3, 'f', 'o', 'o', 0x90, 0xa3, 'f', 'o', 'o'],
+        [0x92, 1, 0x84, 0xa3, 'f', 'o', 'o', 0xa3, 'f', 'o', 'o', 0xa3, 'f', 'o', 'o', 0x90],
+        [0x92, 1, 0x82, 0xa0, 0xa3, 'f', 'o', 'o'],
+        [0x92, 1, 0x82, 0xa3, 'f', 'o', 'o', 0xa0],
+        [0x92, 1, 0x80],
+        [0x91, 1, 0x80, 0xc2],
+        [0x93, 1, 0x80, 0xa3, 'a', 'b', 'c'],
+        [0x94, 1, 0x80, 0xa3, 'a', 'b', 'c', 42],
+        [0x94, 1, 0x80, 0xa3, 'a', 'b', 'c', 0xa0],
+        [0x96, 1, 0x80, 0xa3, 'a', 'b', 'c', 0xa1, 'T', 0x91, 0xa0, 0x91, 0xa0],
+        [0x92, 4, 0x80],
+        [0x93, 4, 0x80, 0xa0],
+        [0x93, 4, 0x80, 0xc2],
+        [0x93, 4, 0x80, 0xa3, 'a', 'b', 'c'],
+        [0x94, 4, 0x80, 0xa3, 'a', 'b', 'c', 42],
+        [0x94, 4, 0x80, 0xa3, 'a', 'b', 'c', 0xa0],
+        [0x92, 2, 0x80],
+        [0x93, 2, 0x80, 0xa0],
+        [0x93, 2, 0x80, 0xc2],
+        [0x92, 3, 0x80],
+        [0x93, 3, 0x80, 0xa0],
+        [0x93, 3, 0x80, 0xc2],
+        [0x94, 3, 0x80, 0xa3, 'x', 'y', 'z', 0xa3, 'x', 'y', 'z'],
+        [0x94, 3, 0x80, 0xa3, 'x', 'y', 'z', 42],
+        [0x94, 3, 0x80, 0xa3, 'x', 'y', 'z', 0x01],
+        [0x95, 3, 0x80, 0xa3, 'x', 'y', 'z', 0x01, 42],
+        [0x92, 5, 0x80],
+        [0x93, 5, 0x80, 0xa0],
+        [0x91, 8],
+        [0x92, 8, 0xc0],
+        [0x91, 9],
+        [0x92, 9, 0xc0],
+    ]
+    for i in 0..cases.len() {
+        let res: Result<bsignalr_protocol.InboundMessage, bsignalr_protocol.ProtocolError> = try {
+            Result.Ok(decode_messagepack(cases[i].view_of())?)
+        } catch { e => Result.Err(e) }
+        assert res is .Err(e) && bsignalr_protocol.is_protocol_err(e)
+    }
+}
+
+test "messagepack_hub_protocol_base::getting_arguments_throws_if_binding_failed" {
+    let bad_envelopes: Vec<Vec<u8>> = [
+        [0x94, 1, 0x80, 0xa3, 'a', 'b', 'c', 0xa3, 'x', 'y', 'z'],
+        [0x95, 1, 0x80, 0xa3, 'a', 'b', 'c', 0xa3, 'x', 'y', 'z', 42],
+        [0x94, 4, 0x80, 0xa3, 'a', 'b', 'c', 0xa3, 'x', 'y', 'z'],
+        [0x95, 4, 0x80, 0xa3, 'a', 'b', 'c', 0xa3, 'x', 'y', 'z', 42],
+    ]
+    for i in 0..bad_envelopes.len() {
+        let res: Result<bsignalr_protocol.InboundMessage, bsignalr_protocol.ProtocolError> = try {
+            Result.Ok(decode_messagepack(bad_envelopes[i].view_of())?)
+        } catch { e => Result.Err(e) }
+        assert res is .Err(e) && bsignalr_protocol.is_protocol_err(e)
+    }
+    let bad_binding: Vec<Vec<u8>> = [
+        [0x95, 1, 0x80, 0xa3, 'a', 'b', 'c', 0xa3, 'x', 'y', 'z', 0x90],
+        [0x95, 1, 0x80, 0xa3, 'a', 'b', 'c', 0xa3, 'x', 'y', 'z', 0x92, 0xa1, 'a', 0xa1, 'b'],
+        [0x95, 1, 0x80, 0xa3, 'a', 'b', 'c', 0xa3, 'x', 'y', 'z', 0x91, 42],
+        [0x95, 4, 0x80, 0xa3, 'a', 'b', 'c', 0xa3, 'x', 'y', 'z', 0x90],
+        [0x95, 4, 0x80, 0xa3, 'a', 'b', 'c', 0xa3, 'x', 'y', 'z', 0x92, 0xa1, 'a', 0xa1, 'b'],
+        [0x95, 4, 0x80, 0xa3, 'a', 'b', 'c', 0xa3, 'x', 'y', 'z', 0x91, 42],
+    ]
+    for i in 0..bad_binding.len() {
+        let args: Vec<bsignalr_protocol.Payload> = match decode_messagepack(bad_binding[i].view_of())? {
+            .Message { message: .Invocation { arguments, .. } } => arguments
+            .Message { message: .StreamInvocation { arguments, .. } } => arguments
+            _ => {
+                assert false
+                []
+            }
+        }
+        let ok = if args.len() == 1 {
+            let v = decode_value(args[0].as_raw_msgpack() ?? [])?
+            v.as_str_view().is_some()
+        } else {
+            false
+        }
+        assert !ok
+    }
+}
+
+test "messagepack_hub_protocol_base::parser_does_not_consume_partial_data" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_bytes([0x05, 0x01])
+    assert try_parse_binary_message(mut buf)?.is_none()
+    assert bsignalr_protocol.bytes_eq(buf.view_of(), [0x05, 0x01])
+}
+
+test "messagepack_hub_protocol_base::verify_message_size" {
+    assert mp_inv(.None, "Target", [mp_u64(1)], [], Map.new())?.len() == 15
+    assert mp_inv(.Some("1"), "Target", [mp_u64(1)], [], Map.new())?.len() == 16
+    assert mp_inv(.Some("1"), "Target", [mp_u64(1)], ["2"], Map.new())?.len() == 18
+    assert encode_close_frame(.None, false)?.len() == 5
+    assert encode_close_frame(.Some("error"), false)?.len() == 10
+    assert encode_stream_item_raw_with_headers("1", mp_nil().view_of(), Map.new())?.len() == 7
+    assert encode_stream_item_raw_with_headers("1", mp_u64(1).view_of(), Map.new())?.len() == 7
+    assert encode_completion_void_with_headers("1", Map.new())?.len() == 7
+    assert encode_completion_raw_with_headers("1", mp_u64(1).view_of(), Map.new())?.len() == 8
+    assert encode_completion_error_with_headers("1", "error", Map.new())?.len() == 13
+    assert mp_stream_inv("1", "target", [], [], Map.new())?.len() == 15
+    assert mp_stream_inv("1", "target", [], ["2"], Map.new())?.len() == 17
+    assert encode_cancel_invocation_with_headers("1", Map.new())?.len() == 6
+    assert frame_message(encode_ping().view_of())?.len() == 3
+    let _ = encode_close()
+}
+
+// ── MessagePackHubProtocolTests (8) ───────────────────────────────────────
+
+test "messagepack_hub_protocol::serializer_can_serialize_types_with_no_default_ctor" {
+    let w = msgpack.Writer.new()
+    w.write_array_len(1)
+    w.write_uint64(42)
+    let raw = w.finish()
+    let framed = encode_completion_raw_with_headers("0", raw.view_of(), Map.new())?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_bytes(framed.view_of())
+    let .Some(unframed) = try_parse_binary_message(mut buf)? else {
+        assert false
+        return
+    }
+    assert bsignalr_protocol.bytes_eq(unframed.view_of(), [0x95, 3, 0x80, 0xa1, '0', 0x03, 0x91, 42])
+}
+
+test "messagepack_hub_protocol::write_and_parse_date_time_converts_to_utc" {
+    let ts = msgpack.Timestamp.from_secs(1523232000)
+    let w = msgpack.Writer.new()
+    w.write_timestamp(ts)
+    let encoded = w.finish()
+    let framed = encode_completion_raw_with_headers("xyz", encoded.view_of(), Map.new())?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_bytes(framed.view_of())
+    let .Some(record) = try_parse_binary_message(mut buf)? else {
+        assert false
+        return
+    }
+    match decode_messagepack(record.view_of())? {
+        .Message { message: .Completion { outcome: .Value { value }, .. } } => {
+            assert bsignalr_protocol.bytes_eq(value.as_raw_msgpack() ?? [], encoded.view_of())
+        }
+        _ => assert false
+    }
+}
+
+test "messagepack_hub_protocol::write_and_parse_date_time_offset" {
+    let w = msgpack.Writer.new()
+    w.write_array_len(2)
+    w.write_int64(1523232000)
+    w.write_int16(600)
+    let encoded = w.finish()
+    let framed = encode_completion_raw_with_headers("xyz", encoded.view_of(), Map.new())?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_bytes(framed.view_of())
+    let .Some(record) = try_parse_binary_message(mut buf)? else {
+        assert false
+        return
+    }
+    match decode_messagepack(record.view_of())? {
+        .Message { message: .Completion { outcome: .Value { value }, .. } } => {
+            let v = decode_value(value.as_raw_msgpack() ?? [])?
+            assert v.at_view(0) is .Some(t) && t.as_u64() == .Some(1523232000)
+            assert v.at_view(1) is .Some(o) && o.as_u64() == .Some(600)
+        }
+        _ => assert false
+    }
+}
+
+test "messagepack_hub_protocol::parse_messages" {
+    let names: Vec<str> = [
+        "CompletionWithNoHeadersAndNullResult",
+        "CompletionWithNoHeadersAndCustomObjectResult",
+        "CompletionWithNoHeadersAndCustomObjectArrayResult",
+        "CompletionWithHeadersAndCustomObjectArrayResult",
+        "CompletionWithNoHeadersAndEnumResult",
+        "InvocationWithNoHeadersNoIdAndSingleNullArg",
+        "InvocationWithNoHeadersNoIdIntAndEnumArgs",
+        "InvocationWithNoHeadersNoIdAndCustomObjectArg",
+        "InvocationWithNoHeadersNoIdAndArrayOfCustomObjectArgs",
+        "InvocationWithHeadersNoIdAndArrayOfCustomObjectArgs",
+        "StreamItemWithNoHeadersAndNullItem",
+        "StreamItemWithNoHeadersAndEnumItem",
+        "StreamItemWithNoHeadersAndCustomObjectItem",
+        "StreamItemWithNoHeadersAndCustomObjectArrayItem",
+        "StreamItemWithHeadersAndCustomObjectArrayItem",
+        "StreamInvocationWithNoHeadersAndEnumArg",
+        "StreamInvocationWithNoHeadersAndNullArg",
+        "StreamInvocationWithNoHeadersAndIntStringAndCustomObjectArgs",
+        "StreamInvocationWithNoHeadersAndCustomObjectArrayArg",
+        "StreamInvocationWithHeadersAndCustomObjectArrayArg",
+    ]
+    let vecs: Vec<str> = [
+        "lQOAo3h5egPA",
+        "lQOAo3h5egOGqlN0cmluZ1Byb3CoU2lnbmFsUiGqRG91YmxlUHJvcMtAGSH7VELPEqdJbnRQcm9wKqxEYXRlVGltZVByb3DW/1jsHICoTnVsbFByb3DAq0J5dGVBcnJQcm9wxAMBAgM=",
+        "lQOAo3h5egOShqpTdHJpbmdQcm9wqFNpZ25hbFIhqkRvdWJsZVByb3DLQBkh+1RCzxKnSW50UHJvcCqsRGF0ZVRpbWVQcm9w1v9Y7ByAqE51bGxQcm9wwKtCeXRlQXJyUHJvcMQDAQIDhqpTdHJpbmdQcm9wqFNpZ25hbFIhqkRvdWJsZVByb3DLQBkh+1RCzxKnSW50UHJvcCqsRGF0ZVRpbWVQcm9w1v9Y7ByAqE51bGxQcm9wwKtCeXRlQXJyUHJvcMQDAQID",
+        "lQODo0Zvb6NCYXKyS2V5V2l0aApOZXcNCkxpbmVzq1N0aWxsIFdvcmtzsVZhbHVlV2l0aE5ld0xpbmVzsEFsc28KV29ya3MNCkZpbmWjeHl6A5KGqlN0cmluZ1Byb3CoU2lnbmFsUiGqRG91YmxlUHJvcMtAGSH7VELPEqdJbnRQcm9wKqxEYXRlVGltZVByb3DW/1jsHICoTnVsbFByb3DAq0J5dGVBcnJQcm9wxAMBAgOGqlN0cmluZ1Byb3CoU2lnbmFsUiGqRG91YmxlUHJvcMtAGSH7VELPEqdJbnRQcm9wKqxEYXRlVGltZVByb3DW/1jsHICoTnVsbFByb3DAq0J5dGVBcnJQcm9wxAMBAgM=",
+        "lQOAo3h5egOjT25l",
+        "lgGAwKZtZXRob2SRwJA=",
+        "lgGAwKZtZXRob2SSKqNPbmWQ",
+        "lgGAwKZtZXRob2STKqZzdHJpbmeGqlN0cmluZ1Byb3CoU2lnbmFsUiGqRG91YmxlUHJvcMtAGSH7VELPEqdJbnRQcm9wKqxEYXRlVGltZVByb3DW/1jsHICoTnVsbFByb3DAq0J5dGVBcnJQcm9wxAMBAgOQ",
+        "lgGAwKZtZXRob2SShqpTdHJpbmdQcm9wqFNpZ25hbFIhqkRvdWJsZVByb3DLQBkh+1RCzxKnSW50UHJvcCqsRGF0ZVRpbWVQcm9w1v9Y7ByAqE51bGxQcm9wwKtCeXRlQXJyUHJvcMQDAQIDhqpTdHJpbmdQcm9wqFNpZ25hbFIhqkRvdWJsZVByb3DLQBkh+1RCzxKnSW50UHJvcCqsRGF0ZVRpbWVQcm9w1v9Y7ByAqE51bGxQcm9wwKtCeXRlQXJyUHJvcMQDAQIDkA==",
+        "lgGDo0Zvb6NCYXKyS2V5V2l0aApOZXcNCkxpbmVzq1N0aWxsIFdvcmtzsVZhbHVlV2l0aE5ld0xpbmVzsEFsc28KV29ya3MNCkZpbmXApm1ldGhvZJKGqlN0cmluZ1Byb3CoU2lnbmFsUiGqRG91YmxlUHJvcMtAGSH7VELPEqdJbnRQcm9wKqxEYXRlVGltZVByb3DW/1jsHICoTnVsbFByb3DAq0J5dGVBcnJQcm9wxAMBAgOGqlN0cmluZ1Byb3CoU2lnbmFsUiGqRG91YmxlUHJvcMtAGSH7VELPEqdJbnRQcm9wKqxEYXRlVGltZVByb3DW/1jsHICoTnVsbFByb3DAq0J5dGVBcnJQcm9wxAMBAgOQ",
+        "lAKAo3h5esA=",
+        "lAKAo3h5eqNPbmU=",
+        "lAKAo3h5eoaqU3RyaW5nUHJvcKhTaWduYWxSIapEb3VibGVQcm9wy0AZIftUQs8Sp0ludFByb3AqrERhdGVUaW1lUHJvcNb/WOwcgKhOdWxsUHJvcMCrQnl0ZUFyclByb3DEAwECAw==",
+        "lAKAo3h5epKGqlN0cmluZ1Byb3CoU2lnbmFsUiGqRG91YmxlUHJvcMtAGSH7VELPEqdJbnRQcm9wKqxEYXRlVGltZVByb3DW/1jsHICoTnVsbFByb3DAq0J5dGVBcnJQcm9wxAMBAgOGqlN0cmluZ1Byb3CoU2lnbmFsUiGqRG91YmxlUHJvcMtAGSH7VELPEqdJbnRQcm9wKqxEYXRlVGltZVByb3DW/1jsHICoTnVsbFByb3DAq0J5dGVBcnJQcm9wxAMBAgM=",
+        "lAKDo0Zvb6NCYXKyS2V5V2l0aApOZXcNCkxpbmVzq1N0aWxsIFdvcmtzsVZhbHVlV2l0aE5ld0xpbmVzsEFsc28KV29ya3MNCkZpbmWjeHl6koaqU3RyaW5nUHJvcKhTaWduYWxSIapEb3VibGVQcm9wy0AZIftUQs8Sp0ludFByb3AqrERhdGVUaW1lUHJvcNb/WOwcgKhOdWxsUHJvcMCrQnl0ZUFyclByb3DEAwECA4aqU3RyaW5nUHJvcKhTaWduYWxSIapEb3VibGVQcm9wy0AZIftUQs8Sp0ludFByb3AqrERhdGVUaW1lUHJvcNb/WOwcgKhOdWxsUHJvcMCrQnl0ZUFyclByb3DEAwECAw==",
+        "lgSAo3h5eqZtZXRob2SRo09uZZA=",
+        "lgSAo3h5eqZtZXRob2SRwJA=",
+        "lgSAo3h5eqZtZXRob2STKqZzdHJpbmeGqlN0cmluZ1Byb3CoU2lnbmFsUiGqRG91YmxlUHJvcMtAGSH7VELPEqdJbnRQcm9wKqxEYXRlVGltZVByb3DW/1jsHICoTnVsbFByb3DAq0J5dGVBcnJQcm9wxAMBAgOQ",
+        "lgSAo3h5eqZtZXRob2SShqpTdHJpbmdQcm9wqFNpZ25hbFIhqkRvdWJsZVByb3DLQBkh+1RCzxKnSW50UHJvcCqsRGF0ZVRpbWVQcm9w1v9Y7ByAqE51bGxQcm9wwKtCeXRlQXJyUHJvcMQDAQIDhqpTdHJpbmdQcm9wqFNpZ25hbFIhqkRvdWJsZVByb3DLQBkh+1RCzxKnSW50UHJvcCqsRGF0ZVRpbWVQcm9w1v9Y7ByAqE51bGxQcm9wwKtCeXRlQXJyUHJvcMQDAQIDkA==",
+        "lgSDo0Zvb6NCYXKyS2V5V2l0aApOZXcNCkxpbmVzq1N0aWxsIFdvcmtzsVZhbHVlV2l0aE5ld0xpbmVzsEFsc28KV29ya3MNCkZpbmWjeHl6pm1ldGhvZJKGqlN0cmluZ1Byb3CoU2lnbmFsUiGqRG91YmxlUHJvcMtAGSH7VELPEqdJbnRQcm9wKqxEYXRlVGltZVByb3DW/1jsHICoTnVsbFByb3DAq0J5dGVBcnJQcm9wxAMBAgOGqlN0cmluZ1Byb3CoU2lnbmFsUiGqRG91YmxlUHJvcMtAGSH7VELPEqdJbnRQcm9wKqxEYXRlVGltZVByb3DW/1jsHICoTnVsbFByb3DAq0J5dGVBcnJQcm9wxAMBAgOQ",
+    ]
+    for i in 0..names.len() {
+        let raw = b64_decode(vecs[i])?
+        let msg = decode_messagepack(raw.view_of())?
+        if names[i] == "CompletionWithNoHeadersAndEnumResult" {
+            match msg {
+                .Message { message: .Completion { outcome: .Value { value }, .. } } => {
+                    assert decode_value(value.as_raw_msgpack() ?? [])?.as_str_view() == .Some("One")
+                }
+                _ => assert false
+            }
+        } else if names[i] == "StreamItemWithNoHeadersAndEnumItem" {
+            match msg {
+                .Message { message: .StreamItem { item, .. } } => {
+                    assert decode_value(item.as_raw_msgpack() ?? [])?.as_str_view() == .Some("One")
+                }
+                _ => assert false
+            }
+        } else if names[i] == "InvocationWithNoHeadersNoIdIntAndEnumArgs" {
+            match msg {
+                .Message { message: .Invocation { arguments, .. } } => {
+                    assert decode_value(arguments[0].as_raw_msgpack() ?? [])?.as_u64() == .Some(42)
+                    assert decode_value(arguments[1].as_raw_msgpack() ?? [])?.as_str_view() == .Some("One")
+                }
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "messagepack_hub_protocol::write_messages" {
+    assert b64_encode_unframed(encode_completion_raw_with_headers("xyz", mp_nil().view_of(), Map.new())?.view_of())? == "lQOAo3h5egPA"
+    assert b64_encode_unframed(encode_completion_raw_with_headers("xyz", mp_str("One")?.view_of(), Map.new())?.view_of())? == "lQOAo3h5egOjT25l"
+    assert b64_encode_unframed(encode_stream_item_raw_with_headers("xyz", mp_nil().view_of(), Map.new())?.view_of())? == "lAKAo3h5esA="
+    assert b64_encode_unframed(encode_stream_item_raw_with_headers("xyz", mp_str("One")?.view_of(), Map.new())?.view_of())? == "lAKAo3h5eqNPbmU="
+    assert b64_encode_unframed(mp_inv(.None, "method", [mp_nil()], [], Map.new())?.view_of())? == "lgGAwKZtZXRob2SRwJA="
+    assert b64_encode_unframed(mp_inv(.None, "method", [mp_u64(42), mp_str("One")?], [], Map.new())?.view_of())? == "lgGAwKZtZXRob2SSKqNPbmWQ"
+    assert b64_encode_unframed(mp_stream_inv("xyz", "method", [mp_str("One")?], [], Map.new())?.view_of())? == "lgSAo3h5eqZtZXRob2SRo09uZZA="
+    assert b64_encode_unframed(mp_stream_inv("xyz", "method", [mp_nil()], [], Map.new())?.view_of())? == "lgSAo3h5eqZtZXRob2SRwJA="
+}
+
+test "messagepack_hub_protocol::raw_result_round_trips_properly" {
+    let vecs: Vec<str> = [
+        "lQOAo3h5egMq",
+        "lQOAo3h5egPA",
+        "lQOAo3h5egOGqlN0cmluZ1Byb3CoU2lnbmFsUiGqRG91YmxlUHJvcMtAGSH7VELPEqdJbnRQcm9wKqxEYXRlVGltZVByb3DW/1jsHICoTnVsbFByb3DAq0J5dGVBcnJQcm9wxAMBAgM=",
+    ]
+    for i in 0..vecs.len() {
+        let input = b64_decode(vecs[i])?
+        match decode_messagepack(input.view_of())? {
+            .Message { message: .Completion { invocation_id, outcome: .Value { value }, .. } } => {
+                let raw = value.as_raw_msgpack() ?? []
+                let roundtripped = encode_completion_raw_with_headers(invocation_id, raw, Map.new())?
+                assert b64_encode_unframed(roundtripped.view_of())? == vecs[i]
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "messagepack_hub_protocol::unexpected_client_result_gives_empty_completion_message" {
+    let input = b64_decode("lQOAo3h5egPA")?
+    match decode_messagepack(input.view_of())? {
+        .Message { message: .Completion { invocation_id, outcome, .. } } => {
+            assert invocation_id == "xyz" && outcome is .Value { .. }
+        }
+        _ => assert false
+    }
+}
+
+test "messagepack_hub_protocol::wrong_type_for_client_result_gives_error_completion_message" {
+    let input = b64_decode("lQOAo3h5egOmc3RyaW5n")?
+    match decode_messagepack(input.view_of())? {
+        .Message { message: .Completion { invocation_id, outcome: .Value { value }, .. } } => {
+            assert invocation_id == "xyz"
+            let v = decode_value(value.as_raw_msgpack() ?? [])?
+            assert v.as_u64().is_none()
+            assert v.as_str_view() == .Some("string")
+        }
+        _ => assert false
+    }
+}

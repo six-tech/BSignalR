@@ -1,0 +1,14 @@
+namespace bsignalr_protocol
+
+/// Service seam implemented by JSON (`JsonHubProtocol`) and MessagePack (`MessagePackHubProtocol`)
+/// hub protocols.
+pub service HubProtocol {
+    /// Returns the protocol kind (`Json` or `MessagePack`).
+    fn kind() -> HubProtocolKind
+    /// Returns the transfer format required by this protocol (`Text` or `Binary`).
+    fn transfer_format() -> TransferFormat
+    /// Encodes a single `HubMessage` into its framed wire bytes.
+    fn encode(msg: HubMessage) -> Vec<u8> fails { ProtocolError }
+    /// Decodes all complete messages from `buf`, leaving any incomplete trailing bytes in `buf`.
+    fn decode_frames(mut buf: std.bytes.Bytes) -> Vec<HubMessage> fails { ProtocolError }
+}

@@ -1,0 +1,173 @@
+namespace bsignalr_protocol
+
+// Blood replaces Rust's `MaybeSend`, `MaybeSendSync`, `BoxFuture`, and poison-recovering
+// `LockExt`/`RwLockExt` traits with explicit ownership modes (`borrow`/`mut`/`move`),
+// `service`/`layer` seams, and `std.sync.Mutex` / `Channel`. This module holds pure byte,
+// ASCII, and header-key sorting helpers shared across protocol codecs with zero host effects.
+
+/// Returns whether `b` is an ASCII whitespace byte (space, tab, LF, VT, FF, or CR).
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0b || b == 0x0c || b == 0x0d
+}
+
+/// Returns whether every byte in `bytes` is ASCII whitespace (or `bytes` is empty).
+pub fn all_ascii_ws(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        if !is_ascii_ws(bytes[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns whether `bytes` is empty or contains only ASCII whitespace.
+pub fn trim_ascii_start_idx(bytes: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < bytes.len() && is_ascii_ws(bytes[i]) {
+        i += 1
+    }
+    i
+}
+
+/// Returns whether a string starts with ASCII `{` after optional ASCII whitespace.
+pub fn starts_with_json_object(s: str) -> bool {
+    let i: u64 = 0
+    let n: u64 = s.len()
+    while i < n && is_ascii_ws(s.byte(i)) {
+        i += 1
+    }
+    i < n && s.byte(i) == 0x7b
+}
+
+/// Converts a slice of bytes to an owned `Vec<u8>`.
+pub fn slice_to_vec(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        out.push(bytes[i])
+    }
+    out
+}
+
+/// Returns a sub-slice copy of `bytes[from..to]`.
+pub fn copy_range(bytes: [u8], from: u64, to: u64) -> Vec<u8> {
+    if from >= to || from >= bytes.len() {
+        return []
+    }
+    let end: u64 = if to < bytes.len() { to } else { bytes.len() }
+    let out: Vec<u8> = Vec.with_capacity(end - from)
+    for i in from..end {
+        out.push(bytes[i])
+    }
+    out
+}
+
+/// Appends all bytes from `src` to `dst`.
+pub fn extend_vec(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        dst.push(src[i])
+    }
+}
+
+/// Converts bytes to UTF-8 `str`, replacing any invalid sequences with U+FFFD lossily.
+pub fn bytes_to_str_lossy(bytes: [u8]) -> str {
+    let exact: Option<str> = try {
+        let s: str = std.text.from_utf8_slice(bytes)?
+        Option.Some(s)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    if exact is .Some(ok) {
+        return ok
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        let seq_len: u64 = std.text.scalar_len(b)
+        if seq_len == 0 || i + seq_len > bytes.len() {
+            out.push_bytes([0xef, 0xbf, 0xbd])
+            i += 1
+        } else {
+            let valid: Option<str> = try {
+                let s: str = std.text.from_utf8_slice(bytes[i..i + seq_len])?
+                Option.Some(s)
+            } catch {
+                std.Malformed { .. } => Option.None
+            }
+            match valid {
+                .Some(ch) => {
+                    out.push_str(ch)
+                    i += seq_len
+                }
+                .None => {
+                    out.push_bytes([0xef, 0xbf, 0xbd])
+                    i += 1
+                }
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Returns the keys of a `Map<str, str>` sorted lexicographically by UTF-8 byte order so wire
+/// output matches Rust `BTreeMap` byte-for-byte.
+pub fn sorted_map_keys(m: Map<str, str>) -> Vec<str> {
+    let keys: Vec<str> = []
+    let kv = m.keys_view()
+    for i in 0..kv.len() {
+        keys.push(kv[i].clone())
+    }
+    keys.sort()
+    keys
+}
+
+/// Returns whether a string contains a given substring byte-exact.
+pub fn slice_find_byte(bytes: [u8], from: u64, needle: u8) -> Option<u64> {
+    let i: u64 = from
+    while i < bytes.len() {
+        if bytes[i] == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Returns whether two byte slices are equal.
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns a `Vec<u8>` holding the UTF-8 bytes of `s`.
+pub fn str_to_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+/// Clones a `Map<str, str>`.
+pub fn clone_str_map(m: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let kv = m.keys_view()
+    for i in 0..kv.len() {
+        let k: str = kv[i].clone()
+        let v: str = m.lookup(k.clone()) ?? ""
+        out.insert(k, v)
+    }
+    out
+}
+
+/// Clones a `Vec<str>`.
+pub fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}

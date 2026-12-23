@@ -1,0 +1,205 @@
+namespace bsignalr_protocol
+
+/// Identifies the SignalR hub serialization protocol negotiated on a connection.
+@derive(Copy, Eq, Hash, Show)
+pub enum HubProtocolKind {
+    /// Text-based JSON Hub Protocol (`0x1E` record separator framing).
+    Json
+    /// Binary MessagePack Hub Protocol (unsigned 32-bit LEB128 varint length prefix framing).
+    MessagePack
+}
+
+/// Identifies the wire transfer format required by a hub protocol or transport.
+@derive(Copy, Eq, Hash, Show)
+pub enum TransferFormat {
+    /// UTF-8 text messages.
+    Text
+    /// Raw binary messages.
+    Binary
+}
+
+/// Identifies an ASP.NET Core SignalR transport mechanism.
+@derive(Copy, Eq, Hash, Show)
+pub enum TransportKind {
+    /// Full-duplex WebSockets transport (supports `Text` and `Binary`).
+    WebSockets
+    /// Server-Sent Events transport (`Text` only).
+    ServerSentEvents
+    /// HTTP Long Polling transport (supports `Text` and `Binary`).
+    LongPolling
+}
+
+/// A bitmask set of SignalR transports. Every transport is enabled in `Transports.all()`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Transports {
+    pub bits: u8
+}
+
+/// Bit flag for WebSockets transport.
+pub const TRANSPORT_BIT_WEBSOCKETS: u8 = 1
+/// Bit flag for Server-Sent Events transport.
+pub const TRANSPORT_BIT_SSE: u8 = 2
+/// Bit flag for Long Polling transport.
+pub const TRANSPORT_BIT_LONG_POLLING: u8 = 4
+/// Bit mask containing all three supported transports.
+pub const TRANSPORT_BIT_ALL: u8 = 7
+
+/// Returns the wire protocol name used in SignalR handshake messages.
+pub fn protocol_name(kind: HubProtocolKind) -> str {
+    match kind {
+        .Json => "json"
+        .MessagePack => "messagepack"
+    }
+}
+
+/// Resolves a hub protocol from its handshake name (case-insensitively, matching ASP.NET Core).
+pub fn hub_protocol_from_name(name: str) -> Option<HubProtocolKind> {
+    if std.text.eq_fold(name, "json") {
+        return .Some(.Json)
+    }
+    if std.text.eq_fold(name, "messagepack") {
+        return .Some(.MessagePack)
+    }
+    .None
+}
+
+/// Returns the transfer format required by the given hub protocol.
+pub fn transfer_format_of(kind: HubProtocolKind) -> TransferFormat {
+    match kind {
+        .Json => .Text
+        .MessagePack => .Binary
+    }
+}
+
+/// Returns the negotiate transfer format string expected for a hub protocol (`"Text"` or `"Binary"`).
+pub fn protocol_transfer_format_name(kind: HubProtocolKind) -> str {
+    transfer_format_name(transfer_format_of(kind))
+}
+
+/// Returns the latest SignalR Hub Protocol version implemented (`2`).
+pub fn hub_protocol_version(kind: HubProtocolKind) -> u8 {
+    match kind {
+        .Json => 2
+        .MessagePack => 2
+    }
+}
+
+/// Returns whether a numeric hub protocol version is supported (`1` or `2`).
+pub fn hub_protocol_supports_version(kind: HubProtocolKind, version: u8) -> bool {
+    let _ = kind
+    version == 1 || version == 2
+}
+
+/// Returns the transfer format's name in negotiate responses (`"Text"` or `"Binary"`).
+pub fn transfer_format_name(format: TransferFormat) -> str {
+    match format {
+        .Text => "Text"
+        .Binary => "Binary"
+    }
+}
+
+/// Parses a negotiate transfer format name.
+pub fn transfer_format_from_name(name: str) -> Option<TransferFormat> {
+    if name == "Text" {
+        return .Some(.Text)
+    }
+    if name == "Binary" {
+        return .Some(.Binary)
+    }
+    .None
+}
+
+/// Returns the transport's name in negotiate responses (`availableTransports[].transport`).
+pub fn transport_name(kind: TransportKind) -> str {
+    match kind {
+        .WebSockets => "WebSockets"
+        .ServerSentEvents => "ServerSentEvents"
+        .LongPolling => "LongPolling"
+    }
+}
+
+/// Parses a transport name from a negotiate response.
+pub fn transport_from_name(name: str) -> Option<TransportKind> {
+    if name == "WebSockets" {
+        return .Some(.WebSockets)
+    }
+    if name == "ServerSentEvents" {
+        return .Some(.ServerSentEvents)
+    }
+    if name == "LongPolling" {
+        return .Some(.LongPolling)
+    }
+    .None
+}
+
+/// Returns the bit flag for a transport kind.
+pub fn transport_bit(kind: TransportKind) -> u8 {
+    match kind {
+        .WebSockets => TRANSPORT_BIT_WEBSOCKETS
+        .ServerSentEvents => TRANSPORT_BIT_SSE
+        .LongPolling => TRANSPORT_BIT_LONG_POLLING
+    }
+}
+
+/// Returns whether a transport supports a transfer format (`ServerSentEvents` is `Text`-only).
+pub fn transport_supports_format(transport: TransportKind, format: TransferFormat) -> bool {
+    match (transport, format) {
+        (.ServerSentEvents, .Binary) => false
+        _ => true
+    }
+}
+
+/// Constructs an empty transport bitmask.
+pub fn Transports.none() -> Transports {
+    Transports { bits: 0 }
+}
+
+/// Constructs a bitmask enabling only WebSockets.
+pub fn Transports.web_sockets() -> Transports {
+    Transports { bits: TRANSPORT_BIT_WEBSOCKETS }
+}
+
+/// Constructs a bitmask enabling only Server-Sent Events.
+pub fn Transports.server_sent_events() -> Transports {
+    Transports { bits: TRANSPORT_BIT_SSE }
+}
+
+/// Constructs a bitmask enabling only Long Polling.
+pub fn Transports.long_polling() -> Transports {
+    Transports { bits: TRANSPORT_BIT_LONG_POLLING }
+}
+
+/// Constructs a bitmask enabling all supported transports.
+pub fn Transports.all() -> Transports {
+    Transports { bits: TRANSPORT_BIT_ALL }
+}
+
+/// Constructs a bitmask containing a single transport kind.
+pub fn Transports.from_kind(kind: TransportKind) -> Transports {
+    Transports { bits: transport_bit(kind) }
+}
+
+/// Returns the union of two transport sets.
+pub fn Transports.union(a: Transports, b: Transports) -> Transports {
+    Transports { bits: a.bits | b.bits }
+}
+
+/// Returns the union of `self` with another transport kind.
+pub fn Transports.with(t: Transports, kind: TransportKind) -> Transports {
+    Transports { bits: t.bits | transport_bit(kind) }
+}
+
+/// Returns whether `kind` is enabled in this transport set.
+pub fn Transports.contains(t: Transports, kind: TransportKind) -> bool {
+    (t.bits & transport_bit(kind)) != 0
+}
+
+/// Returns whether this transport set contains exactly `kind`.
+pub fn Transports.is_only(t: Transports, kind: TransportKind) -> bool {
+    t.bits == transport_bit(kind)
+}
+
+/// Returns whether no transport is enabled.
+pub fn Transports.is_empty(t: Transports) -> bool {
+    t.bits == 0
+}

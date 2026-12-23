@@ -1,0 +1,46 @@
+namespace bsignalr_protocol
+
+/// Decodes all complete `0x1E`-delimited JSON hub messages from `buf`, leaving any incomplete
+/// trailing bytes in `buf`. Unknown message types are ignored for forward compatibility.
+pub fn json_decode_frames(mut buf: std.bytes.Bytes) -> Vec<HubMessage> fails { ProtocolError } {
+    let out: Vec<HubMessage> = []
+    let bytes = buf.view_of()
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let .Some(span) = try_parse_text_at(bytes, pos) else {
+            break
+        }
+        if span.end > span.start {
+            let record = try {
+                std.text.from_utf8_slice(bytes[span.start..span.end])?
+            } catch {
+                std.Malformed { .. } => fail protocol_err("a text frame is not UTF-8")
+            }
+            if decode_json_hub_message(record)? is .Some(msg) {
+                out.push(move msg)
+            }
+        }
+        pos = span.next
+    }
+    let rest = copy_range(bytes, pos, bytes.len())
+    let next_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rest.len())
+    next_buf.push_bytes(rest.view_of())
+    buf = move next_buf
+    out
+}
+
+/// Default JSON `HubProtocol` implementation using `0x1E` framing and `std.json`.
+pub layer JsonHubProtocol: HubProtocol {
+    fn kind() -> HubProtocolKind {
+        .Json
+    }
+    fn transfer_format() -> TransferFormat {
+        .Text
+    }
+    fn encode(msg: HubMessage) -> Vec<u8> fails { ProtocolError } {
+        encode_json_hub_message(msg)?
+    }
+    fn decode_frames(mut buf: std.bytes.Bytes) -> Vec<HubMessage> fails { ProtocolError } {
+        json_decode_frames(mut buf)?
+    }
+}

@@ -1,0 +1,399 @@
+namespace bsignalr_protocol
+
+/// Log target of stateful sequencing records.
+pub const TRACE_TARGET: str = "bsignalr::stateful"
+
+/// Returned when a writer for a superseded physical transport tries to track a frame.
+pub const STALE_TRANSPORT: str = "the connection was lost before the message was sent"
+
+/// Configuration setting name for replay buffer sizing.
+priv const BUFFER_SETTING: str = "StatefulReconnectConfig.buffer_size_bytes"
+
+/// Minimum interval between cumulative `Ack` frames (1000 ms, matching ASP.NET Core `MessageBuffer.AckRate`).
+pub const ACK_INTERVAL_MS: u64 = 1000
+
+/// SignalR stateful reconnect `Ack` control message (`type: 8`).
+@derive(Copy, Eq, Show)
+pub struct Ack {
+    pub sequence_id: u64
+}
+
+/// Creates an `Ack` for `sequence_id`.
+pub fn Ack.new(sequence_id: u64) -> Ack {
+    Ack { sequence_id }
+}
+
+/// Encodes an `Ack` as a `0x1E`-terminated JSON frame.
+pub fn Ack.to_json(a: Ack) -> str {
+    "{\"type\":8,\"sequenceId\":${a.sequence_id}}\u{001e}"
+}
+
+/// SignalR stateful reconnect `Sequence` control message (`type: 9`).
+@derive(Copy, Eq, Show)
+pub struct Sequence {
+    pub sequence_id: u64
+}
+
+/// Creates a `Sequence` starting at `sequence_id`.
+pub fn Sequence.new(sequence_id: u64) -> Sequence {
+    Sequence { sequence_id }
+}
+
+/// Encodes a `Sequence` as a `0x1E`-terminated JSON frame.
+pub fn Sequence.to_json(s: Sequence) -> str {
+    "{\"type\":9,\"sequenceId\":${s.sequence_id}}\u{001e}"
+}
+
+/// Validates that a stateful sequence ID is non-zero (SignalR sequence IDs start at `1`).
+pub fn validate_sequence_id(sequence_id: u64) -> u64 fails { ProtocolError } {
+    if sequence_id == 0 {
+        fail protocol_err("SignalR stateful sequence ids start at 1")
+    }
+    sequence_id
+}
+
+/// Decodes a JSON `Ack` or `Sequence` record of `expected` type into its sequence ID.
+pub fn decode_json_control(text: str, expected: MessageType) -> u64 fails { ProtocolError } {
+    let parsed = decode_json(text)?
+    match (expected, parsed) {
+        (.Ack, .Message { message: .Ack { sequence_id } }) => sequence_id.to_u64()
+        (.Sequence, .Message { message: .Sequence { sequence_id } }) => sequence_id.to_u64()
+        _ => fail protocol_err("expected a $expected control message")
+    }
+}
+
+/// One serialized application frame retained in `StatefulMessageBuffer` until acknowledged.
+@derive(Eq, Show)
+pub struct BufferedFrame {
+    pub sequence_id: u64
+    pub payload: SerializedFrame
+}
+
+priv fn wrap_inc(x: u64) -> u64 {
+    if x == std.u64.MAX { 0 } else { x + 1 }
+}
+
+/// Clones a `BufferedFrame`.
+pub fn BufferedFrame.duplicate(f: BufferedFrame) -> BufferedFrame {
+    BufferedFrame { sequence_id: f.sequence_id, payload: f.payload.duplicate() }
+}
+
+/// Outcome of attempting to track an outbound frame in `StatefulMessageBuffer`.
+@derive(Copy, Eq, Show)
+pub enum TrackResult {
+    /// Frame was assigned a sequence ID and buffered for sending on the active transport.
+    Buffered { sequence_id: u64 }
+    /// Buffered while transport is detached; the upcoming reconnect resend will deliver it.
+    Held { sequence_id: u64 }
+    /// Control frame (`Ping`, `Close`, `Ack`, `Sequence`) bypassing sequence tracking.
+    Bypass
+    /// Buffer is over capacity or currently resending; caller should apply backpressure.
+    Backpressured
+}
+
+/// Protocol-independent bounded serialized-frame replay buffer for ASP.NET Core 8+ stateful reconnect.
+pub struct StatefulMessageBuffer {
+    priv capacity: u64
+    priv buffered_bytes: u64
+    priv frames: Vec<BufferedFrame>
+    priv head: u64
+    priv next_outgoing: u64
+    priv last_acknowledged: u64
+    priv next_incoming: u64
+    priv highest_incoming: u64
+    priv last_ack_sent: u64
+    priv last_ack_at: Option<u64>
+    priv awaiting_sequence: bool
+    priv detached: bool
+    priv resending: bool
+    priv disposed: bool
+    priv transport_generation: u64
+}
+
+/// Creates a new replay buffer with maximum byte `capacity` (must be `> 0`).
+pub fn StatefulMessageBuffer.new(capacity: u64) -> StatefulMessageBuffer fails { ProtocolError } {
+    if capacity == 0 {
+        fail configuration_err(
+            BUFFER_SETTING,
+            "the stateful reconnect buffer size must be greater than zero",
+        )
+    }
+    empty_buffer(capacity, 0)
+}
+
+priv fn empty_buffer(capacity: u64, generation: u64) -> StatefulMessageBuffer {
+    StatefulMessageBuffer {
+        capacity
+        buffered_bytes: 0
+        frames: []
+        head: 0
+        next_outgoing: 1
+        last_acknowledged: 0
+        next_incoming: 1
+        highest_incoming: 0
+        last_ack_sent: 0
+        last_ack_at: .None
+        awaiting_sequence: false
+        detached: false
+        resending: false
+        disposed: false
+        transport_generation: generation
+    }
+}
+
+priv fn StatefulMessageBuffer.ensure_active(b: StatefulMessageBuffer) fails { ProtocolError } {
+    if b.disposed {
+        fail canceled_err("the stateful connection has ended")
+    }
+}
+
+priv fn StatefulMessageBuffer.compact_frames(mut b: StatefulMessageBuffer) {
+    if b.head >= b.frames.len() {
+        b.frames = []
+        b.head = 0
+        return
+    }
+    if b.head >= 64 && b.head * 2 >= b.frames.len() {
+        let kept: Vec<BufferedFrame> = Vec.with_capacity(b.frames.len() - b.head)
+        for i in b.head..b.frames.len() {
+            kept.push(b.frames[i].duplicate())
+        }
+        b.frames = move kept
+        b.head = 0
+    }
+}
+
+/// Returns the generation counter of the current physical transport.
+pub fn StatefulMessageBuffer.transport_generation(b: StatefulMessageBuffer) -> u64 {
+    b.transport_generation
+}
+
+/// Returns the number of currently buffered unacknowledged bytes.
+pub fn StatefulMessageBuffer.buffered_bytes(b: StatefulMessageBuffer) -> u64 {
+    b.buffered_bytes
+}
+
+/// Returns whether this buffer has been permanently disposed.
+pub fn StatefulMessageBuffer.is_disposed(b: StatefulMessageBuffer) -> bool {
+    b.disposed
+}
+
+/// Returns the number of unacknowledged frames retained.
+pub fn StatefulMessageBuffer.unacknowledged_count(b: StatefulMessageBuffer) -> u64 {
+    b.frames.len() - b.head
+}
+
+/// Tracks a frame for the transport at `generation`; rejects stale transport writers.
+pub fn StatefulMessageBuffer.track_for(
+    mut b: StatefulMessageBuffer,
+    generation: u64,
+    mt: MessageType,
+    payload: SerializedFrame,
+) -> TrackResult fails { ProtocolError } {
+    if generation != b.transport_generation {
+        fail stale_transport_err(STALE_TRANSPORT)
+    }
+    b.track(mt, payload)?
+}
+
+/// Tracks an outbound frame, assigning a monotonic 1-based sequence ID for types `1..=5` only.
+pub fn StatefulMessageBuffer.track(
+    mut b: StatefulMessageBuffer,
+    mt: MessageType,
+    payload: SerializedFrame,
+) -> TrackResult fails { ProtocolError } {
+    b.ensure_active()?
+    if !is_trackable(mt) {
+        return .Bypass
+    }
+    let bytes: u64 = payload.len()
+    if b.resending || b.buffered_bytes > b.capacity {
+        return .Backpressured
+    }
+    let seq: u64 = b.next_outgoing
+    if seq == std.u64.MAX {
+        fail protocol_err("the outgoing stateful sequence counter overflowed")
+    }
+    b.next_outgoing = seq + 1
+    b.buffered_bytes += bytes
+    b.frames.push(BufferedFrame { sequence_id: seq, payload: payload.duplicate() })
+    if b.detached {
+        return .Held { sequence_id: seq }
+    }
+    .Buffered { sequence_id: seq }
+}
+
+/// Applies a received `Ack` or `Sequence` control message.
+pub fn StatefulMessageBuffer.receive_control(
+    mut b: StatefulMessageBuffer,
+    mt: MessageType,
+    sequence_id: u64,
+) fails { ProtocolError } {
+    match mt {
+        .Ack => {
+            let _ = b.acknowledge(sequence_id)?
+        }
+        .Sequence => {
+            b.reset_incoming_sequence(sequence_id)?
+        }
+        _ => {}
+    }
+}
+
+/// Acknowledges all buffered frames up to `sequence_id`, returning bytes released.
+pub fn StatefulMessageBuffer.acknowledge(mut b: StatefulMessageBuffer, sequence_id: u64) -> u64 fails { ProtocolError } {
+    b.ensure_active()?
+    let _ = validate_sequence_id(sequence_id)?
+    if sequence_id >= b.next_outgoing {
+        let highest = b.next_outgoing - 1
+        fail protocol_err("Ack $sequence_id is beyond the highest sent sequence $highest")
+    }
+    if sequence_id <= b.last_acknowledged {
+        return 0
+    }
+    b.last_acknowledged = sequence_id
+    let released: u64 = 0
+    while b.head < b.frames.len() && b.frames[b.head].sequence_id <= sequence_id {
+        let n: u64 = b.frames[b.head].payload.len()
+        b.buffered_bytes -= n
+        released += n
+        b.head += 1
+    }
+    b.compact_frames()
+    released
+}
+
+/// Marks the current physical transport as lost and advances the transport generation.
+pub fn StatefulMessageBuffer.disconnected(mut b: StatefulMessageBuffer) fails { ProtocolError } {
+    b.ensure_active()?
+    b.transport_generation = wrap_inc(b.transport_generation)
+    b.awaiting_sequence = true
+    b.detached = true
+    b.last_ack_sent = 0
+    b.last_ack_at = .None
+}
+
+/// Processes an incoming `Sequence` control message after a reconnect.
+pub fn StatefulMessageBuffer.reset_incoming_sequence(
+    mut b: StatefulMessageBuffer,
+    sequence_id: u64,
+) fails { ProtocolError } {
+    b.ensure_active()?
+    let _ = validate_sequence_id(sequence_id)?
+    if !b.awaiting_sequence {
+        fail protocol_err("a Sequence message arrived while the transport is active")
+    }
+    if b.highest_incoming == std.u64.MAX {
+        fail protocol_err("the incoming stateful sequence counter overflowed")
+    }
+    let maximum: u64 = b.highest_incoming + 1
+    if sequence_id > maximum {
+        fail protocol_err("Sequence $sequence_id leaves a gap after $maximum")
+    }
+    b.next_incoming = sequence_id
+    b.awaiting_sequence = false
+}
+
+/// Returns `true` when an inbound message should be processed or `false` when it is a duplicate.
+pub fn StatefulMessageBuffer.should_process(mut b: StatefulMessageBuffer, mt: MessageType) -> bool fails { ProtocolError } {
+    b.ensure_active()?
+    if !is_trackable(mt) {
+        return true
+    }
+    if b.awaiting_sequence {
+        fail protocol_err("a message arrived before the Sequence message after a resume")
+    }
+    let seq: u64 = b.next_incoming
+    if seq == std.u64.MAX {
+        fail protocol_err("the incoming stateful sequence counter overflowed")
+    }
+    b.next_incoming = seq + 1
+    if seq <= b.highest_incoming {
+        return false
+    }
+    b.highest_incoming = seq
+    true
+}
+
+/// Returns when the next `Ack` is due (milliseconds), if unacknowledged inbound messages exist.
+pub fn StatefulMessageBuffer.acknowledgement_due(b: StatefulMessageBuffer) -> Option<u64> {
+    if b.disposed || b.highest_incoming == 0 || b.highest_incoming <= b.last_ack_sent {
+        return .None
+    }
+    match b.last_ack_at {
+        .Some(at) => {
+            if at > std.u64.MAX - ACK_INTERVAL_MS {
+                .Some(std.u64.MAX)
+            } else {
+                .Some(at + ACK_INTERVAL_MS)
+            }
+        }
+        .None => .Some(0)
+    }
+}
+
+/// Returns the cumulative `Ack` sequence ID due at `now_ms`, if any.
+pub fn StatefulMessageBuffer.take_acknowledgement(
+    mut b: StatefulMessageBuffer,
+    now_ms: u64,
+) -> Option<u64> fails { ProtocolError } {
+    b.ensure_active()?
+    let .Some(due) = b.acknowledgement_due() else {
+        return .None
+    }
+    if now_ms < due {
+        return .None
+    }
+    b.last_ack_sent = b.highest_incoming
+    b.last_ack_at = .Some(now_ms)
+    .Some(b.highest_incoming)
+}
+
+/// Snapshot returned by `begin_resend` containing the starting sequence ID and buffered frames.
+pub struct ResendSnapshot {
+    pub starting_sequence_id: u64
+    pub frames: Vec<BufferedFrame>
+}
+
+/// Begins a resend snapshot after reconnect, returning the starting sequence ID and retained frames.
+pub fn StatefulMessageBuffer.begin_resend(mut b: StatefulMessageBuffer) -> ResendSnapshot fails { ProtocolError } {
+    b.ensure_active()?
+    b.resending = true
+    b.detached = false
+    let start_seq: u64 = if b.head < b.frames.len() {
+        b.frames[b.head].sequence_id
+    } else {
+        b.next_outgoing
+    }
+    let snapshot: Vec<BufferedFrame> = Vec.with_capacity(b.frames.len() - b.head)
+    for i in b.head..b.frames.len() {
+        snapshot.push(b.frames[i].duplicate())
+    }
+    ResendSnapshot { starting_sequence_id: start_seq, frames: move snapshot }
+}
+
+/// Ends the resend that `begin_resend` started.
+pub fn StatefulMessageBuffer.finish_resend(mut b: StatefulMessageBuffer, completed: bool) fails { ProtocolError } {
+    b.ensure_active()?
+    let _ = completed
+    b.resending = false
+}
+
+/// Resets the buffer for a freshly negotiated logical connection on a new generation.
+pub fn StatefulMessageBuffer.renew(mut b: StatefulMessageBuffer) {
+    let next_gen: u64 = wrap_inc(b.transport_generation)
+    b = empty_buffer(b.capacity, next_gen)
+}
+
+/// Permanently disposes the buffer and clears all unacknowledged frames.
+pub fn StatefulMessageBuffer.dispose(mut b: StatefulMessageBuffer) {
+    b.transport_generation = wrap_inc(b.transport_generation)
+    b.disposed = true
+    b.resending = false
+    b.detached = false
+    b.awaiting_sequence = false
+    b.last_ack_sent = 0
+    b.frames = []
+    b.head = 0
+    b.buffered_bytes = 0
+}

@@ -1,0 +1,263 @@
+namespace bsignalr_protocol
+
+/// SignalR Hub Protocol numeric message type discriminator.
+@derive(Copy, Eq, Hash, Show)
+pub enum MessageType {
+    /// Type `1`: invokes a method on the remote endpoint.
+    Invocation
+    /// Type `2`: sends one item of an active stream.
+    StreamItem
+    /// Type `3`: completes an invocation or stream (result, void, or error).
+    Completion
+    /// Type `4`: starts a server-to-client streaming invocation.
+    StreamInvocation
+    /// Type `5`: cancels an in-flight streaming invocation.
+    CancelInvocation
+    /// Type `6`: keep-alive ping.
+    Ping
+    /// Type `7`: closes the connection with an optional error and reconnect hint.
+    Close
+    /// Type `8`: acknowledges receipt of stateful messages up to `sequenceId`.
+    Ack
+    /// Type `9`: resets the starting sequence number after a stateful reconnect.
+    Sequence
+    /// An unknown/future message type code.
+    Other { code: u8 }
+}
+
+/// Returns the wire numeric code for a `MessageType`.
+pub fn message_type_code(mt: MessageType) -> u8 {
+    match mt {
+        .Invocation => 1
+        .StreamItem => 2
+        .Completion => 3
+        .StreamInvocation => 4
+        .CancelInvocation => 5
+        .Ping => 6
+        .Close => 7
+        .Ack => 8
+        .Sequence => 9
+        .Other { code } => code
+    }
+}
+
+/// Converts a numeric SignalR type code to `MessageType`.
+pub fn message_type_from_code(code: u64) -> MessageType {
+    match code {
+        1 => .Invocation
+        2 => .StreamItem
+        3 => .Completion
+        4 => .StreamInvocation
+        5 => .CancelInvocation
+        6 => .Ping
+        7 => .Close
+        8 => .Ack
+        9 => .Sequence
+        _ => {
+            let narrow: u8 = if code <= 255 { code.to_u8() } else { 255 }
+            .Other { code: narrow }
+        }
+    }
+}
+
+/// Whether `mt` consumes a stateful sequence number (hub application messages `1..=5` only).
+pub fn is_trackable(mt: MessageType) -> bool {
+    match mt {
+        .Invocation | .StreamItem | .Completion | .StreamInvocation | .CancelInvocation => true
+        .Ping | .Close | .Ack | .Sequence | .Other { .. } => false
+    }
+}
+
+/// An owned undecoded hub payload (raw JSON text or raw MessagePack bytes).
+@derive(Eq, Show)
+pub enum Payload {
+    /// Raw valid JSON value text.
+    Json { raw: str }
+    /// Raw single MessagePack value bytes.
+    MessagePack { bytes: Vec<u8> }
+}
+
+/// Constructs a JSON `Payload` from raw JSON value text.
+pub fn Payload.json(raw: str) -> Payload {
+    .Json { raw: raw.clone() }
+}
+
+/// Constructs a JSON `Payload` by encoding `value` with `std.json.encode`.
+pub fn Payload.from_json<T: std.Json>(value: T) -> Payload {
+    .Json { raw: std.json.encode(value) }
+}
+
+/// Constructs a JSON `null` payload.
+pub fn Payload.json_null() -> Payload {
+    .Json { raw: "null" }
+}
+
+/// Constructs a MessagePack `Payload` from raw encoded value bytes.
+pub fn Payload.msgpack(bytes: Vec<u8>) -> Payload {
+    .MessagePack { bytes: slice_to_vec(bytes.view_of()) }
+}
+
+/// Clones a `Payload`.
+pub fn Payload.duplicate(p: Payload) -> Payload {
+    match p {
+        .Json { raw } => .Json { raw: raw.clone() }
+        .MessagePack { bytes } => .MessagePack { bytes: slice_to_vec(bytes.view_of()) }
+    }
+}
+
+/// Returns the raw JSON text if this payload is JSON.
+pub fn Payload.as_raw_json(p: Payload) -> Option<str> {
+    match p {
+        .Json { raw } => .Some(raw.clone())
+        .MessagePack { .. } => .None
+    }
+}
+
+/// Returns a borrowed slice of raw MessagePack bytes if this payload is MessagePack.
+pub fn Payload.as_raw_msgpack(p: Payload) -> Option<[u8]> {
+    match p {
+        .Json { .. } => .None
+        .MessagePack { bytes } => .Some(bytes.view_of())
+    }
+}
+
+/// Decodes a JSON payload into `T` using `std.json.decode`.
+pub fn Payload.decode_json<T: std.Json>(p: Payload) -> T fails { ProtocolError } {
+    match p {
+        .Json { raw } => {
+            try {
+                std.json.decode<T>(raw)?
+            } catch {
+                e => fail serialization_err("cannot decode the payload: ${e.format()}")
+            }
+        }
+        .MessagePack { .. } => fail serialization_err("expected JSON payload, got MessagePack")
+    }
+}
+
+/// Decodes a JSON payload into `T`, falling back to case-insensitive key remapping against
+/// `known_fields` when exact decoding fails.
+pub fn Payload.decode_json_ci<T: std.Json>(p: Payload, known_fields: [str]) -> T fails { ProtocolError } {
+    match p {
+        .Json { raw } => decode_case_insensitive<T>(raw, known_fields)?
+        .MessagePack { .. } => fail serialization_err("expected JSON payload, got MessagePack")
+    }
+}
+
+/// Closed outcome of a SignalR `Completion` (type `3`).
+/// Simultaneous `result` and `error` cannot be represented.
+@derive(Eq, Show)
+pub enum CompletionOutcome {
+    /// Void completion or normal end of a stream.
+    Void
+    /// Completion carrying a result payload.
+    Value { value: Payload }
+    /// Completion carrying a remote error message.
+    Error { message: str }
+}
+
+/// Clones a `CompletionOutcome`.
+pub fn CompletionOutcome.duplicate(o: CompletionOutcome) -> CompletionOutcome {
+    match o {
+        .Void => .Void
+        .Value { value } => .Value { value: value.duplicate() }
+        .Error { message } => .Error { message: message.clone() }
+    }
+}
+
+/// Closed 9-variant SignalR hub message. `headers` exist exclusively on message types `1..=5`.
+pub enum HubMessage {
+    /// Type `1`: invokes a method on the remote endpoint.
+    Invocation {
+        headers: Map<str, str>
+        invocation_id: Option<str>
+        target: str
+        arguments: Vec<Payload>
+        stream_ids: Vec<str>
+    }
+    /// Type `2`: sends one item of an active stream.
+    StreamItem {
+        headers: Map<str, str>
+        invocation_id: str
+        item: Payload
+    }
+    /// Type `3`: completes an invocation or stream.
+    Completion {
+        headers: Map<str, str>
+        invocation_id: str
+        outcome: CompletionOutcome
+    }
+    /// Type `4`: starts a server-to-client streaming invocation.
+    StreamInvocation {
+        headers: Map<str, str>
+        invocation_id: str
+        target: str
+        arguments: Vec<Payload>
+        stream_ids: Vec<str>
+    }
+    /// Type `5`: cancels an in-flight streaming invocation.
+    CancelInvocation {
+        headers: Map<str, str>
+        invocation_id: str
+    }
+    /// Type `6`: keep-alive ping (never carries headers).
+    Ping
+    /// Type `7`: closes the connection (`error: .None` is clean; `.Some("")` is an error; never carries headers).
+    Close {
+        error: Option<str>
+        allow_reconnect: Option<bool>
+    }
+    /// Type `8`: acknowledges receipt of stateful messages up to `sequence_id` (never carries headers).
+    Ack {
+        sequence_id: i64
+    }
+    /// Type `9`: resets the starting sequence number after a stateful reconnect (never carries headers).
+    Sequence {
+        sequence_id: i64
+    }
+}
+
+/// Returns the `MessageType` discriminator for a `HubMessage`.
+pub fn HubMessage.message_type(m: HubMessage) -> MessageType {
+    match m {
+        .Invocation { .. } => .Invocation
+        .StreamItem { .. } => .StreamItem
+        .Completion { .. } => .Completion
+        .StreamInvocation { .. } => .StreamInvocation
+        .CancelInvocation { .. } => .CancelInvocation
+        .Ping => .Ping
+        .Close { .. } => .Close
+        .Ack { .. } => .Ack
+        .Sequence { .. } => .Sequence
+    }
+}
+
+/// Returns whether this message consumes a stateful reconnect sequence ID (types `1..=5` only).
+pub fn HubMessage.is_trackable(m: HubMessage) -> bool {
+    let mt: MessageType = m.message_type()
+    bsignalr_protocol.is_trackable(mt)
+}
+
+/// Returns whether a `Close` error value represents a clean close.
+/// Only `.None` is clean; `.Some("")` is treated as an error per SignalR invariants.
+pub fn is_clean_close(error: Option<str>) -> bool {
+    error.is_none()
+}
+
+/// Serializes `value` to JSON followed by `0x1E`.
+pub fn message_to_json<T: std.Json>(value: T) -> str {
+    let encoded: str = std.json.encode(value)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(encoded.len() + 1)
+    out.push_str(encoded)
+    out.push_byte(RECORD_SEPARATOR_BYTE)
+    out.to_str() ?? ""
+}
+
+/// Parses a single JSON message record into `T`, mapping decode errors to `ProtocolError.Protocol`.
+pub fn parse_json_message<T: std.Json>(record: str) -> T fails { ProtocolError } {
+    try {
+        std.json.decode<T>(record)?
+    } catch {
+        e => fail protocol_err("cannot parse the message: ${e.format()}")
+    }
+}

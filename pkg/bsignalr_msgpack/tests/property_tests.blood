@@ -1,0 +1,121 @@
+namespace bsignalr_msgpack
+
+// Deterministic MessagePack varint boundary, overflow, and multi-frame round-trip vector tests.
+
+@derive(Copy)
+priv struct MpRng {
+    state: u64
+}
+
+@overflow(wrap)
+priv fn mp_add(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn mp_mix(s: u64) -> u64 {
+    let z: u64 = s + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+priv fn MpRng.next_u64(mut rng: MpRng) -> u64 {
+    let next_state: u64 = mp_add(rng.state, 0x9e3779b97f4a7c15)
+    rng.state = next_state
+    mp_mix(next_state)
+}
+
+test "msgpack_varint_boundary_vectors_and_overflow_rejection" {
+    let boundaries: Vec<u64> = [
+        0, 1, 127, 128, 16383, 16384, 2097151, 2097152, 268435455, 268435456, 2147483647,
+    ]
+    let expected_lens: Vec<u64> = [1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
+    for i in 0..boundaries.len() {
+        let enc = encode_varint(boundaries[i])?
+        assert enc.len() == expected_lens[i]
+        let dec = decode_varint(enc.view_of())?
+        assert dec.length == boundaries[i]
+        assert dec.consumed == enc.len()
+    }
+    let bad_prefixes: Vec<Vec<u8>> = [
+        [0x80, 0x80, 0x80, 0x80, 0x08],
+        [0xff, 0xff, 0xff, 0xff, 0x08],
+        [0xff, 0xff, 0xff, 0xff, 0x7f],
+        [0x80, 0x80, 0x80, 0x80, 0x80],
+        [0x80, 0x80, 0x80, 0x80, 0x80, 0x01],
+    ]
+    for i in 0..bad_prefixes.len() {
+        let res: Result<bsignalr_protocol.VarintDecode, bsignalr_protocol.ProtocolError> = try {
+            Result.Ok(decode_varint(bad_prefixes[i].view_of())?)
+        } catch { e => Result.Err(e) }
+        assert res is .Err(e) && bsignalr_protocol.is_protocol_err(e)
+    }
+}
+
+test "msgpack_hub_message_concatenated_chunk_roundtrip" {
+    let rng = MpRng { state: 0x0102030405060708 }
+    let stream: Vec<u8> = []
+    let expected_count: u64 = 0
+    for i in 0..32 {
+        let kind_pick = i % 5
+        let framed: Vec<u8> = if kind_pick == 0 {
+            let h: Map<str, str> = Map.new()
+            h.insert("k", "v$i")
+            let inv = bsignalr_protocol.Invocation.create_single("Echo$i", .MessagePack)
+            inv.with_headers(h)
+            inv.with_invocation_id("id$i")
+            let w = msgpack.Writer.new()
+            w.write_uint64(rng.next_u64() % 10000)
+            let arg = w.finish()
+            inv.with_raw_msgpack_argument(arg.view_of())?
+            encode_invocation_frame(inv)?
+        } else if kind_pick == 1 {
+            encode_completion_raw_with_headers("c$i", [0xc3], Map.new())?
+        } else if kind_pick == 2 {
+            encode_completion_error_with_headers("e$i", "err$i", Map.new())?
+        } else if kind_pick == 3 {
+            frame_message(encode_ping().view_of())?
+        } else {
+            encode_msgpack_control(.Ack, i + 1)?
+        }
+        bsignalr_protocol.extend_vec(mut stream, framed.view_of())
+        expected_count += 1
+    }
+    // Feed in random small chunks via BinaryRecords.
+    let framer = bsignalr_protocol.BinaryRecords.new(.None)
+    let pos: u64 = 0
+    let decoded_count: u64 = 0
+    while pos < stream.len() {
+        let step: u64 = 1 + (rng.next_u64() % 7)
+        let end: u64 = if pos + step < stream.len() { pos + step } else { stream.len() }
+        let batch = framer.feed(stream.view_of()[pos..end])?
+        for j in 0..batch.len() {
+            let m = decode_messagepack_hub_message(batch[j].view_of())?
+            assert m.is_some()
+            decoded_count += 1
+        }
+        pos = end
+    }
+    assert framer.is_pending_empty()
+    assert decoded_count == expected_count
+}
+
+test "msgpack_decoder_rejects_reserved_c1_and_truncated_arrays" {
+    let bad: Vec<Vec<u8>> = [
+        [],
+        [0x90],
+        [0xc0],
+        [0x95, 3, 0x80, 0xa1, 'a', 3, 0xc1],
+        [0x94, 2, 0x80, 0xa1, 'a'],
+        [0x92, 8, 0xd0, 0xff],
+        [0x92, 9, 0xd0, 0xff],
+        [0x96, 1, 0x80, 0xc0, 0xa1, 'f', 0x90],
+    ]
+    for i in 0..bad.len() {
+        let res: Result<bsignalr_protocol.InboundMessage, bsignalr_protocol.ProtocolError> = try {
+            Result.Ok(decode_messagepack(bad[i].view_of())?)
+        } catch { e => Result.Err(e) }
+        assert res is .Err(e) && bsignalr_protocol.is_protocol_err(e)
+    }
+}

@@ -1,0 +1,189 @@
+namespace bsignalr_protocol
+
+/// Returns `s` with every Unicode character lowercased for case-insensitive matching.
+pub fn fold_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for c in s.chars() {
+        let lower = std.text.lower_char(c)
+        out.push_str(std.text.from_scalar(lower))
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Returns whether two strings are equal ignoring Unicode case.
+pub fn eq_ignore_case(a: str, b: str) -> bool {
+    std.text.eq_fold(a, b)
+}
+
+priv fn match_field_name(key: str, known_fields: [str]) -> str {
+    for i in 0..known_fields.len() {
+        if key == known_fields[i] {
+            return key.clone()
+        }
+    }
+    for i in 0..known_fields.len() {
+        if std.text.eq_fold(key, known_fields[i]) {
+            return known_fields[i].clone()
+        }
+    }
+    key.clone()
+}
+
+priv fn rewrite_cursor_into(
+    c: std.json.Cursor,
+    known_fields: [str],
+    mut w: std.json.Writer,
+) fails { ProtocolError } {
+    let kind = try {
+        c.kind()?
+    } catch {
+        e => fail serialization_err("invalid JSON: ${e.format()}")
+    }
+    match kind {
+        .Object => {
+            w.begin_object()
+            let cur = c
+            while true {
+                let next = try {
+                    cur.next_field()?
+                } catch {
+                    e => fail serialization_err("invalid JSON object: ${e.format()}")
+                }
+                match next {
+                    .Some(f) => {
+                        let raw_key = try {
+                            std.json.key_str(f.key_raw)?
+                        } catch {
+                            e => fail serialization_err("invalid JSON key: ${e.format()}")
+                        }
+                        let mapped: str = match_field_name(raw_key, known_fields)
+                        w.key(mapped)
+                        rewrite_cursor_into(f.value, known_fields, mut w)?
+                    }
+                    .None => break
+                }
+            }
+            w.end_object()
+        }
+        .Array => {
+            w.begin_array()
+            let cur = c
+            while true {
+                let next = try {
+                    cur.next_elem()?
+                } catch {
+                    e => fail serialization_err("invalid JSON array: ${e.format()}")
+                }
+                match next {
+                    .Some(elem) => rewrite_cursor_into(elem, known_fields, mut w)?
+                    .None => break
+                }
+            }
+            w.end_array()
+        }
+        _ => {
+            let raw_bytes = try {
+                c.raw()?
+            } catch {
+                e => fail serialization_err("invalid JSON value: ${e.format()}")
+            }
+            let raw_str = try {
+                std.text.from_utf8_slice(raw_bytes)?
+            } catch {
+                std.Malformed { .. } => fail serialization_err("JSON value is not UTF-8")
+            }
+            try {
+                w.raw(raw_str)?
+            } catch {
+                e => fail serialization_err("cannot emit JSON value: ${e.format()}")
+            }
+        }
+    }
+}
+
+/// Rewrites object keys in `raw` that match an entry in `known_fields` case-insensitively to
+/// their canonical spelling, recursively descending into nested objects and arrays while keeping
+/// exact matches and unknown members unchanged.
+pub fn rewrite_json_keys_ci(raw: str, known_fields: [str]) -> str fails { ProtocolError } {
+    let raw_bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(raw_bytes.view_of())
+    let w = std.json.Writer.with_capacity(raw.len())
+    rewrite_cursor_into(c, known_fields, mut w)?
+    w.finish()
+}
+
+/// Decodes `raw` into `T`: exact keys are tried first, then object keys matching `known_fields`
+/// case-insensitively are remapped and decoded on a second pass.
+pub fn decode_case_insensitive<T: std.Json>(
+    raw: str,
+    known_fields: [str],
+) -> T fails { ProtocolError } {
+    let exact: Result<T, str> = try {
+        let val: T = std.json.decode<T>(raw.clone())?
+        Result.Ok(val)
+    } catch {
+        e => Result.Err(e.format())
+    }
+    match exact {
+        .Ok(v) => v
+        .Err(first_err) => {
+            let rewritten = rewrite_json_keys_ci(raw, known_fields)?
+            try {
+                std.json.decode<T>(rewritten)?
+            } catch {
+                _ => fail serialization_err("cannot decode the payload: $first_err")
+            }
+        }
+    }
+}
+
+/// Looks up an object member by key ignoring Unicode case inside a `std.json.Value`.
+pub fn json_value_get_ci(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = keys.len()
+            for i in 0..n {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            for i in 0..n {
+                if std.text.eq_fold(keys[i], key) {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Extracts the exact UTF-8 raw JSON string of a field matching `name` from a JSON object string.
+pub fn json_object_field_raw(json: str, name: str) -> Option<str> {
+    let bytes = std.bytes.of_str(json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let res = try {
+        let kind = c.kind()?
+        if kind != .Object {
+            return .None
+        }
+        while true {
+            let next = c.next_field()?
+            match next {
+                .Some(f) => {
+                    if std.json.key_eq(f.key_raw, name) {
+                        let raw = f.value.raw()?
+                        let s = std.text.from_utf8_slice(raw)?
+                        return .Some(s)
+                    }
+                }
+                .None => break
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    res
+}

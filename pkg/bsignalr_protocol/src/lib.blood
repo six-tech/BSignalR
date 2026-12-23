@@ -1,46 +1,24 @@
 namespace bsignalr_protocol
 
-/// Identifies the SignalR hub serialization protocol negotiated on a connection.
-@derive(Copy, Eq, Hash)
-pub enum HubProtocolKind {
-    /// Text-based JSON Hub Protocol (`0x1E` record separator framing).
-    Json
-    /// Binary MessagePack Hub Protocol (unsigned 32-bit LEB128 varint length prefix framing).
-    MessagePack
-}
+// BSignalR pure wire protocol layer (`caps: []`, `std`-only, zero `unsafe`).
+//
+// Modules in this namespace:
+// - `error.blood`: `ProtocolError`
+// - `types.blood`: `HubProtocolKind`, `TransferFormat`, `TransportKind`, `Transports`
+// - `hub_protocol.blood`: `service HubProtocol`
+// - `framing.blood`: `TextRecords`, `BinaryRecords`, `0x1E` and 5-byte max LEB128 varint codecs
+// - `handshake.blood`: JSON + `0x1E` handshake request/response preserving trailing bytes
+// - `negotiate.blood`: `/negotiate` v0/v1, `useStatefulReconnect`, redirect, error, legacy reject
+// - `case_insensitive.blood`: Unicode case-insensitive JSON key remapping and lookup
+// - `messages.blood`: `MessageType`, `Payload`, `CompletionOutcome`, `HubMessage` (types `1..=9`)
+// - `invoke.blood`: `Invocation` outbound builder
+// - `codec.blood`: `SerializedFrame`, `OutboundMessage`, `InboundMessage`, JSON codec
+// - `json_protocol.blood`: `layer JsonHubProtocol: HubProtocol`
+// - `stateful.blood`: `StatefulMessageBuffer`, `Ack`, `Sequence`, `TrackResult`
+// - `liveness.blood`: `LivenessConfig`, `ClockSource`, `LivenessClock`, `LivenessTracker`
+// - `platform.blood`: pure byte/ASCII/header helpers
 
-/// Identifies the wire transfer format required by a hub protocol or transport.
-@derive(Copy, Eq, Hash)
-pub enum TransferFormat {
-    /// UTF-8 text messages.
-    Text
-    /// Raw binary messages.
-    Binary
-}
-
-/// Identifies an ASP.NET Core SignalR transport mechanism.
-@derive(Copy, Eq, Hash)
-pub enum TransportKind {
-    /// Full-duplex WebSockets transport (supports `Text` and `Binary`).
-    WebSockets
-    /// Server-Sent Events transport (`Text` only).
-    ServerSentEvents
-    /// HTTP Long Polling transport (supports `Text` and `Binary`).
-    LongPolling
-}
-
-/// Returns the wire protocol name used in SignalR handshake messages.
-pub fn protocol_name(kind: HubProtocolKind) -> str {
-    match kind {
-        .Json => "json"
-        .MessagePack => "messagepack"
-    }
-}
-
-/// Returns the transfer format required by the given hub protocol.
-pub fn transfer_format_of(kind: HubProtocolKind) -> TransferFormat {
-    match kind {
-        .Json => .Text
-        .MessagePack => .Binary
-    }
+/// Returns the BSignalR wire crate version matching upstream `dXn.SignalR v1.2.0`.
+pub fn bsignalr_protocol_version() -> str {
+    "1.2.0"
 }

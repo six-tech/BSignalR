@@ -1,0 +1,230 @@
+namespace bsignalr_protocol
+
+/// How often the official .NET client checks its liveness timers (1 second).
+pub const LIVENESS_TICK_MS: u64 = 1000
+
+priv const WALL_CLOCK_JUMP_MS: u64 = 1000
+
+/// Keep-alive, server-timeout, handshake-timeout, and connection-setup durations (milliseconds),
+/// matching the official SignalR clients' defaults.
+@derive(Copy, Eq, Show)
+pub struct LivenessConfig {
+    /// Keep-alive ping interval (default 15_000 ms).
+    pub keep_alive_ms: u64
+    /// Timeout before a silent peer is considered disconnected (default 30_000 ms).
+    pub server_timeout_ms: u64
+    /// Handshake completion timeout (default 15_000 ms).
+    pub handshake_timeout_ms: u64
+    /// Bounds each negotiate request and transport open (default 120_000 ms).
+    pub connect_timeout_ms: u64
+    /// Bounds graceful stop waiting for transport close (default 5_000 ms).
+    pub close_timeout_ms: u64
+    /// Maximum Long Polling hold duration (default 100_000 ms).
+    pub long_polling_timeout_ms: u64
+}
+
+/// Returns the default SignalR liveness configuration.
+pub fn LivenessConfig.default() -> LivenessConfig {
+    LivenessConfig {
+        keep_alive_ms: 15000
+        server_timeout_ms: 30000
+        handshake_timeout_ms: 15000
+        connect_timeout_ms: 120000
+        close_timeout_ms: 5000
+        long_polling_timeout_ms: 100000
+    }
+}
+
+priv fn effective_timer_ms(value: u64) -> u64 {
+    if value == 0 { LIVENESS_TICK_MS } else { value }
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn sat_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0 } else { a - b }
+}
+
+/// Reports configuration combinations that cannot work reliably.
+pub fn LivenessConfig.warnings(config: LivenessConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    if config.keep_alive_ms == 0 {
+        out.push("the keep-alive interval is zero; it acts as 1000ms, the official .NET client's timer tick")
+    }
+    if config.server_timeout_ms == 0 {
+        out.push("the server timeout is zero; it acts as 1000ms, the official .NET client's timer tick")
+    }
+    if config.handshake_timeout_ms == 0 {
+        out.push("the handshake timeout is zero, so every connection attempt times out at once")
+    }
+    if config.connect_timeout_ms == 0 {
+        out.push("the connect timeout is zero, so every connection attempt times out at once")
+    }
+    let keep_alive = effective_timer_ms(config.keep_alive_ms)
+    let server_timeout = effective_timer_ms(config.server_timeout_ms)
+    if server_timeout <= keep_alive {
+        out.push(
+            "the server timeout (${server_timeout}ms) is not greater than the keep-alive interval (${keep_alive}ms)",
+        )
+    }
+    out
+}
+
+/// Clock source seam for `LivenessClock` in milliseconds.
+pub service ClockSource {
+    fn monotonic_ms() -> u64
+    fn wall_ms() -> Option<u64>
+}
+
+/// Monotonic millisecond liveness clock accounting for device sleep via wall clock jumps `> 1s`.
+@derive(Copy, Eq, Show)
+pub struct LivenessClock {
+    priv started: u64
+    priv monotonic: u64
+    priv wall: Option<u64>
+    priv slept: u64
+}
+
+/// Creates a new liveness clock anchored at initial monotonic and optional wall clock readings.
+pub fn LivenessClock.new(monotonic_ms: u64, wall_ms: Option<u64>) -> LivenessClock {
+    LivenessClock {
+        started: monotonic_ms
+        monotonic: monotonic_ms
+        wall: wall_ms
+        slept: 0
+    }
+}
+
+/// Advances the clock using explicit readings and returns current liveness timestamp in ms.
+pub fn LivenessClock.advance(mut clk: LivenessClock, monotonic_ms: u64, wall_ms: Option<u64>) -> u64 {
+    let mono: u64 = if monotonic_ms > clk.monotonic { monotonic_ms } else { clk.monotonic }
+    let mono_elapsed: u64 = mono - clk.monotonic
+    match (wall_ms, clk.wall) {
+        (.Some(cur_wall), .Some(prev_wall)) => {
+            let wall_elapsed: u64 = sat_sub(cur_wall, prev_wall)
+            if wall_elapsed > sat_add(mono_elapsed, WALL_CLOCK_JUMP_MS) {
+                clk.slept = sat_add(clk.slept, wall_elapsed - mono_elapsed)
+            }
+        }
+        _ => {}
+    }
+    clk.monotonic = mono
+    if wall_ms.is_some() {
+        clk.wall = wall_ms
+    }
+    sat_add(mono - clk.started, clk.slept)
+}
+
+/// Reads the current timestamp using the provided `ClockSource` service.
+pub fn LivenessClock.now(mut clk: LivenessClock) -> u64 needs { ClockSource } {
+    clk.advance(ClockSource.monotonic_ms(), ClockSource.wall_ms())
+}
+
+/// Result of `LivenessTracker.check_wake`.
+@derive(Copy, Eq, Show)
+pub enum WakeCheck {
+    /// Wake arrived on time (or within normal jitter).
+    OnTime
+    /// App was suspended, but a frame arrived within server timeout: send Ping immediately.
+    SuspendedPing
+    /// App was suspended and nothing arrived within server timeout: transport is lost.
+    SuspendedDropped { late_ms: u64 }
+}
+
+/// Action returned by `LivenessTracker.poll`.
+@derive(Copy, Eq, Show)
+pub enum LivenessAction {
+    /// Nothing due before `next_deadline` (milliseconds on caller's clock).
+    Idle { next_deadline: u64 }
+    /// No frame sent for keep-alive interval: send Ping and call `on_sent`.
+    SendPing
+    /// No frame received for server timeout: transport is dead.
+    TimedOut
+}
+
+/// Tracks last sent and received frame timestamps of one physical connection.
+@derive(Copy, Eq, Show)
+pub struct LivenessTracker {
+    priv keep_alive_ms: u64
+    priv server_timeout_ms: u64
+    priv last_sent: u64
+    priv last_received: u64
+}
+
+/// Creates a new tracker initialized at `now_ms`.
+pub fn LivenessTracker.new(config: LivenessConfig, now_ms: u64) -> LivenessTracker {
+    LivenessTracker {
+        keep_alive_ms: effective_timer_ms(config.keep_alive_ms)
+        server_timeout_ms: effective_timer_ms(config.server_timeout_ms)
+        last_sent: now_ms
+        last_received: now_ms
+    }
+}
+
+/// Records that a frame was sent at `now_ms`.
+pub fn LivenessTracker.on_sent(mut tr: LivenessTracker, now_ms: u64) {
+    if now_ms > tr.last_sent {
+        tr.last_sent = now_ms
+    }
+}
+
+/// Records that a frame was received at `now_ms`.
+pub fn LivenessTracker.on_received(mut tr: LivenessTracker, now_ms: u64) {
+    if now_ms > tr.last_received {
+        tr.last_received = now_ms
+    }
+}
+
+/// Timestamp when the next keep-alive ping is due without outbound traffic.
+pub fn LivenessTracker.ping_deadline(tr: LivenessTracker) -> u64 {
+    sat_add(tr.last_sent, tr.keep_alive_ms)
+}
+
+/// Timestamp when the peer timeout expires without inbound traffic.
+pub fn LivenessTracker.timeout_deadline(tr: LivenessTracker) -> u64 {
+    sat_add(tr.last_received, tr.server_timeout_ms)
+}
+
+/// Polls what liveness action is due at `now_ms`.
+pub fn LivenessTracker.poll(tr: LivenessTracker, now_ms: u64) -> LivenessAction {
+    let timeout_at = tr.timeout_deadline()
+    if now_ms >= timeout_at {
+        return .TimedOut
+    }
+    let ping_at = tr.ping_deadline()
+    if now_ms >= ping_at {
+        return .SendPing
+    }
+    let next: u64 = if ping_at < timeout_at { ping_at } else { timeout_at }
+    .Idle { next_deadline: next }
+}
+
+/// Checks whether a timer wake scheduled for `scheduled_ms` running at `now_ms` indicates suspension.
+pub fn LivenessTracker.check_wake(tr: LivenessTracker, scheduled_ms: u64, now_ms: u64) -> WakeCheck {
+    let late_ms = sat_sub(now_ms, scheduled_ms)
+    if late_ms <= tr.keep_alive_ms {
+        return .OnTime
+    }
+    if now_ms >= tr.timeout_deadline() {
+        return .SuspendedDropped { late_ms }
+    }
+    .SuspendedPing
+}
+
+/// Returns the protocol-specific Ping frame: JSON `{"type":6}\x1e` or MessagePack `[0x02, 0x91, 0x06]`.
+pub fn ping_frame(protocol: HubProtocolKind) -> SerializedFrame {
+    match protocol {
+        .Json => SerializedFrame.text("{\"type\":6}\u{001e}")
+        .MessagePack => SerializedFrame.binary([0x02, 0x91, 0x06])
+    }
+}
+
+/// Returns the empty SignalR Close frame: JSON `{"type\":7}\x1e` or MessagePack `[0x04, 0x93, 0x07, 0xc0, 0xc2]`.
+pub fn close_frame(protocol: HubProtocolKind) -> SerializedFrame {
+    match protocol {
+        .Json => SerializedFrame.text("{\"type\":7}\u{001e}")
+        .MessagePack => SerializedFrame.binary([0x04, 0x93, 0x07, 0xc0, 0xc2])
+    }
+}

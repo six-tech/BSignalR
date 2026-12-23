@@ -1,0 +1,77 @@
+namespace bsignalr_msgpack
+
+/// Maximum byte length of an unsigned 32-bit LEB128 varint frame prefix (2 GiB limit).
+pub const MAX_VARINT_PREFIX: u64 = bsignalr_protocol.MAX_VARINT_PREFIX
+
+/// Maximum binary MessagePack frame payload size (`0x7FFF_FFFF`, matching ASP.NET Core).
+pub const MAX_MESSAGE_LEN: u64 = bsignalr_protocol.MAX_BINARY_MESSAGE_LEN
+
+/// Encodes `value` as an unsigned 32-bit LEB128 varint (1 to 5 bytes).
+/// Rejects values exceeding `0x7FFF_FFFF` (2 GiB - 1).
+pub fn encode_varint(value: u64) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    if value > MAX_MESSAGE_LEN {
+        fail bsignalr_protocol.protocol_err("Messages over 2GB in size are not supported.")
+    }
+    bsignalr_protocol.encode_varint(value)
+}
+
+/// Appends the unsigned LEB128 varint prefix for `value` to `out`.
+pub fn write_length_prefix(value: u64, mut out: Vec<u8>) fails { bsignalr_protocol.ProtocolError } {
+    if value > MAX_MESSAGE_LEN {
+        fail bsignalr_protocol.protocol_err("Messages over 2GB in size are not supported.")
+    }
+    bsignalr_protocol.write_length_prefix(value, mut out)
+}
+
+/// Decodes an unsigned 32-bit LEB128 varint prefix from `data`.
+/// Strictly rejects varints longer than 5 bytes or with 5th byte `> 0x07` (`> 0x7FFF_FFFF`).
+pub fn decode_varint(data: [u8]) -> bsignalr_protocol.VarintDecode fails { bsignalr_protocol.ProtocolError } {
+    bsignalr_protocol.decode_varint(data)?
+}
+
+/// Attempts to parse a varint length prefix at `offset`, returning `.None` if truncated.
+/// Strictly rejects varints longer than 5 bytes or with 5th byte `> 0x07`.
+pub fn try_parse_varint_at(
+    data: [u8],
+    offset: u64,
+) -> Option<bsignalr_protocol.VarintDecode> fails { bsignalr_protocol.ProtocolError } {
+    bsignalr_protocol.try_parse_varint_at(data, offset)?
+}
+
+/// Frames a raw MessagePack payload with its LEB128 length prefix (never appends `0x1E`).
+pub fn frame_message(payload: [u8]) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    if payload.len() > MAX_MESSAGE_LEN {
+        fail bsignalr_protocol.protocol_err("Messages over 2GB in size are not supported.")
+    }
+    bsignalr_protocol.frame_binary_message(payload)
+}
+
+/// Removes and returns one varint-length-prefixed binary payload from `buf`, leaving incomplete
+/// trailing bytes intact.
+pub fn try_parse_binary_message(
+    mut buf: std.bytes.Bytes,
+) -> Option<Vec<u8>> fails { bsignalr_protocol.ProtocolError } {
+    bsignalr_protocol.try_parse_binary_message(mut buf)?
+}
+
+/// Splits a binary buffer into all complete varint-length-prefixed MessagePack message payloads.
+/// Fails if any prefix exceeds 2 GiB or if a trailing message is truncated.
+pub fn messagepack_records(frame: [u8]) -> Vec<Vec<u8>> fails { bsignalr_protocol.ProtocolError } {
+    let out: Vec<Vec<u8>> = []
+    let pos: u64 = 0
+    while pos < frame.len() {
+        let prefix = try_parse_varint_at(frame, pos)?
+        let .Some(p) = prefix else {
+            fail bsignalr_protocol.protocol_err("the MessagePack length prefix is truncated")
+        }
+        let avail: u64 = frame.len() - pos
+        if p.length > avail - p.consumed {
+            fail bsignalr_protocol.protocol_err("the frame ends inside a MessagePack message")
+        }
+        let start: u64 = pos + p.consumed
+        let end: u64 = start + p.length
+        out.push(bsignalr_protocol.copy_range(frame, start, end))
+        pos = end
+    }
+    out
+}

@@ -1,0 +1,1245 @@
+namespace bsignalr_protocol
+
+// 1:1 parity test suite ported from ASP.NET Core SignalR `Microsoft.AspNetCore.SignalR.Common.Tests`
+// (64 tests: BinaryMessageFormatter 4, BinaryMessageParser 6, TextMessageFormatter 1,
+// TextMessageParser 4, HandshakeProtocol 7, JsonHubProtocolTestsBase 19, JsonHubProtocolTests 6,
+// JsonHubProtocolUnionTests 17). MessagePack parity (16 tests) lives in `bsignalr_msgpack/tests/`.
+
+priv const SERIALIZED_HEADERS: str = "\"headers\":{\"Foo\":\"Bar\",\"KeyWith\\nNew\\r\\nLines\":\"Still Works\",\"ValueWithNewLines\":\"Also\\nWorks\\r\\nFine\"}"
+
+priv fn frame_json(json: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(json.len() + 1)
+    b.push_str(json)
+    b.push_byte(RECORD_SEPARATOR_BYTE)
+    b.to_str() ?? ""
+}
+
+priv fn parity_headers() -> Map<str, str> {
+    let h: Map<str, str> = Map.new()
+    h.insert("Foo", "Bar")
+    h.insert("KeyWith\nNew\r\nLines", "Still Works")
+    h.insert("ValueWithNewLines", "Also\nWorks\r\nFine")
+    h
+}
+
+priv fn sequential_128() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(128)
+    for i in 0..128 {
+        out.push(i.to_u8())
+    }
+    out
+}
+
+@derive(std.Json, Eq)
+priv struct CustomObjectCamel {
+    pub stringProp: str
+    pub doubleProp: f64
+    pub intProp: i32
+    pub dateTimeProp: str
+    pub nullProp: Option<str>
+    pub byteArrProp: str
+}
+
+priv fn custom_camel_json(include_null: bool) -> str {
+    if include_null {
+        "{\"stringProp\":\"SignalR!\",\"doubleProp\":6.2831853071,\"intProp\":42,\"dateTimeProp\":\"2017-04-11T00:00:00Z\",\"nullProp\":null,\"byteArrProp\":\"AQID\"}"
+    } else {
+        "{\"stringProp\":\"SignalR!\",\"doubleProp\":6.2831853071,\"intProp\":42,\"dateTimeProp\":\"2017-04-11T00:00:00Z\",\"byteArrProp\":\"AQID\"}"
+    }
+}
+
+priv fn custom_pascal_json(include_null: bool) -> str {
+    if include_null {
+        "{\"StringProp\":\"SignalR!\",\"DoubleProp\":6.2831853071,\"IntProp\":42,\"DateTimeProp\":\"2017-04-11T00:00:00Z\",\"NullProp\":null,\"ByteArrProp\":\"AQID\"}"
+    } else {
+        "{\"StringProp\":\"SignalR!\",\"DoubleProp\":6.2831853071,\"IntProp\":42,\"DateTimeProp\":\"2017-04-11T00:00:00Z\",\"ByteArrProp\":\"AQID\"}"
+    }
+}
+
+priv fn strip_rs(s: str) -> str {
+    if s.ends_with(RECORD_SEPARATOR) {
+        s[0..s.len() - 1].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn assert_json_decode_err(record: str) {
+    let r: Result<InboundMessage, ProtocolError> = try { Result.Ok(decode_json(record)?) } catch { e => Result.Err(e) }
+    assert r is .Err(e) && is_protocol_err(e)
+}
+
+priv fn inv_json(
+    id: Option<str>,
+    target: str,
+    raw_args: [str],
+    streams: [str],
+    headers: Map<str, str>,
+) -> str fails { ProtocolError } {
+    let inv = Invocation.create_single(target, .Json)
+    if id is .Some(iid) {
+        inv.with_invocation_id(iid)
+    }
+    if !headers.is_empty() {
+        inv.with_headers(headers)
+    }
+    if !streams.is_empty() {
+        inv.with_streams(clone_str_vec(streams))
+    }
+    for i in 0..raw_args.len() {
+        inv.with_raw_json_argument(raw_args[i])?
+    }
+    outbound_invocation_json(inv)?.frame.as_text()?
+}
+
+priv fn stream_inv_json(
+    id: str,
+    target: str,
+    raw_args: [str],
+    streams: [str],
+    headers: Map<str, str>,
+) -> str fails { ProtocolError } {
+    let inv = Invocation.create_multiple(target, .Json)
+    inv.with_invocation_id(id)
+    if !headers.is_empty() {
+        inv.with_headers(headers)
+    }
+    if !streams.is_empty() {
+        inv.with_streams(clone_str_vec(streams))
+    }
+    for i in 0..raw_args.len() {
+        inv.with_raw_json_argument(raw_args[i])?
+    }
+    outbound_invocation_json(inv)?.frame.as_text()?
+}
+
+// ── BinaryMessageFormatterTests (4) ───────────────────────────────────────
+
+test "binary_message_formatter::write_multiple_messages" {
+    let expected: Vec<u8> = [0x00, 0x0e, 0x48, 0x65, 0x6c, 0x6c, 0x6f, 0x2c, 0x0d, 0x0a, 0x57, 0x6f, 0x72, 0x6c, 0x64, 0x21]
+    let out: Vec<u8> = []
+    let m1: Vec<u8> = []
+    let m2: Vec<u8> = std.bytes.of_str("Hello,\r\nWorld!")
+    write_length_prefix(m1.len(), mut out)
+    extend_vec(mut out, m1.view_of())
+    write_length_prefix(m2.len(), mut out)
+    extend_vec(mut out, m2.view_of())
+    assert bytes_eq(out.view_of(), expected.view_of())
+}
+
+test "binary_message_formatter::write_binary_message" {
+    let seq = sequential_128()
+    let expected_128: Vec<u8> = [0x80, 0x01]
+    extend_vec(mut expected_128, seq.view_of())
+    assert bytes_eq(frame_binary_message([]).view_of(), [0x00])
+    assert bytes_eq(frame_binary_message(seq.view_of()).view_of(), expected_128.view_of())
+    assert bytes_eq(frame_binary_message([0xab, 0xcd, 0xef, 0x12]).view_of(), [0x04, 0xab, 0xcd, 0xef, 0x12])
+}
+
+test "binary_message_formatter::write_text_message" {
+    assert bytes_eq(frame_binary_message([]).view_of(), [0x00])
+    assert bytes_eq(frame_binary_message(std.bytes.of_str("ABC").view_of()).view_of(), [0x03, 0x41, 0x42, 0x43])
+    assert bytes_eq(
+        frame_binary_message(std.bytes.of_str("A\nR\rC\r\n;DEF").view_of()).view_of(),
+        [0x0b, 0x41, 0x0a, 0x52, 0x0d, 0x43, 0x0d, 0x0a, 0x3b, 0x44, 0x45, 0x46],
+    )
+}
+
+test "binary_message_formatter::round_tripping_test" {
+    let sizes: Vec<u64> = [0, 1, 0x7f, 0x80, 0x3fff, 0x4000, 0xc0de]
+    for s in 0..sizes.len() {
+        let size = sizes[s]
+        let payload: Vec<u8> = Vec.with_capacity(size)
+        for n in 0..size {
+            payload.push((n & 0xff).to_u8())
+        }
+        let framed = frame_binary_message(payload.view_of())
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        buf.push_bytes(framed.view_of())
+        let parsed = try_parse_binary_message(mut buf)?
+        assert buf.is_empty()
+        assert parsed is .Some(p) && bytes_eq(p.view_of(), payload.view_of())
+    }
+}
+
+// ── BinaryMessageParserTests (6) ──────────────────────────────────────────
+
+test "binary_message_parser::read_message" {
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    b1.push_bytes([0x00])
+    let m1 = try_parse_binary_message(mut b1)?
+    assert b1.is_empty() && m1 is .Some(p1) && p1.is_empty()
+
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+    b2.push_bytes([0x03, 0x41, 0x42, 0x43])
+    let m2 = try_parse_binary_message(mut b2)?
+    assert b2.is_empty() && m2 is .Some(p2) && bytes_eq(p2.view_of(), std.bytes.of_str("ABC").view_of())
+
+    let b3: std.bytes.Bytes = std.bytes.Bytes.new()
+    b3.push_bytes([0x0b, 0x41, 0x0a, 0x52, 0x0d, 0x43, 0x0d, 0x0a, 0x3b, 0x44, 0x45, 0x46])
+    let m3 = try_parse_binary_message(mut b3)?
+    assert b3.is_empty() && m3 is .Some(p3) && bytes_eq(p3.view_of(), std.bytes.of_str("A\nR\rC\r\n;DEF").view_of())
+}
+
+test "binary_message_parser::read_binary_message" {
+    let seq = sequential_128()
+    let enc: Vec<u8> = [0x80, 0x01]
+    extend_vec(mut enc, seq.view_of())
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    b1.push_bytes([0x00])
+    assert try_parse_binary_message(mut b1)? is .Some(p) && p.is_empty()
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+    b2.push_bytes([0x04, 0xab, 0xcd, 0xef, 0x12])
+    assert try_parse_binary_message(mut b2)? is .Some(p) && bytes_eq(p.view_of(), [0xab, 0xcd, 0xef, 0x12])
+    let b3: std.bytes.Bytes = std.bytes.Bytes.new()
+    b3.push_bytes(enc.view_of())
+    assert try_parse_binary_message(mut b3)? is .Some(p) && bytes_eq(p.view_of(), seq.view_of())
+}
+
+test "binary_message_parser::binary_message_parser_throws_for_messages_over_2gb" {
+    let cases: Vec<Vec<u8>> = [
+        [0xff, 0xff, 0xff, 0xff, 0xff],
+        [0x80, 0x80, 0x80, 0x80, 0x08],
+        [0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+    ]
+    for i in 0..cases.len() {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        buf.push_bytes(cases[i].view_of())
+        let res: Result<Option<Vec<u8>>, ProtocolError> = try { Result.Ok(try_parse_binary_message(mut buf)?) } catch { e => Result.Err(e) }
+        match res {
+            .Err(e) => assert protocol_error_message(e).contains("2GB")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "binary_message_parser::binary_message_parser_returns_false_for_partial_payloads" {
+    let cases: Vec<Vec<u8>> = [
+        [],
+        [0x04, 0xab, 0xcd, 0xef],
+        [0xff, 0xff, 0xff, 0xff, 0x07],
+        [0x80],
+    ]
+    for i in 0..cases.len() {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        buf.push_bytes(cases[i].view_of())
+        assert try_parse_binary_message(mut buf)?.is_none()
+    }
+}
+
+test "binary_message_parser::read_multiple_messages" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_bytes([0x00, 0x0e, 0x48, 0x65, 0x6c, 0x6c, 0x6f, 0x2c, 0x0d, 0x0a, 0x57, 0x6f, 0x72, 0x6c, 0x64, 0x21])
+    let m1 = try_parse_binary_message(mut buf)?
+    let m2 = try_parse_binary_message(mut buf)?
+    let m3 = try_parse_binary_message(mut buf)?
+    assert buf.is_empty()
+    assert m1 is .Some(p1) && p1.is_empty()
+    assert m2 is .Some(p2) && bytes_eq(p2.view_of(), std.bytes.of_str("Hello,\r\nWorld!").view_of())
+    assert m3.is_none()
+}
+
+test "binary_message_parser::read_incomplete_messages" {
+    let cases: Vec<Vec<u8>> = [[], [0x09, 0x00, 0x00]]
+    for i in 0..cases.len() {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        buf.push_bytes(cases[i].view_of())
+        assert try_parse_binary_message(mut buf)?.is_none()
+        assert buf.len() == cases[i].len()
+    }
+}
+
+// ── TextMessageFormatterTests (1) & TextMessageParserTests (4) ────────────
+
+test "text_message_formatter::write_message" {
+    let out: Vec<u8> = []
+    write_text_message(std.bytes.of_str("ABC").view_of(), mut out)
+    assert std.text.from_utf8_slice(out.view_of())? == "ABC\u{001e}"
+}
+
+test "text_message_parser::read_message" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("ABC\u{001e}")
+    assert try_parse_text_message(mut buf) is .Some(p) && bytes_eq(p.view_of(), std.bytes.of_str("ABC").view_of())
+    assert try_parse_text_message(mut buf).is_none()
+}
+
+test "text_message_parser::try_reading_incomplete_message" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("ABC")
+    assert try_parse_text_message(mut buf).is_none()
+    assert buf.to_str()? == "ABC"
+}
+
+test "text_message_parser::try_reading_multiple_messages" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("ABC\u{001e}XYZ\u{001e}")
+    assert try_parse_text_message(mut buf) is .Some(p1) && bytes_eq(p1.view_of(), std.bytes.of_str("ABC").view_of())
+    assert try_parse_text_message(mut buf) is .Some(p2) && bytes_eq(p2.view_of(), std.bytes.of_str("XYZ").view_of())
+    assert try_parse_text_message(mut buf).is_none()
+}
+
+test "text_message_parser::incomplete_trailing_message" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("ABC\u{001e}XYZ\u{001e}123")
+    assert try_parse_text_message(mut buf) is .Some(p1) && bytes_eq(p1.view_of(), std.bytes.of_str("ABC").view_of())
+    assert try_parse_text_message(mut buf) is .Some(p2) && bytes_eq(p2.view_of(), std.bytes.of_str("XYZ").view_of())
+    assert try_parse_text_message(mut buf).is_none()
+    assert buf.to_str()? == "123"
+}
+
+// ── HandshakeProtocolTests (7) ────────────────────────────────────────────
+
+test "handshake_protocol::parsing_handshake_request_message_success_for_valid_messages" {
+    let inputs: Vec<str> = [
+        "{\"protocol\":\"dummy\",\"version\":1}\u{001e}",
+        "{\"protocol\":\"\",\"version\":10}\u{001e}",
+        "{\"protocol\":\"\",\"version\":10,\"unknown\":null}\u{001e}",
+        "{\"protocol\":\"firstProtocol\",\"protocol\":\"secondProtocol\",\"version\":1}\u{001e}",
+        "{\"protocol\":\"firstProtocol\",\"protocol\":\"secondProtocol\",\"version\":1,\"version\":75}\u{001e}",
+        "{\"protocol\":\"dummy\",\"version\":1,\"ignoredField\":99}\u{001e}",
+        "{\"protocol\":\"dummy\",\"version\":1}{\"protocol\":\"wrong\",\"version\":99}\u{001e}",
+        "{\"protocol\":\"\\u0064ummy\",\"version\":1}\u{001e}",
+        "{\"\\u0070rotoco\\u006c\":\"\\u0064ummy\",\"version\":1}\u{001e}",
+    ]
+    let protos: Vec<str> = ["dummy", "", "", "secondProtocol", "secondProtocol", "dummy", "dummy", "dummy", "dummy"]
+    let vers: Vec<u32> = [1, 10, 10, 1, 75, 1, 1, 1, 1]
+    for i in 0..inputs.len() {
+        let p = parse_handshake_request(std.bytes.of_str(inputs[i]).view_of())?
+        assert p.request.protocol == protos[i]
+        assert p.request.version == vers[i]
+        assert p.trailing.is_empty()
+    }
+}
+
+test "handshake_protocol::parsing_handshake_request_message_success_for_valid_message_with_multiple_segments" {
+    let full = std.bytes.of_str("{\"protocol\":\"json\",\"version\":1}\u{001e}{\"type\":6}\u{001e}")
+    let buf: Vec<u8> = []
+    let found = false
+    for i in 0..full.len() {
+        buf.push(full[i])
+        if !found {
+            let opt = try_parse_handshake_request(buf.view_of())?
+            if opt is .Some(p) {
+                assert p.request.protocol == "json"
+                assert p.request.version == 1
+                assert p.trailing.is_empty()
+                found = true
+            }
+        }
+    }
+    assert found
+    let whole = parse_handshake_request(full.view_of())?
+    assert whole.request.protocol == "json"
+    assert bytes_eq(whole.trailing.view_of(), std.bytes.of_str("{\"type\":6}\u{001e}").view_of())
+}
+
+test "handshake_protocol::parsing_handshake_response_message_success_for_valid_messages" {
+    let p1 = parse_handshake_response_message(std.bytes.of_str("{\"error\":\"dummy\"}\u{001e}").view_of())?
+    assert p1.response.error == .Some("dummy") && p1.trailing.is_empty()
+    let p2 = parse_handshake_response_message(std.bytes.of_str("{\"error\":\"\"}\u{001e}").view_of())?
+    assert p2.response.error == .Some("") && p2.trailing.is_empty()
+    let p3 = parse_handshake_response_message(std.bytes.of_str("{}\u{001e}").view_of())?
+    assert p3.response.error == .None && p3.trailing.is_empty()
+    let p4 = parse_handshake_response_message(std.bytes.of_str("{\"unknown\":null}\u{001e}").view_of())?
+    assert p4.response.error == .None && p4.trailing.is_empty()
+    assert encode_handshake_response(.None).as_text()? == "{}\u{001e}"
+    assert encode_handshake_response(.Some("dummy")).as_text()? == "{\"error\":\"dummy\"}\u{001e}"
+}
+
+test "handshake_protocol::parsing_handshake_response_message_success_for_valid_message_with_multiple_segments" {
+    let full = std.bytes.of_str("{\"error\":\"dummy\"}\u{001e}")
+    let buf: Vec<u8> = []
+    let found_err: Option<str> = .None
+    for i in 0..full.len() {
+        buf.push(full[i])
+        if found_err.is_none() {
+            let res: Result<Option<HandshakeResponseParse>, ProtocolError> = try {
+                Result.Ok(Option.Some(parse_handshake_response_message(buf.view_of())?))
+            } catch {
+                ProtocolError.Incomplete => Result.Ok(Option.None)
+                e => Result.Err(e)
+            }
+            if res is .Ok(.Some(p)) {
+                found_err = p.response.error
+            }
+        }
+    }
+    assert found_err == .Some("dummy")
+}
+
+test "handshake_protocol::parsing_handshake_request_not_complete_returns_false" {
+    let res: Result<HandshakeRequestParse, ProtocolError> = try {
+        Result.Ok(parse_handshake_request(std.bytes.of_str("42").view_of())?)
+    } catch { e => Result.Err(e) }
+    assert res is .Err(ProtocolError.Incomplete)
+}
+
+test "handshake_protocol::parsing_handshake_request_message_throws_for_invalid_messages" {
+    let inputs: Vec<str> = [
+        "42\u{001e}",
+        "\"42\"\u{001e}",
+        "null\u{001e}",
+        "{}\u{001e}",
+        "[]\u{001e}",
+        "{\"protocol\":\"json\"}\u{001e}",
+        "{\"version\":1}\u{001e}",
+        "{\"type\":4,\"invocationId\":\"42\",\"target\":\"foo\",\"arguments\":{}}\u{001e}",
+        "{\"version\":\"123\"}\u{001e}",
+        "{\"protocol\":\"json\",\"version\":\"123\"}\u{001e}",
+        "{\"protocol\":null,\"version\":123}\u{001e}",
+    ]
+    let frags: Vec<str> = [
+        "Unexpected JSON Token Type 'Number'. Expected a JSON Object.",
+        "Unexpected JSON Token Type 'String'. Expected a JSON Object.",
+        "Unexpected JSON Token Type 'Null'. Expected a JSON Object.",
+        "Missing required property 'protocol'.",
+        "Unexpected JSON Token Type 'Array'. Expected a JSON Object.",
+        "Missing required property 'version'.",
+        "Missing required property 'protocol'.",
+        "Missing required property 'protocol'.",
+        "Missing required property 'protocol'.",
+        "Expected 'version' to be of type Number.",
+        "Expected 'protocol' to be of type String.",
+    ]
+    for i in 0..inputs.len() {
+        let res: Result<HandshakeRequestParse, ProtocolError> = try {
+            Result.Ok(parse_handshake_request(std.bytes.of_str(inputs[i]).view_of())?)
+        } catch { e => Result.Err(e) }
+        match res {
+            .Err(e) => assert protocol_error_message(e).contains(frags[i])
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "handshake_protocol::parsing_handshake_response_message_throws_for_invalid_messages" {
+    let inputs: Vec<str> = ["42\u{001e}", "\"42\"\u{001e}", "null\u{001e}", "[]\u{001e}", "{\"error\":null}\u{001e}"]
+    let frags: Vec<str> = [
+        "Unexpected JSON Token Type 'Number'. Expected a JSON Object.",
+        "Unexpected JSON Token Type 'String'. Expected a JSON Object.",
+        "Unexpected JSON Token Type 'Null'. Expected a JSON Object.",
+        "Unexpected JSON Token Type 'Array'. Expected a JSON Object.",
+        "Expected 'error' to be of type String.",
+    ]
+    for i in 0..inputs.len() {
+        let res: Result<HandshakeResponseParse, ProtocolError> = try {
+            Result.Ok(parse_handshake_response_message(std.bytes.of_str(inputs[i]).view_of())?)
+        } catch { e => Result.Err(e) }
+        match res {
+            .Err(e) => assert protocol_error_message(e).contains(frags[i])
+            .Ok(_) => assert false
+        }
+    }
+}
+
+// ── JsonHubProtocolTestsBase (19) ─────────────────────────────────────────
+
+test "json_hub_protocol_base::write_message" {
+    assert inv_json(.Some("123"), "Target", ["1", "\"Foo\""], [], Map.new())?
+        == frame_json("{\"type\":1,\"invocationId\":\"123\",\"target\":\"Target\",\"arguments\":[1,\"Foo\"]}")
+    assert inv_json(.None, "Target", ["true"], [], Map.new())?
+        == frame_json("{\"type\":1,\"target\":\"Target\",\"arguments\":[true]}")
+    assert inv_json(.None, "Target", ["null"], [], Map.new())?
+        == frame_json("{\"type\":1,\"target\":\"Target\",\"arguments\":[null]}")
+    assert inv_json(.None, "Target", [], ["__test_id__"], Map.new())?
+        == frame_json("{\"type\":1,\"target\":\"Target\",\"arguments\":[],\"streamIds\":[\"__test_id__\"]}")
+    assert inv_json(.None, "Target", ["42"], ["__test_id__"], Map.new())?
+        == frame_json("{\"type\":1,\"target\":\"Target\",\"arguments\":[42],\"streamIds\":[\"__test_id__\"]}")
+    assert inv_json(.None, "Target", [], ["__test_id__", "__test_id2__"], Map.new())?
+        == frame_json("{\"type\":1,\"target\":\"Target\",\"arguments\":[],\"streamIds\":[\"__test_id__\",\"__test_id2__\"]}")
+    assert inv_json(.None, "Method", ["\"2016-05-10T13:51:20+12:34\""], [], Map.new())?
+        == frame_json("{\"type\":1,\"target\":\"Method\",\"arguments\":[\"2016-05-10T13:51:20+12:34\"]}")
+    assert inv_json(.None, "Method", ["\"מחרוזת כלשהי\""], [], Map.new())?
+        == frame_json("{\"type\":1,\"target\":\"Method\",\"arguments\":[\"מחרוזת כלשהי\"]}")
+    assert inv_json(.None, "Target", [custom_pascal_json(false)], [], Map.new())?
+        == frame_json("{\"type\":1,\"target\":\"Target\",\"arguments\":[${custom_pascal_json(false)}]}")
+    assert inv_json(.None, "Target", [custom_camel_json(false)], [], Map.new())?
+        == frame_json("{\"type\":1,\"target\":\"Target\",\"arguments\":[${custom_camel_json(false)}]}")
+    assert inv_json(.None, "Target", [custom_pascal_json(true)], [], Map.new())?
+        == frame_json("{\"type\":1,\"target\":\"Target\",\"arguments\":[${custom_pascal_json(true)}]}")
+    assert inv_json(.None, "Target", [custom_camel_json(true)], [], Map.new())?
+        == frame_json("{\"type\":1,\"target\":\"Target\",\"arguments\":[${custom_camel_json(true)}]}")
+
+    assert outbound_stream_item_json("123", custom_camel_json(true), parity_headers())?.frame.as_text()?
+        == frame_json("{\"type\":2,$SERIALIZED_HEADERS,\"invocationId\":\"123\",\"item\":${custom_camel_json(true)}}")
+    assert outbound_stream_item_json("123", "1", Map.new())?.frame.as_text()?
+        == frame_json("{\"type\":2,\"invocationId\":\"123\",\"item\":1}")
+    assert outbound_stream_item_json("123", "\"Foo\"", Map.new())?.frame.as_text()?
+        == frame_json("{\"type\":2,\"invocationId\":\"123\",\"item\":\"Foo\"}")
+    assert outbound_stream_item_json("123", "true", Map.new())?.frame.as_text()?
+        == frame_json("{\"type\":2,\"invocationId\":\"123\",\"item\":true}")
+    assert outbound_stream_item_json("123", "null", Map.new())?.frame.as_text()?
+        == frame_json("{\"type\":2,\"invocationId\":\"123\",\"item\":null}")
+
+    assert outbound_completion_void_json("123", Map.new())?.frame.as_text()?
+        == frame_json("{\"type\":3,\"invocationId\":\"123\"}")
+    assert outbound_completion_json("123", custom_camel_json(true), parity_headers())?.frame.as_text()?
+        == frame_json("{\"type\":3,$SERIALIZED_HEADERS,\"invocationId\":\"123\",\"result\":${custom_camel_json(true)}}")
+    assert outbound_completion_void_json("123", parity_headers())?.frame.as_text()?
+        == frame_json("{\"type\":3,$SERIALIZED_HEADERS,\"invocationId\":\"123\"}")
+    assert outbound_completion_json("123", "1", Map.new())?.frame.as_text()?
+        == frame_json("{\"type\":3,\"invocationId\":\"123\",\"result\":1}")
+    assert outbound_completion_json("123", "\"Foo\"", Map.new())?.frame.as_text()?
+        == frame_json("{\"type\":3,\"invocationId\":\"123\",\"result\":\"Foo\"}")
+    assert outbound_completion_json("123", "true", Map.new())?.frame.as_text()?
+        == frame_json("{\"type\":3,\"invocationId\":\"123\",\"result\":true}")
+    assert outbound_completion_json("123", "null", Map.new())?.frame.as_text()?
+        == frame_json("{\"type\":3,\"invocationId\":\"123\",\"result\":null}")
+    assert outbound_completion_error_json("123", "Whoops!", Map.new())?.frame.as_text()?
+        == frame_json("{\"type\":3,\"invocationId\":\"123\",\"error\":\"Whoops!\"}")
+    assert outbound_completion_error_json("123", "Whoops!", parity_headers())?.frame.as_text()?
+        == frame_json("{\"type\":3,$SERIALIZED_HEADERS,\"invocationId\":\"123\",\"error\":\"Whoops!\"}")
+
+    assert stream_inv_json("123", "Target", [custom_camel_json(true)], [], parity_headers())?
+        == frame_json("{\"type\":4,$SERIALIZED_HEADERS,\"invocationId\":\"123\",\"target\":\"Target\",\"arguments\":[${custom_camel_json(true)}]}")
+    assert stream_inv_json("123", "Target", ["1", "\"Foo\""], [], Map.new())?
+        == frame_json("{\"type\":4,\"invocationId\":\"123\",\"target\":\"Target\",\"arguments\":[1,\"Foo\"]}")
+    assert stream_inv_json("123", "Target", [], ["__test_id__"], Map.new())?
+        == frame_json("{\"type\":4,\"invocationId\":\"123\",\"target\":\"Target\",\"arguments\":[],\"streamIds\":[\"__test_id__\"]}")
+
+    assert outbound_cancel_json("123", Map.new())?.frame.as_text()?
+        == frame_json("{\"type\":5,\"invocationId\":\"123\"}")
+    assert outbound_cancel_json("123", parity_headers())?.frame.as_text()?
+        == frame_json("{\"type\":5,$SERIALIZED_HEADERS,\"invocationId\":\"123\"}")
+
+    assert ping_frame(.Json).as_text()? == frame_json("{\"type\":6}")
+    assert outbound_close_json(.None, false)?.frame.as_text()? == frame_json("{\"type\":7}")
+    assert outbound_close_json(.Some("Error!"), false)?.frame.as_text()? == frame_json("{\"type\":7,\"error\":\"Error!\"}")
+    assert outbound_close_json(.Some(""), false)?.frame.as_text()? == frame_json("{\"type\":7,\"error\":\"\"}")
+    assert outbound_close_json(.None, true)?.frame.as_text()? == frame_json("{\"type\":7,\"allowReconnect\":true}")
+    assert outbound_close_json(.Some("Error!"), true)?.frame.as_text()? == frame_json("{\"type\":7,\"error\":\"Error!\",\"allowReconnect\":true}")
+    assert outbound_ack_json(102020)?.frame.as_text()? == frame_json("{\"type\":8,\"sequenceId\":102020}")
+    assert outbound_sequence_json(98764321)?.frame.as_text()? == frame_json("{\"type\":9,\"sequenceId\":98764321}")
+}
+
+test "json_hub_protocol_base::parse_message" {
+    match decode_json("{\"type\":1,\"invocationId\":\"123\",\"target\":\"Target\",\"arguments\":[1,\"Foo\"]}")? {
+        .Message { message: .Invocation { invocation_id, target, arguments, .. } } => {
+            assert invocation_id == .Some("123")
+            assert target == "Target"
+            assert arguments[0].decode_json<i32>()? == 1
+            assert arguments[1].decode_json<str>()? == "Foo"
+        }
+        _ => assert false
+    }
+    match decode_json("{\"type\":1,\"target\":\"Target\",\"arguments\":[],\"streamIds\":[\"__test_id__\",\"__test_id2__\"]}")? {
+        .Message { message: .Invocation { stream_ids, .. } } => {
+            assert stream_ids.len() == 2 && stream_ids[0] == "__test_id__" && stream_ids[1] == "__test_id2__"
+        }
+        _ => assert false
+    }
+    let si_json = "{\"type\":2,$SERIALIZED_HEADERS,\"invocationId\":\"123\",\"item\":${custom_camel_json(true)}}"
+    match decode_json(si_json)? {
+        .Message { message: .StreamItem { invocation_id, item, headers } } => {
+            assert invocation_id == "123"
+            assert headers.len() == 3 && headers.lookup("Foo") == .Some("Bar")
+            assert headers.lookup("KeyWith\nNew\r\nLines") == .Some("Still Works")
+            assert headers.lookup("ValueWithNewLines") == .Some("Also\nWorks\r\nFine")
+            let obj = item.decode_json<CustomObjectCamel>()?
+            assert obj.stringProp == "SignalR!" && obj.intProp == 42
+        }
+        _ => assert false
+    }
+    let comp_json = "{\"type\":3,$SERIALIZED_HEADERS,\"invocationId\":\"123\",\"error\":\"Whoops!\"}"
+    match decode_json(comp_json)? {
+        .Message { message: .Completion { invocation_id, outcome: .Error { message }, headers } } => {
+            assert invocation_id == "123" && headers.len() == 3 && message == "Whoops!"
+        }
+        _ => assert false
+    }
+    let st_json = "{\"type\":4,$SERIALIZED_HEADERS,\"invocationId\":\"123\",\"target\":\"Target\",\"arguments\":[true],\"streamIds\":[\"s1\"]}"
+    match decode_json(st_json)? {
+        .Message { message: .StreamInvocation { invocation_id, target, arguments, headers, stream_ids } } => {
+            assert invocation_id == "123" && target == "Target"
+            assert arguments[0].decode_json<bool>()?
+            assert headers.len() == 3
+            assert stream_ids.len() == 1 && stream_ids[0] == "s1"
+        }
+        _ => assert false
+    }
+    let can_json = "{\"type\":5,$SERIALIZED_HEADERS,\"invocationId\":\"123\"}"
+    match decode_json(can_json)? {
+        .Message { message: .CancelInvocation { invocation_id, headers } } => {
+            assert invocation_id == "123" && headers.len() == 3
+        }
+        _ => assert false
+    }
+    assert decode_json("{\"type\":6}")? is .Message { message: .Ping }
+    assert decode_json("{\"type\":7,\"error\":\"Error!\",\"allowReconnect\":true}")? is .Message { message: .Close { error: .Some("Error!"), allow_reconnect: .Some(true) } }
+    assert decode_json("{\"type\":8,\"sequenceId\":102020}")? is .Message { message: .Ack { sequence_id: 102020 } }
+    assert decode_json("{\"type\":9,\"sequenceId\":98764321}")? is .Message { message: .Sequence { sequence_id: 98764321 } }
+}
+
+test "json_hub_protocol_base::invalid_messages" {
+    let cases: Vec<str> = [
+        "null",
+        "\"foo\"",
+        "[42]",
+        "{}",
+        "{\"type\":1,\"headers\":{\"Foo\": 42},\"target\":\"test\",\"arguments\":[]}",
+        "{\"type\":1,\"headers\":{\"Foo\": true},\"target\":\"test\",\"arguments\":[]}",
+        "{\"type\":1,\"headers\":{\"Foo\": null},\"target\":\"test\",\"arguments\":[]}",
+        "{\"type\":1,\"headers\":{\"Foo\": []},\"target\":\"test\",\"arguments\":[]}",
+        "{\"type\":1}",
+        "{\"type\":1,\"invocationId\":42}",
+        "{\"type\":1,\"invocationId\":\"42\"}",
+        "{\"type\":1,\"invocationId\":\"42\",\"target\":42}",
+        "{\"type\":1,\"invocationId\":\"42\",\"target\":\"foo\"}",
+        "{\"type\":1,\"invocationId\":\"42\",\"target\":\"foo\",\"arguments\":{}}",
+        "{\"type\":1,\"arguments\":[1,\"\",{\"1\":1,\"2\":2}]},\"invocationId\":\"42\",\"target\":\"foo\"",
+        "{\"type\":2}",
+        "{\"type\":2,\"invocationId\":42}",
+        "{\"type\":2,\"invocationId\":\"42\"}",
+        "{\"type\":3}",
+        "{\"type\":3,\"invocationId\":42}",
+        "{\"type\":3,\"invocationId\":\"42\",\"error\":[]}",
+        "{\"type\":4}",
+        "{\"type\":4,\"invocationId\":42}",
+        "{\"type\":4,\"invocationId\":\"42\",\"target\":42}",
+        "{\"type\":4,\"invocationId\":\"42\",\"target\":\"foo\"}",
+        "{\"type\":4,\"invocationId\":\"42\",\"target\":\"foo\",\"arguments\":{}}",
+        "{\"type\":3,\"invocationId\":\"42\",\"error\":\"foo\",\"result\":true}",
+        "{\"type\":8}",
+        "{\"type\":9}",
+    ]
+    for i in 0..cases.len() {
+        assert_json_decode_err(cases[i])
+    }
+}
+
+test "json_hub_protocol_base::duplicate_properties_are_rejected" {
+    let cases: Vec<str> = [
+        "{\"type\":6,\"type\":6}",
+        "{\"type\":6,\"invocationId\":\"1\",\"invocationId\":\"2\"}",
+        "{\"type\":6,\"streamIds\":[],\"streamIds\":[]}",
+        "{\"type\":7,\"error\":\"first\",\"error\":\"second\"}",
+        "{\"type\":7,\"allowReconnect\":false,\"allowReconnect\":true}",
+        "{\"type\":3,\"invocationId\":\"1\",\"result\":1,\"result\":2}",
+        "{\"type\":2,\"invocationId\":\"1\",\"item\":1,\"item\":2}",
+        "{\"type\":1,\"target\":\"target\",\"arguments\":[],\"arguments\":[]}",
+        "{\"type\":6,\"headers\":{},\"headers\":{}}",
+        "{\"type\":8,\"sequenceId\":1,\"sequenceId\":2}",
+        "{\"type\":8,\"sequenceId\":null,\"sequenceId\":1}",
+    ]
+    for i in 0..cases.len() {
+        assert_json_decode_err(cases[i])
+    }
+}
+
+test "json_hub_protocol_base::duplicate_target_is_rejected" {
+    assert_json_decode_err("{\"type\":1,\"target\":\"first\",\"arguments\":[42],\"target\":\"second\"}")
+    assert_json_decode_err("{\"type\":4,\"invocationId\":\"42\",\"target\":\"first\",\"arguments\":[42],\"target\":\"second\"}")
+}
+
+test "json_hub_protocol_base::empty_stream_ids_does_not_allocate_new_array" {
+    match decode_json("{\"type\":1,\"target\":\"Target\",\"arguments\":[],\"streamIds\":[]}")? {
+        .Message { message: .Invocation { stream_ids, .. } } => assert stream_ids.is_empty()
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_base::parse_out_of_order_json" {
+    match decode_json("{ \"arguments\": [\"2016-05-10T13:51:20+12:34\"], \"type\":1, \"target\": \"Method\" }")? {
+        .Message { message: .Invocation { target, arguments, .. } } => {
+            assert target == "Method"
+            assert arguments[0].decode_json<str>()? == "2016-05-10T13:51:20+12:34"
+        }
+        _ => assert false
+    }
+    match decode_json("{ \"arguments\": [1,2], \"type\":1, \"target\": \"Method\" }")? {
+        .Message { message: .Invocation { arguments, .. } } => {
+            assert arguments[0].decode_json<i32>()? == 1 && arguments[1].decode_json<i32>()? == 2
+        }
+        _ => assert false
+    }
+    match decode_json("{ \"type\":4, \"arguments\": [1,2], \"target\": \"Method\", \"invocationId\": \"3\" }")? {
+        .Message { message: .StreamInvocation { invocation_id, target, arguments, .. } } => {
+            assert invocation_id == "3" && target == "Method"
+            assert arguments[0].decode_json<i32>()? == 1 && arguments[1].decode_json<i32>()? == 2
+        }
+        _ => assert false
+    }
+    match decode_json("{ \"type\":3, \"result\": 10, \"invocationId\": \"15\" }")? {
+        .Message { message: .Completion { invocation_id, outcome: .Value { value }, .. } } => {
+            assert invocation_id == "15" && value.decode_json<i32>()? == 10
+        }
+        _ => assert false
+    }
+    match decode_json("{ \"item\": \"foo\", \"invocationId\": \"1a\", \"type\":2 }")? {
+        .Message { message: .StreamItem { invocation_id, item, .. } } => {
+            assert invocation_id == "1a" && item.decode_json<str>()? == "foo"
+        }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_base::extra_items_in_message_are_ignored" {
+    let msg = decode_json("{\"type\":1,\"invocationId\":\"42\",\"target\":\"foo\",\"arguments\":[],\"extraParameter\":\"1\"}")?
+    assert msg is .Message { message: .Invocation { .. } }
+}
+
+priv fn check_arg_binding_fails(input: str) fails { ProtocolError } {
+    let args: Vec<Payload> = match decode_json(input)? {
+        .Message { message: .Invocation { arguments, .. } } => arguments
+        .Message { message: .StreamInvocation { arguments, .. } } => arguments
+        _ => {
+            assert false
+            []
+        }
+    }
+    if args.len() != 2 {
+        return
+    }
+    let ok: bool = try {
+        let _ = args[0].decode_json<i32>()?
+        let _ = args[1].decode_json<str>()?
+        true
+    } catch {
+        ProtocolError.Serialization { .. } => false
+        e => fail e
+    }
+    assert !ok
+}
+
+test "json_hub_protocol_base::argument_binding_errors" {
+    let cases: Vec<str> = [
+        "{\"type\":1,\"invocationId\":\"42\",\"target\":\"foo\",\"arguments\":[]}",
+        "{\"type\":1,\"arguments\":[], \"invocationId\":\"42\",\"target\":\"foo\"}",
+        "{\"type\":1,\"invocationId\":\"42\",\"target\":\"foo\",\"arguments\":[ \"abc\", \"xyz\"]}",
+        "{\"type\":1,\"invocationId\":\"42\",\"arguments\":[ \"abc\", \"xyz\"], \"target\":\"foo\"}",
+        "{\"type\":4,\"invocationId\":\"42\",\"target\":\"foo\",\"arguments\":[]}",
+        "{\"type\":4,\"invocationId\":\"42\",\"target\":\"foo\",\"arguments\":[ \"abc\", \"xyz\"]}",
+        "{\"type\":1,\"invocationId\":\"42\",\"target\":\"foo\",\"arguments\":[1,\"\",{\"1\":1,\"2\":2}]}",
+        "{\"type\":1,\"invocationId\":\"42\",\"target\":\"foo\",\"arguments\":[1,[1]]}",
+        "{\"type\":1,\"invocationId\":\"42\",\"target\":\"foo\",\"arguments\":[1,[]]}",
+    ]
+    for i in 0..cases.len() {
+        check_arg_binding_fails(cases[i])?
+    }
+}
+
+test "json_hub_protocol_base::invalid_nesting_while_binding_types_fails" {
+    assert_json_decode_err("{\"type\":1,\"invocationId\":\"42\",\"target\":\"foo\",\"arguments\":[[}]}")
+}
+
+test "json_hub_protocol_base::date_time_argument_preserves_utc_kind" {
+    let cases: Vec<str> = [
+        "{\"type\":1,\"invocationId\":\"42\",\"target\":\"foo\",\"arguments\":[\"2007-03-01T13:00:00Z\"]}",
+        "{\"type\":1,\"invocationId\":\"42\",\"arguments\":[\"2007-03-01T13:00:00Z\"],\"target\":\"foo\"}",
+    ]
+    for i in 0..cases.len() {
+        match decode_json(cases[i])? {
+            .Message { message: .Invocation { arguments, .. } } => {
+                let ts = arguments[0].decode_json<str>()?
+                assert ts == "2007-03-01T13:00:00Z" && ts.ends_with("Z")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "json_hub_protocol_base::date_time_return_value_preserves_utc_kind" {
+    let cases: Vec<str> = [
+        "{\"type\":3,\"invocationId\":\"42\",\"target\":\"foo\",\"arguments\":[],\"result\":\"2007-03-01T13:00:00Z\"}",
+        "{\"type\":3,\"target\":\"foo\",\"arguments\":[],\"result\":\"2007-03-01T13:00:00Z\",\"invocationId\":\"42\"}",
+    ]
+    for i in 0..cases.len() {
+        match decode_json(cases[i])? {
+            .Message { message: .Completion { outcome: .Value { value }, .. } } => {
+                let ts = value.decode_json<str>()?
+                assert ts == "2007-03-01T13:00:00Z" && ts.ends_with("Z")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "json_hub_protocol_base::read_to_end_of_argument_array_on_error" {
+    match decode_json("{\"type\":1,\"invocationId\":\"42\",\"target\":\"foo\",\"arguments\":[[],{\"target\":\"foo2\"}]}")? {
+        .Message { message: .Invocation { target, arguments, .. } } => {
+            assert target == "foo"
+            let r: Result<str, ProtocolError> = try { Result.Ok(arguments[0].decode_json<str>()?) } catch { e => Result.Err(e) }
+            assert r is .Err(e) && is_serialization_err(e)
+        }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_base::read_case_insensitive_properties_by_default" {
+    let fields: Vec<str> = ["stringProp", "doubleProp", "intProp", "dateTimeProp", "nullProp", "byteArrProp"]
+    match decode_json("{\"type\":2,\"invocationId\":\"123\",\"item\":{\"StrIngProp\":\"test\",\"DoublePrOp\":3.14159,\"IntProp\":43,\"DateTimeProp\":\"2019-06-03T22:00:00\",\"NuLLProp\":null,\"ByteARRProp\":\"AgQG\"}}")? {
+        .Message { message: .StreamItem { item, .. } } => {
+            let obj = item.decode_json_ci<CustomObjectCamel>(fields.view_of())?
+            assert obj.stringProp == "test"
+            assert obj.intProp == 43
+            assert obj.doubleProp == 3.14159
+            assert obj.byteArrProp == "AgQG"
+        }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_base::default_values_are_written_by_default" {
+    let obj = CustomObjectCamel {
+        stringProp: "test"
+        doubleProp: 1.1
+        intProp: 0
+        dateTimeProp: "0001-01-01T00:00:00"
+        nullProp: .None
+        byteArrProp: "AgQG"
+    }
+    let inv = Invocation.create_single("Target", .Json)
+    inv.with_invocation_id("123")
+    inv.with_argument_json<CustomObjectCamel>(obj)?
+    let encoded = outbound_invocation_json(inv)?.frame.as_text()?
+    assert encoded == frame_json("{\"type\":1,\"invocationId\":\"123\",\"target\":\"Target\",\"arguments\":[{\"stringProp\":\"test\",\"doubleProp\":1.1,\"intProp\":0,\"dateTimeProp\":\"0001-01-01T00:00:00\",\"nullProp\":null,\"byteArrProp\":\"AgQG\"}]}")
+}
+
+test "json_hub_protocol_base::verify_message_size" {
+    assert inv_json(.None, "Target", ["1"], [], Map.new())?.len() == 45
+    assert inv_json(.Some("1"), "Target", ["1"], [], Map.new())?.len() == 64
+    assert inv_json(.Some("1"), "Target", ["1"], ["2"], Map.new())?.len() == 82
+    assert outbound_close_json(.None, false)?.frame.len() == 11
+    assert outbound_close_json(.Some("error"), false)?.frame.len() == 27
+    assert outbound_stream_item_json("1", "null", Map.new())?.frame.len() == 42
+    assert outbound_stream_item_json("1", "1", Map.new())?.frame.len() == 39
+    assert outbound_completion_void_json("1", Map.new())?.frame.len() == 30
+    assert outbound_completion_json("1", "1", Map.new())?.frame.len() == 41
+    assert outbound_completion_error_json("1", "error", Map.new())?.frame.len() == 46
+    assert stream_inv_json("1", "target", [], [], Map.new())?.len() == 63
+    assert stream_inv_json("1", "target", [], ["2"], Map.new())?.len() == 81
+    assert outbound_cancel_json("1", Map.new())?.frame.len() == 30
+    assert ping_frame(.Json).len() == 11
+}
+
+test "json_hub_protocol_base::raw_result_round_trips_properly" {
+    let inputs: Vec<str> = [
+        "{\"type\":3,\"invocationId\":\"1\",\"result\":45}",
+        "{\"type\":3,\"result\":45,\"invocationId\":\"1\"}",
+        "{\"type\":3,\"invocationId\":\"1\"}",
+        "{\"type\":3,\"invocationId\":\"1\",\"result\":{\"stringProp\":\"test\",\"doubleProp\":1.1,\"intProp\":0,\"dateTimeProp\":\"0001-01-01T00:00:00\",\"nullProp\":null,\"byteArrProp\":\"AgQG\"}}",
+        "{\"type\":3,\"result\":{\"stringProp\":\"test\",\"doubleProp\":1.1,\"intProp\":0,\"dateTimeProp\":\"0001-01-01T00:00:00\",\"nullProp\":null,\"byteArrProp\":\"AgQG\"},\"invocationId\":\"1\"}",
+    ]
+    let expects_value: Vec<bool> = [true, true, false, true, true]
+    for i in 0..inputs.len() {
+        let out_bytes: Vec<u8> = match decode_json(inputs[i])? {
+            .Message { message: .Completion { invocation_id, outcome: .Value { value }, .. } } => {
+                encode_json_hub_message(.Completion { headers: Map.new(), invocation_id, outcome: .Value { value } })?
+            }
+            .Message { message: .Completion { invocation_id, outcome: .Void, .. } } => {
+                encode_json_hub_message(.Completion { headers: Map.new(), invocation_id, outcome: .Void })?
+            }
+            _ => {
+                assert false
+                []
+            }
+        }
+        let text = strip_rs(std.text.from_utf8_slice(out_bytes.view_of())?)
+        match decode_json(text)? {
+            .Message { message: .Completion { outcome, .. } } => {
+                if expects_value[i] {
+                    assert outcome is .Value { .. }
+                } else {
+                    assert outcome is .Void
+                }
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "json_hub_protocol_base::unexpected_client_result_gives_empty_completion_message" {
+    let cases: Vec<str> = [
+        "{\"type\":3,\"result\":1,\"invocationId\":\"1\"}",
+        "{\"result\":1,\"type\":3,\"invocationId\":\"1\"}",
+    ]
+    for i in 0..cases.len() {
+        match decode_json(cases[i])? {
+            .Message { message: .Completion { invocation_id, outcome, .. } } => {
+                assert invocation_id == "1"
+                assert outcome is .Value { .. }
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "json_hub_protocol_base::wrong_type_for_client_result_gives_error_completion_message" {
+    let cases: Vec<str> = [
+        "{\"type\":3,\"result\":\"string\",\"invocationId\":\"1\"}",
+        "{\"result\":\"string\",\"type\":3,\"invocationId\":\"1\"}",
+    ]
+    for i in 0..cases.len() {
+        match decode_json(cases[i])? {
+            .Message { message: .Completion { invocation_id, outcome: .Value { value }, .. } } => {
+                assert invocation_id == "1"
+                let r: Result<i32, ProtocolError> = try { Result.Ok(value.decode_json<i32>()?) } catch { e => Result.Err(e) }
+                assert r is .Err(e) && is_serialization_err(e)
+            }
+            _ => assert false
+        }
+    }
+}
+
+// ── JsonHubProtocolTests (6) ──────────────────────────────────────────────
+
+test "json_hub_protocol::custom_invalid_messages" {
+    let cases: Vec<str> = [
+        "",
+        "42",
+        "{\"type\":\"foo\"}",
+        "{\"type\":3,\"invocationId\":\"42\",\"result\":true",
+        "{\"type\":8,\"sequenceId\":true}",
+        "{\"type\":9,\"sequenceId\":\"value\"}",
+    ]
+    for i in 0..cases.len() {
+        assert_json_decode_err(cases[i])
+    }
+}
+
+test "json_hub_protocol::custom_write_message" {
+    let written = inv_json(.None, "Target", ["1", "\"Foo\"", "2.0"], [], Map.new())?
+    match decode_json(strip_rs(written))? {
+        .Message { message: .Invocation { arguments, .. } } => {
+            assert arguments[0].decode_json<i32>()? == 1
+            assert arguments[1].decode_json<str>()? == "Foo"
+            assert arguments[2].decode_json<f32>()? == 2.0
+        }
+        _ => assert false
+    }
+    let written_h = inv_json(.Some("123"), "Target", ["1", "\"Foo\"", "2.0"], [], parity_headers())?
+    assert written_h.contains(SERIALIZED_HEADERS)
+    let item_txt = outbound_stream_item_json("123", "2.0", Map.new())?.frame.as_text()?
+    match decode_json(strip_rs(item_txt))? {
+        .Message { message: .StreamItem { item, .. } } => assert item.decode_json<f32>()? == 2.0
+        _ => assert false
+    }
+    let comp_txt = outbound_completion_json("123", "2.0", Map.new())?.frame.as_text()?
+    match decode_json(strip_rs(comp_txt))? {
+        .Message { message: .Completion { outcome: .Value { value }, .. } } => assert value.decode_json<f32>()? == 2.0
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol::custom_parse_message" {
+    match decode_json("{\"type\":1,\"target\":\"Target\",\"arguments\":[1,\"Foo\",2]}")? {
+        .Message { message: .Invocation { arguments, .. } } => assert arguments[2].decode_json<f32>()? == 2.0
+        _ => assert false
+    }
+    match decode_json("{\"type\":1,$SERIALIZED_HEADERS,\"invocationId\":\"123\",\"target\":\"Target\",\"arguments\":[1,\"Foo\",2]}")? {
+        .Message { message: .Invocation { headers, arguments, .. } } => {
+            assert headers.len() == 3 && arguments[2].decode_json<f32>()? == 2.0
+        }
+        _ => assert false
+    }
+    match decode_json("{\"type\":2,\"invocationId\":\"123\",\"item\":2}")? {
+        .Message { message: .StreamItem { item, .. } } => assert item.decode_json<f32>()? == 2.0
+        _ => assert false
+    }
+    match decode_json("{\"type\":3,\"invocationId\":\"123\",\"result\":2}")? {
+        .Message { message: .Completion { outcome: .Value { value }, .. } } => assert value.decode_json<f32>()? == 2.0
+        _ => assert false
+    }
+    match decode_json("{\"type\":4,\"invocationId\":\"123\",\"target\":\"Target\",\"arguments\":[1,\"Foo\",2]}")? {
+        .Message { message: .StreamInvocation { arguments, .. } } => assert arguments[2].decode_json<f32>()? == 2.0
+        _ => assert false
+    }
+}
+
+priv fn encode_person_ext(age: i32, name: str) -> str {
+    "{\"$$type\":\"JsonPersonExtended\",\"age\":$age,\"name\":\"$name\",\"child\":null,\"parent\":null}"
+}
+
+priv fn encode_person_ext2(location: str, name: str) -> str {
+    "{\"$$type\":\"JsonPersonExtended2\",\"location\":\"$location\",\"name\":\"$name\",\"child\":null,\"parent\":null}"
+}
+
+priv fn assert_person_ext(raw: str, age: i32, name: str) {
+    assert json_object_field_raw(raw, "$$type") == .Some("\"JsonPersonExtended\"")
+    assert json_object_field_raw(raw, "age") == .Some("$age")
+    assert json_object_field_raw(raw, "name") == .Some("\"$name\"")
+}
+
+priv fn assert_person_ext2(raw: str, location: str, name: str) {
+    assert json_object_field_raw(raw, "$$type") == .Some("\"JsonPersonExtended2\"")
+    assert json_object_field_raw(raw, "location") == .Some("\"$location\"")
+    assert json_object_field_raw(raw, "name") == .Some("\"$name\"")
+}
+
+test "json_hub_protocol::polymorphic_works_with_invocation" {
+    let todo = encode_person_ext(99, "Person")
+    let encoded = inv_json(.None, "method", [todo.clone()], [], Map.new())?
+    assert encoded == frame_json("{\"type\":1,\"target\":\"method\",\"arguments\":[$todo]}")
+    match decode_json(strip_rs(encoded))? {
+        .Message { message: .Invocation { arguments, .. } } => {
+            assert_person_ext(arguments[0].as_raw_json() ?? "", 99, "Person")
+        }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol::polymorphic_works_with_stream_item" {
+    let todo = encode_person_ext(99, "Person")
+    let encoded = outbound_stream_item_json("1", todo, Map.new())?.frame.as_text()?
+    assert encoded == frame_json("{\"type\":2,\"invocationId\":\"1\",\"item\":$todo}")
+    match decode_json(strip_rs(encoded))? {
+        .Message { message: .StreamItem { item, .. } } => {
+            assert_person_ext(item.as_raw_json() ?? "", 99, "Person")
+        }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol::polymorphic_works_with_completion" {
+    let todo = encode_person_ext2("Canada", "Person")
+    let encoded = outbound_completion_json("1", todo, Map.new())?.frame.as_text()?
+    assert encoded == frame_json("{\"type\":3,\"invocationId\":\"1\",\"result\":$todo}")
+    match decode_json(strip_rs(encoded))? {
+        .Message { message: .Completion { outcome: .Value { value }, .. } } => {
+            assert_person_ext2(value.as_raw_json() ?? "", "Canada", "Person")
+        }
+        _ => assert false
+    }
+}
+
+// ── JsonHubProtocolUnionTests (17) ────────────────────────────────────────
+
+priv enum UnionIntString {
+    Int { value: i32 }
+    Text { value: str }
+}
+
+priv fn decode_union_int_string(p: Payload) -> UnionIntString fails { ProtocolError } {
+    let raw = p.as_raw_json() ?? ""
+    let b = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    let k = try { c.kind()? } catch { e => fail serialization_err(e.format()) }
+    match k {
+        .Number => {
+            let n = try { c.as_i64()? } catch { e => fail serialization_err(e.format()) }
+            .Int { value: n.to_i32() }
+        }
+        .Str => {
+            let s = try { c.as_str()? } catch { e => fail serialization_err(e.format()) }
+            .Text { value: s }
+        }
+        _ => fail serialization_err("union token does not match int or str")
+    }
+}
+
+priv enum UnionNullableIntString {
+    Text { value: str }
+    NullableInt { value: Option<i32> }
+}
+
+priv fn decode_union_nullable(p: Payload) -> UnionNullableIntString fails { ProtocolError } {
+    let raw = p.as_raw_json() ?? ""
+    let b = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    let k = try { c.kind()? } catch { e => fail serialization_err(e.format()) }
+    match k {
+        .Null => .NullableInt { value: .None }
+        .Number => {
+            let n = try { c.as_i64()? } catch { e => fail serialization_err(e.format()) }
+            .NullableInt { value: .Some(n.to_i32()) }
+        }
+        .Str => {
+            let s = try { c.as_str()? } catch { e => fail serialization_err(e.format()) }
+            .Text { value: s }
+        }
+        _ => fail serialization_err("union token mismatch")
+    }
+}
+
+priv enum UnionPet {
+    Cat { name: str }
+    Dog { breed: str }
+}
+
+priv fn decode_union_pet(p: Payload) -> UnionPet fails { ProtocolError } {
+    let raw = p.as_raw_json() ?? ""
+    if json_object_field_raw(raw, "name") is .Some(n) {
+        return .Cat { name: std.json.decode<str>(n) ?? "" }
+    }
+    if json_object_field_raw(raw, "breed") is .Some(br) {
+        return .Dog { breed: std.json.decode<str>(br) ?? "" }
+    }
+    fail serialization_err("unrecognized pet union")
+}
+
+test "json_hub_protocol_union::union_as_invocation_argument_unambiguous_int_case_round_trips" {
+    let written = inv_json(.None, "Method", ["42"], [], Map.new())?
+    assert written == frame_json("{\"type\":1,\"target\":\"Method\",\"arguments\":[42]}")
+    match decode_json(strip_rs(written))? {
+        .Message { message: .Invocation { arguments, .. } } => {
+            assert decode_union_int_string(arguments[0])? is .Int { value: 42 }
+        }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_union::union_as_invocation_argument_unambiguous_string_case_round_trips" {
+    let written = inv_json(.None, "Method", ["\"hi\""], [], Map.new())?
+    assert written == frame_json("{\"type\":1,\"target\":\"Method\",\"arguments\":[\"hi\"]}")
+    match decode_json(strip_rs(written))? {
+        .Message { message: .Invocation { arguments, .. } } => {
+            assert decode_union_int_string(arguments[0])? is .Text { value: "hi" }
+        }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_union::union_as_invocation_argument_nullable_int_case_null_routes_to_nullable_case" {
+    match decode_json("{\"type\":1,\"target\":\"Method\",\"arguments\":[null]}")? {
+        .Message { message: .Invocation { arguments, .. } } => {
+            assert decode_union_nullable(arguments[0])? is .NullableInt { value: .None }
+        }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_union::union_as_invocation_argument_nullable_value_case_round_trips" {
+    let written = inv_json(.None, "Method", ["5"], [], Map.new())?
+    assert written == frame_json("{\"type\":1,\"target\":\"Method\",\"arguments\":[5]}")
+    match decode_json(strip_rs(written))? {
+        .Message { message: .Invocation { arguments, .. } } => {
+            assert decode_union_nullable(arguments[0])? is .NullableInt { value: .Some(5) }
+        }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_union::union_as_invocation_argument_classifier_resolves_ambiguous_object_case" {
+    match decode_json("{\"type\":1,\"target\":\"Method\",\"arguments\":[{\"name\":\"Whiskers\"}]}")? {
+        .Message { message: .Invocation { arguments, .. } } => {
+            assert decode_union_pet(arguments[0])? is .Cat { name: "Whiskers" }
+        }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_union::union_as_invocation_argument_mixed_with_non_union_arguments_round_trips" {
+    let written = inv_json(.None, "Method", ["\"topic\"", "42", "7"], [], Map.new())?
+    assert written == frame_json("{\"type\":1,\"target\":\"Method\",\"arguments\":[\"topic\",42,7]}")
+    match decode_json(strip_rs(written))? {
+        .Message { message: .Invocation { arguments, .. } } => {
+            assert arguments[0].decode_json<str>()? == "topic"
+            assert decode_union_int_string(arguments[1])? is .Int { value: 42 }
+            assert arguments[2].decode_json<i32>()? == 7
+        }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_union::union_as_completion_result_unambiguous_int_case_round_trips" {
+    let written = outbound_completion_json("1", "42", Map.new())?.frame.as_text()?
+    assert written == frame_json("{\"type\":3,\"invocationId\":\"1\",\"result\":42}")
+    match decode_json(strip_rs(written))? {
+        .Message { message: .Completion { outcome: .Value { value }, .. } } => {
+            assert decode_union_int_string(value)? is .Int { value: 42 }
+        }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_union::union_as_completion_result_unambiguous_string_case_round_trips" {
+    let written = outbound_completion_json("1", "\"hi\"", Map.new())?.frame.as_text()?
+    assert written == frame_json("{\"type\":3,\"invocationId\":\"1\",\"result\":\"hi\"}")
+    match decode_json(strip_rs(written))? {
+        .Message { message: .Completion { outcome: .Value { value }, .. } } => {
+            assert decode_union_int_string(value)? is .Text { value: "hi" }
+        }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_union::union_as_completion_result_nullable_value_case_round_trips_as_null_literal" {
+    let written = outbound_completion_json("1", "null", Map.new())?.frame.as_text()?
+    assert written == frame_json("{\"type\":3,\"invocationId\":\"1\",\"result\":null}")
+    match decode_json(strip_rs(written))? {
+        .Message { message: .Completion { outcome: .Value { value }, .. } } => {
+            assert decode_union_nullable(value)? is .NullableInt { value: .None }
+        }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_union::union_as_completion_result_object_case_serializes_active_case_only" {
+    let cat = outbound_completion_json("1", "{\"name\":\"Whiskers\"}", Map.new())?.frame.as_text()?
+    assert cat == frame_json("{\"type\":3,\"invocationId\":\"1\",\"result\":{\"name\":\"Whiskers\"}}")
+    let dog = outbound_completion_json("2", "{\"breed\":\"Labrador\"}", Map.new())?.frame.as_text()?
+    assert dog == frame_json("{\"type\":3,\"invocationId\":\"2\",\"result\":{\"breed\":\"Labrador\"}}")
+}
+
+test "json_hub_protocol_union::union_as_completion_result_classifier_resolves_ambiguous_object_case_on_read" {
+    match decode_json("{\"type\":3,\"invocationId\":\"1\",\"result\":{\"breed\":\"Labrador\"}}")? {
+        .Message { message: .Completion { outcome: .Value { value }, .. } } => {
+            assert decode_union_pet(value)? is .Dog { breed: "Labrador" }
+        }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_union::union_as_stream_item_unambiguous_int_case_round_trips" {
+    let written = outbound_stream_item_json("1", "42", Map.new())?.frame.as_text()?
+    assert written == frame_json("{\"type\":2,\"invocationId\":\"1\",\"item\":42}")
+    match decode_json(strip_rs(written))? {
+        .Message { message: .StreamItem { item, .. } } => assert decode_union_int_string(item)? is .Int { value: 42 }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_union::union_as_stream_item_unambiguous_string_case_round_trips" {
+    let written = outbound_stream_item_json("1", "\"hi\"", Map.new())?.frame.as_text()?
+    assert written == frame_json("{\"type\":2,\"invocationId\":\"1\",\"item\":\"hi\"}")
+    match decode_json(strip_rs(written))? {
+        .Message { message: .StreamItem { item, .. } } => assert decode_union_int_string(item)? is .Text { value: "hi" }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_union::union_as_stream_item_object_case_with_classifier_round_trips" {
+    let written = outbound_stream_item_json("1", "{\"name\":\"Whiskers\"}", Map.new())?.frame.as_text()?
+    assert written == frame_json("{\"type\":2,\"invocationId\":\"1\",\"item\":{\"name\":\"Whiskers\"}}")
+    match decode_json(strip_rs(written))? {
+        .Message { message: .StreamItem { item, .. } } => assert decode_union_pet(item)? is .Cat { name: "Whiskers" }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_union::union_as_stream_invocation_argument_round_trips" {
+    let written = stream_inv_json("1", "Method", ["42"], [], Map.new())?
+    assert written == frame_json("{\"type\":4,\"invocationId\":\"1\",\"target\":\"Method\",\"arguments\":[42]}")
+    match decode_json(strip_rs(written))? {
+        .Message { message: .StreamInvocation { arguments, .. } } => {
+            assert decode_union_int_string(arguments[0])? is .Int { value: 42 }
+        }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_union::union_inside_envelope_message_round_trips" {
+    let written = inv_json(.None, "Method", ["{\"correlationId\":\"abc\",\"payload\":42}"], [], Map.new())?
+    assert written == frame_json("{\"type\":1,\"target\":\"Method\",\"arguments\":[{\"correlationId\":\"abc\",\"payload\":42}]}")
+    match decode_json(strip_rs(written))? {
+        .Message { message: .Invocation { arguments, .. } } => {
+            let raw = arguments[0].as_raw_json() ?? ""
+            assert json_object_field_raw(raw, "correlationId") == .Some("\"abc\"")
+            let pay = json_object_field_raw(raw, "payload") ?? ""
+            assert decode_union_int_string(.Json { raw: pay })? is .Int { value: 42 }
+        }
+        _ => assert false
+    }
+}
+
+test "json_hub_protocol_union::union_as_invocation_argument_token_not_matching_any_case_produces_binding_failure" {
+    match decode_json("{\"type\":1,\"invocationId\":\"42\",\"target\":\"Method\",\"arguments\":[true]}")? {
+        .Message { message: .Invocation { target, arguments, .. } } => {
+            assert target == "Method"
+            let r: Result<UnionIntString, ProtocolError> = try { Result.Ok(decode_union_int_string(arguments[0])?) } catch { e => Result.Err(e) }
+            assert r is .Err(e) && is_serialization_err(e)
+        }
+        _ => assert false
+    }
+}

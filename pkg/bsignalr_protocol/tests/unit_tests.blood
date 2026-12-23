@@ -1,0 +1,540 @@
+namespace bsignalr_protocol
+
+priv fn assert_protocol_err(r: Result<Vec<str>, ProtocolError>) {
+    assert r is .Err(e) && is_protocol_err(e)
+}
+
+priv fn assert_bin_protocol_err(r: Result<Vec<Vec<u8>>, ProtocolError>) {
+    assert r is .Err(e) && is_protocol_err(e)
+}
+
+priv fn make_test_headers() -> Map<str, str> {
+    let h: Map<str, str> = Map.new()
+    h.insert("Foo", "Bar")
+    h.insert("KeyWith\nNew\r\nLines", "Still Works")
+    h.insert("ValueWithNewLines", "Also\nWorks\r\nFine")
+    h
+}
+
+@derive(std.Json, Eq)
+priv struct SampleEntity {
+    pub number: i64
+    pub text: str
+}
+
+@derive(std.Json, Eq)
+priv struct CaseOrder {
+    pub orderId: u32
+    pub customerName: str
+    pub lines: Vec<CaseLine>
+    pub note: Option<str>
+}
+
+@derive(std.Json, Eq)
+priv struct CaseLine {
+    pub productCode: str
+    pub quantity: u16
+}
+
+@derive(Copy)
+priv struct TestClockState {
+    pub mono: u64
+    pub wall: Option<u64>
+}
+
+// ── Frozen protocol enums & HubProtocolKind / Transports ──────────────────
+
+test "protocol_lookup_and_versions_match_aspnetcore" {
+    assert protocol_name(.Json) == "json"
+    assert protocol_name(.MessagePack) == "messagepack"
+    assert transfer_format_of(.Json) == .Text
+    assert transfer_format_of(.MessagePack) == .Binary
+    assert hub_protocol_from_name("json") == .Some(.Json)
+    assert hub_protocol_from_name("JSON") == .Some(.Json)
+    assert hub_protocol_from_name("messagepack") == .Some(.MessagePack)
+    assert hub_protocol_from_name("MessagePack") == .Some(.MessagePack)
+    assert hub_protocol_from_name("xml") == .None
+    assert hub_protocol_version(.Json) == 2
+    assert hub_protocol_version(.MessagePack) == 2
+    assert !hub_protocol_supports_version(.Json, 0)
+    assert hub_protocol_supports_version(.Json, 1)
+    assert hub_protocol_supports_version(.Json, 2)
+    assert !hub_protocol_supports_version(.Json, 3)
+    assert hub_protocol_supports_version(.MessagePack, 1)
+    assert hub_protocol_supports_version(.MessagePack, 2)
+    assert !hub_protocol_supports_version(.MessagePack, 3)
+    assert protocol_transfer_format_name(.Json) == "Text"
+    assert protocol_transfer_format_name(.MessagePack) == "Binary"
+    assert transfer_format_from_name("Text") == .Some(.Text)
+    assert transfer_format_from_name("Binary") == .Some(.Binary)
+    assert transfer_format_from_name("Other") == .None
+    assert transport_from_name("WebSockets") == .Some(.WebSockets)
+    assert transport_from_name("ServerSentEvents") == .Some(.ServerSentEvents)
+    assert transport_from_name("LongPolling") == .Some(.LongPolling)
+    assert transport_from_name("Quic") == .None
+    assert transport_supports_format(.WebSockets, .Text)
+    assert transport_supports_format(.WebSockets, .Binary)
+    assert transport_supports_format(.ServerSentEvents, .Text)
+    assert !transport_supports_format(.ServerSentEvents, .Binary)
+    assert transport_supports_format(.LongPolling, .Binary)
+    let fallbacks = Transports.union(Transports.web_sockets(), Transports.long_polling())
+    assert fallbacks.contains(.WebSockets)
+    assert fallbacks.contains(.LongPolling)
+    assert !fallbacks.contains(.ServerSentEvents)
+    assert Transports.none().is_empty()
+    assert Transports.all().contains(.ServerSentEvents)
+    assert Transports.from_kind(.LongPolling).is_only(.LongPolling)
+    assert bsignalr_protocol_version() == "1.2.0"
+}
+
+// ── framing.rs inline tests (4) ───────────────────────────────────────────
+
+test "framing_carryover_a_json_record_spans_websocket_messages" {
+    let records = TextRecords.new(.None)
+    let first = records.feed("{\"type\":6}\u{001e}{\"type\":1,")?
+    assert first.len() == 1
+    assert first[0] == "{\"type\":6}"
+    let second = records.feed("\"target\":")?
+    assert second.is_empty()
+    let third = records.feed("\"x\"}\u{001e}{\"type\":6}\u{001e}")?
+    assert third.len() == 2
+    assert third[0] == "{\"type\":1,\"target\":\"x\"}"
+    assert third[1] == "{\"type\":6}"
+    assert records.is_pending_empty()
+}
+
+test "framing_carryover_the_maximum_message_size_bounds_records_and_their_rest" {
+    let records = TextRecords.new(.Some(8))
+    let ok = records.feed("{\"a\":1}\u{001e}")?
+    assert ok.len() == 1
+    assert ok[0] == "{\"a\":1}"
+    let bad: Result<Vec<str>, ProtocolError> = try { Result.Ok(records.feed("{\"b\":123456}\u{001e}")?) } catch { e => Result.Err(e) }
+    assert_protocol_err(bad)
+    let partial = TextRecords.new(.Some(8))
+    let bad2: Result<Vec<str>, ProtocolError> = try { Result.Ok(partial.feed("{\"c\":1234567")?) } catch { e => Result.Err(e) }
+    assert_protocol_err(bad2)
+    let unbounded = TextRecords.new(.None)
+    let big_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024 * 64 + 32)
+    big_buf.push_str("{\"d\":\"")
+    for _ in 0..65536 {
+        big_buf.push_byte(0x78)
+    }
+    big_buf.push_str("\"}\u{001e}")
+    let large = big_buf.to_str()?
+    let got = unbounded.feed(large)?
+    assert got.len() == 1
+}
+
+test "framing_carryover_a_messagepack_message_and_its_prefix_span_websocket_messages" {
+    let records = BinaryRecords.new(.None)
+    let body: Vec<u8> = Vec.with_capacity(200)
+    for _ in 0..200 {
+        body.push(0x07)
+    }
+    let msg: Vec<u8> = [0xc8, 0x01]
+    extend_vec(mut msg, body.view_of())
+    extend_vec(mut msg, [0x02, 0x91, 0x06])
+    let r1 = records.feed(msg.view_of()[0..1])?
+    assert r1.is_empty()
+    let r2 = records.feed(msg.view_of()[1..50])?
+    assert r2.is_empty()
+    let r3 = records.feed(msg.view_of()[50..msg.len()])?
+    assert r3.len() == 2
+    assert bytes_eq(r3[0].view_of(), body.view_of())
+    assert bytes_eq(r3[1].view_of(), [0x91, 0x06])
+    assert records.is_pending_empty()
+}
+
+test "framing_carryover_oversized_prefixes_and_messages_are_protocol_violations" {
+    let bad1: Result<Vec<Vec<u8>>, ProtocolError> = try {
+        let r = BinaryRecords.new(.None)
+        Result.Ok(r.feed([0x80, 0x80, 0x80, 0x80, 0x80])?)
+    } catch { e => Result.Err(e) }
+    assert_bin_protocol_err(bad1)
+    let bad2: Result<Vec<Vec<u8>>, ProtocolError> = try {
+        let r = BinaryRecords.new(.None)
+        Result.Ok(r.feed([0xff, 0xff, 0xff, 0xff, 0x08])?)
+    } catch { e => Result.Err(e) }
+    assert_bin_protocol_err(bad2)
+    let ok_max = BinaryRecords.new(.None)
+    let max_out = ok_max.feed([0xff, 0xff, 0xff, 0xff, 0x07])?
+    assert max_out.is_empty()
+    let over: Result<Vec<Vec<u8>>, ProtocolError> = try {
+        let r = BinaryRecords.new(.Some(8))
+        Result.Ok(r.feed([0x09, 0x00])?)
+    } catch { e => Result.Err(e) }
+    assert_bin_protocol_err(over)
+}
+
+// ── negotiate.rs inline tests (2) ─────────────────────────────────────────
+
+test "stateful_capability_defaults_off_and_reads_explicit_true" {
+    let disabled = "{\"connectionId\":\"id\",\"connectionToken\":\"token\",\"negotiateVersion\":1,\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\",\"Binary\"]}]}"
+    let enabled = "{\"connectionId\":\"id\",\"connectionToken\":\"token\",\"negotiateVersion\":1,\"useStatefulReconnect\":true,\"tokenLifetimeSeconds\":300,\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\",\"Binary\"]}]}"
+    let d = parse_negotiate_direct(disabled)?
+    assert !d.use_stateful_reconnect()
+    assert d.token_lifetime_seconds() == .None
+    assert d.transport_id() == "token"
+    assert d.connection_id() == "id"
+    let e = parse_negotiate_direct(enabled)?
+    assert e.use_stateful_reconnect()
+    assert e.token_lifetime_seconds() == .Some(300)
+    assert e.transport_id() == "token"
+    assert e.available_transports().len() == 1
+}
+
+test "negotiate_protocol_rejects_legacy_signalr_2x_and_handles_redirect_and_error" {
+    let legacy = "{\"Url\":\"/signalr\",\"ConnectionToken\":\"abc\",\"ProtocolVersion\":\"1.5\"}"
+    let err: Result<NegotiatePayload, ProtocolError> = try {
+        Result.Ok(parse_negotiate_response(std.bytes.of_str(legacy).view_of())?)
+    } catch { e => Result.Err(e) }
+    match err {
+        .Err(e) => {
+            assert is_negotiate_err(e)
+            assert protocol_error_message(e).contains("ASP.NET SignalR Server")
+        }
+        .Ok(_) => assert false
+    }
+    let redir_raw = "{\"url\":\"https://edge.example.com/hub\",\"accessToken\":\"tok\"}"
+    let redir = parse_negotiate_response(std.bytes.of_str(redir_raw).view_of())?
+    match redir {
+        .Redirect { redirect } => {
+            assert redirect.url == "https://edge.example.com/hub"
+            assert redirect.access_token == .Some("tok")
+        }
+        _ => assert false
+    }
+    let neg_raw = "{\"error\":\"unsupported version\"}"
+    let neg = parse_negotiate_response(std.bytes.of_str(neg_raw).view_of())?
+    match neg {
+        .Error { error } => assert error.error == "unsupported version"
+        _ => assert false
+    }
+    let out = negotiate_outcome_of(neg)
+    assert out is .Error { message } && message == "unsupported version"
+}
+
+// ── case_insensitive.rs inline tests (2) ──────────────────────────────────
+
+test "case_insensitive_payload_pascal_case_members_reach_nested_fields" {
+    let fields: Vec<str> = ["orderId", "customerName", "lines", "note", "productCode", "quantity"]
+    let raw = "{\"OrderId\":7,\"CUSTOMERNAME\":\"Ana\",\"Lines\":[{\"ProductCode\":\"x-1\",\"Quantity\":2}],\"Note\":null}"
+    let order = decode_case_insensitive<CaseOrder>(raw, fields.view_of())?
+    assert order.orderId == 7
+    assert order.customerName == "Ana"
+    assert order.lines.len() == 1
+    assert order.lines[0].productCode == "x-1"
+    assert order.lines[0].quantity == 2
+    assert order.note == .None
+}
+
+test "case_insensitive_payload_exact_names_and_unknown_members_are_kept" {
+    let fields: Vec<str> = ["orderId", "customerName", "lines", "note", "productCode", "quantity"]
+    let raw = "{\"orderId\":1,\"customerName\":\"Bo\",\"lines\":[],\"note\":\"n\",\"Extra\":true}"
+    let order = decode_case_insensitive<CaseOrder>(raw, fields.view_of())?
+    assert order.note == .Some("n")
+    let rewritten = rewrite_json_keys_ci(raw, fields.view_of())?
+    assert rewritten.contains("\"Extra\":true")
+    let bad: Result<CaseOrder, ProtocolError> = try {
+        Result.Ok(decode_case_insensitive<CaseOrder>("{\"OrderId\":\"seven\",\"CustomerName\":\"x\",\"Lines\":[]}", fields.view_of())?)
+    } catch { e => Result.Err(e) }
+    assert bad is .Err(e) && is_serialization_err(e)
+}
+
+// ── invoke.rs inline tests (2) ────────────────────────────────────────────
+
+test "cancel_invocation_uses_the_signalr_json_wire_shape" {
+    let out = outbound_cancel_json("stream_42", Map.new())?
+    assert out.frame.as_text()? == "{\"type\":5,\"invocationId\":\"stream_42\"}\u{001e}"
+}
+
+test "close_uses_the_signalr_json_wire_shape" {
+    assert outbound_close_json(.None, false)?.frame.as_text()? == "{\"type\":7}\u{001e}"
+    assert outbound_close_json(.Some("Error!"), false)?.frame.as_text()? == "{\"type\":7,\"error\":\"Error!\"}\u{001e}"
+    assert outbound_close_json(.Some(""), false)?.frame.as_text()? == "{\"type\":7,\"error\":\"\"}\u{001e}"
+    assert outbound_close_json(.None, true)?.frame.as_text()? == "{\"type\":7,\"allowReconnect\":true}\u{001e}"
+    assert outbound_close_json(.Some("Error!"), true)?.frame.as_text()? == "{\"type\":7,\"error\":\"Error!\",\"allowReconnect\":true}\u{001e}"
+    assert is_clean_close(.None)
+    assert !is_clean_close(.Some(""))
+    assert !is_clean_close(.Some("Error!"))
+}
+
+// ── stateful.rs inline tests (3 JSON/buffer; MsgPack test in bsignalr_msgpack)
+
+test "stateful_golden_frames_json_ack_and_sequence" {
+    assert Ack.new(42).to_json() == "{\"type\":8,\"sequenceId\":42}\u{001e}"
+    assert Sequence.new(43).to_json() == "{\"type\":9,\"sequenceId\":43}\u{001e}"
+    assert decode_json_control("{\"type\":8,\"sequenceId\":42}", .Ack)? == 42
+    assert decode_json_control("{\"type\":9,\"sequenceId\":43}", .Sequence)? == 43
+}
+
+test "stateful_rejects_zero_sequence_id" {
+    let bad: Result<u64, ProtocolError> = try { Result.Ok(validate_sequence_id(0)?) } catch { e => Result.Err(e) }
+    assert bad is .Err(e) && is_protocol_err(e)
+    assert validate_sequence_id(1)? == 1
+}
+
+test "stateful_buffer_tracks_resends_and_rejects_stale_writers" {
+    let buf = StatefulMessageBuffer.new(1000)?
+    let frame = SerializedFrame.text("{\"type\":1,\"target\":\"a\",\"arguments\":[]}\u{001e}")
+    let gen0 = buf.transport_generation()
+    assert buf.track_for(gen0, .Invocation, frame.duplicate())? == .Buffered { sequence_id: 1 }
+    assert buf.track(.Ping, ping_frame(.Json))? == .Bypass
+    assert buf.track(.Close, close_frame(.Json))? == .Bypass
+    assert buf.track(.Ack, SerializedFrame.text(Ack.new(1).to_json()))? == .Bypass
+    assert buf.track(.Sequence, SerializedFrame.text(Sequence.new(1).to_json()))? == .Bypass
+    buf.disconnected()?
+    let stale: Result<TrackResult, ProtocolError> = try {
+        Result.Ok(buf.track_for(gen0, .Invocation, frame.duplicate())?)
+    } catch { e => Result.Err(e) }
+    assert stale is .Err(.StaleTransport { message }) && message == STALE_TRANSPORT
+    assert buf.track(.Invocation, frame.duplicate())? == .Held { sequence_id: 2 }
+    let snap = buf.begin_resend()?
+    assert snap.starting_sequence_id == 1
+    assert snap.frames.len() == 2
+    assert buf.track(.Invocation, frame.duplicate())? == .Backpressured
+    buf.finish_resend(true)?
+    assert buf.acknowledge(2)? == frame.len() * 2
+    assert buf.buffered_bytes() == 0
+    assert buf.unacknowledged_count() == 0
+}
+
+test "stateful_buffer_dedup_sequence_gap_ack_rate_and_dispose" {
+    let bad_cap: Result<StatefulMessageBuffer, ProtocolError> = try {
+        Result.Ok(StatefulMessageBuffer.new(0)?)
+    } catch { e => Result.Err(e) }
+    assert bad_cap is .Err(.Configuration { .. })
+
+    let buf = StatefulMessageBuffer.new(100)?
+    assert buf.should_process(.Invocation)?
+    assert buf.should_process(.StreamItem)?
+    assert buf.should_process(.Ping)?
+    assert buf.take_acknowledgement(0)? == .Some(2)
+    assert buf.take_acknowledgement(500)? == .None
+    assert buf.should_process(.Completion)?
+    assert buf.acknowledgement_due() == .Some(1000)
+    assert buf.take_acknowledgement(999)? == .None
+    assert buf.take_acknowledgement(1000)? == .Some(3)
+
+    // Sequence while active is rejected.
+    let active_seq: Result<u64, ProtocolError> = try {
+        buf.reset_incoming_sequence(1)?
+        Result.Ok(0)
+    } catch { e => Result.Err(e) }
+    assert active_seq is .Err(e) && is_protocol_err(e)
+
+    // Disconnect -> message before Sequence fails -> gap fails -> replay drops duplicates.
+    buf.disconnected()?
+    let before_seq: Result<bool, ProtocolError> = try {
+        Result.Ok(buf.should_process(.Invocation)?)
+    } catch { e => Result.Err(e) }
+    assert before_seq is .Err(e) && is_protocol_err(e)
+    let gap: Result<u64, ProtocolError> = try {
+        buf.reset_incoming_sequence(5)?
+        Result.Ok(0)
+    } catch { e => Result.Err(e) }
+    assert gap is .Err(e) && is_protocol_err(e)
+    buf.reset_incoming_sequence(2)?
+    assert !buf.should_process(.Invocation)?
+    assert !buf.should_process(.Invocation)?
+    assert buf.should_process(.Invocation)?
+
+    buf.renew()
+    assert buf.buffered_bytes() == 0
+    assert buf.should_process(.Invocation)?
+    buf.dispose()
+    assert buf.is_disposed()
+    let after_dispose: Result<bool, ProtocolError> = try {
+        Result.Ok(buf.should_process(.Invocation)?)
+    } catch { e => Result.Err(e) }
+    assert after_dispose is .Err(.Canceled { .. })
+}
+
+// ── codec.rs inline tests (7) ─────────────────────────────────────────────
+
+test "wire_codec_json_invocation_keeps_raw_arguments_headers_and_stream_ids" {
+    let msg = decode_json("{\"type\":1,\"headers\":{\"Foo\":\"Bar\"},\"invocationId\":\"7\",\"target\":\"Notify\",\"arguments\":[1,{\"number\":2,\"text\":\"x\"},null],\"streamIds\":[\"s1\",\"s2\"]}")?
+    match msg {
+        .Message { message: .Invocation { headers, invocation_id, target, arguments, stream_ids } } => {
+            assert invocation_id == .Some("7")
+            assert target == "Notify"
+            assert headers.lookup("Foo") == .Some("Bar")
+            assert stream_ids.len() == 2
+            assert stream_ids[0] == "s1"
+            assert stream_ids[1] == "s2"
+            assert arguments.len() == 3
+            assert arguments[0].decode_json<i64>()? == 1
+            let ent = arguments[1].decode_json<SampleEntity>()?
+            assert ent.number == 2 && ent.text == "x"
+            assert arguments[2].decode_json<Option<i64>>()? == .None
+        }
+        _ => assert false
+    }
+}
+
+test "wire_codec_json_stream_invocation_and_cancel_invocation" {
+    let msg = decode_json("{\"type\":4,\"headers\":{\"k\":\"v\"},\"invocationId\":\"s1\",\"target\":\"Counter\",\"arguments\":[10],\"streamIds\":[\"u1\"]}")?
+    match msg {
+        .Message { message: .StreamInvocation { headers, invocation_id, target, arguments, stream_ids } } => {
+            assert invocation_id == "s1"
+            assert target == "Counter"
+            assert arguments.len() == 1
+            assert arguments[0].decode_json<i64>()? == 10
+            assert stream_ids.len() == 1 && stream_ids[0] == "u1"
+            assert headers.lookup("k") == .Some("v")
+        }
+        _ => assert false
+    }
+    let c = decode_json("{\"type\":5,\"headers\":{\"k\":\"v\"},\"invocationId\":\"s1\"}")?
+    match c {
+        .Message { message: .CancelInvocation { headers, invocation_id } } => {
+            assert invocation_id == "s1"
+            assert headers.lookup("k") == .Some("v")
+        }
+        _ => assert false
+    }
+}
+
+test "wire_codec_json_close_ping_control_and_unknown_types" {
+    match decode_json("{\"type\":7,\"error\":\"bye\",\"allowReconnect\":true}")? {
+        .Message { message: .Close { error, allow_reconnect } } => {
+            assert error == .Some("bye")
+            assert allow_reconnect == .Some(true)
+        }
+        _ => assert false
+    }
+    match decode_json("{\"type\":7,\"error\":\"\"}")? {
+        .Message { message: .Close { error, allow_reconnect } } => {
+            assert error == .Some("")
+            assert !is_clean_close(error)
+            assert allow_reconnect == .None
+        }
+        _ => assert false
+    }
+    assert decode_json("{\"type\":6}")? is .Message { message: .Ping }
+    assert decode_json("{\"type\":8,\"sequenceId\":5}")? is .Message { message: .Ack { sequence_id: 5 } }
+    assert decode_json("{\"type\":9,\"sequenceId\":5}")? is .Message { message: .Sequence { sequence_id: 5 } }
+    assert decode_json("{\"type\":42}")? is .Other { code: 42 }
+}
+
+test "wire_codec_json_multi_record_frames_split_without_empty_records" {
+    let recs = json_records("{\"type\":6}\u{001e}{\"type\":2,\"invocationId\":\"S\",\"item\":1}\u{001e}")
+    assert recs.len() == 2
+    assert decode_json(recs[0])?.message_type() == .Ping
+    assert decode_json(recs[1])?.message_type() == .StreamItem
+}
+
+test "wire_codec_json_malformed_input_is_an_error" {
+    let cases: Vec<str> = [
+        "not json",
+        "{}",
+        "{\"type\":\"x\"}",
+        "{\"type\":1}",
+        "{\"type\":1,\"target\":\"Tick\"}",
+        "{\"type\":2,\"invocationId\":\"S\"}",
+        "{\"type\":3}",
+        "{\"type\":3,\"invocationId\":\"1\",\"error\":\"e\",\"result\":1}",
+        "{\"type\":1,\"target\":\"x\",\"arguments\":5}",
+        "{\"type\":1,",
+    ]
+    for i in 0..cases.len() {
+        let res: Result<InboundMessage, ProtocolError> = try { Result.Ok(decode_json(cases[i])?) } catch { e => Result.Err(e) }
+        assert res is .Err(e) && is_protocol_err(e)
+    }
+}
+
+test "wire_codec_json_payload_mismatch_is_a_serialization_error" {
+    match decode_json("{\"type\":2,\"invocationId\":\"S\",\"item\":\"text\"}")? {
+        .Message { message: .StreamItem { item, .. } } => {
+            let res: Result<i64, ProtocolError> = try { Result.Ok(item.decode_json<i64>()?) } catch { e => Result.Err(e) }
+            assert res is .Err(e) && is_serialization_err(e)
+        }
+        _ => assert false
+    }
+}
+
+test "wire_codec_json_completion_outcomes" {
+    match decode_json("{\"type\":3,\"invocationId\":\"1\",\"result\":42}")? {
+        .Message { message: .Completion { outcome: .Value { value }, .. } } => {
+            assert value.decode_json<i64>()? == 42
+        }
+        _ => assert false
+    }
+    assert decode_json("{\"type\":3,\"invocationId\":\"1\"}")? is .Message { message: .Completion { outcome: .Void, .. } }
+    match decode_json("{\"type\":3,\"invocationId\":\"1\",\"error\":\"boom\"}")? {
+        .Message { message: .Completion { outcome: .Error { message }, .. } } => {
+            assert message == "boom"
+        }
+        _ => assert false
+    }
+}
+
+// ── HubProtocol service & Liveness tests ──────────────────────────────────
+
+test "json_hub_protocol_service_encodes_and_decodes_partial_frames" {
+    provide { JsonHubProtocol } {
+        assert HubProtocol.kind() == .Json
+        assert HubProtocol.transfer_format() == .Text
+        let encoded_ping = HubProtocol.encode(.Ping)?
+        assert bytes_eq(encoded_ping.view_of(), std.bytes.of_str("{\"type\":6}\u{001e}").view_of())
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        buf.push_bytes(encoded_ping.view_of())
+        buf.push_str("{\"type\":99}\u{001e}{\"type\":1,\"tar")
+        let decoded = HubProtocol.decode_frames(mut buf)?
+        assert decoded.len() == 1
+        assert decoded[0].message_type() == .Ping
+        assert decoded[0].is_trackable() == false
+        assert buf.to_str()? == "{\"type\":1,\"tar"
+    }
+}
+
+test "liveness_config_clock_and_tracker_semantics" {
+    let cfg = LivenessConfig.default()
+    assert cfg.warnings().is_empty()
+    let zero_cfg = LivenessConfig {
+        keep_alive_ms: 0
+        server_timeout_ms: 0
+        handshake_timeout_ms: 0
+        connect_timeout_ms: 0
+        close_timeout_ms: 0
+        long_polling_timeout_ms: 0
+    }
+    assert zero_cfg.warnings().len() == 5
+
+    let clk = LivenessClock.new(100, .Some(1000))
+    assert clk.advance(600, .Some(1500)) == 500
+    // Wall clock jumps +10s while monotonic only advances +100ms -> sleep accounted for.
+    assert clk.advance(700, .Some(11500)) == 10500
+
+    let tracker = LivenessTracker.new(cfg, 0)
+    assert tracker.poll(10000) == .Idle { next_deadline: 15000 }
+    assert tracker.poll(15000) == .SendPing
+    tracker.on_sent(15000)
+    assert tracker.poll(20000) == .Idle { next_deadline: 30000 }
+    assert tracker.poll(30000) == .TimedOut
+    assert tracker.check_wake(15000, 16000) == .OnTime
+    assert tracker.check_wake(1000, 20000) == .SuspendedPing
+    assert tracker.check_wake(1000, 35000) == .SuspendedDropped { late_ms: 34000 }
+    assert bytes_eq(ping_frame(.Json).bytes_view(), std.bytes.of_str("{\"type\":6}\u{001e}").view_of())
+    assert bytes_eq(ping_frame(.MessagePack).bytes_view(), [0x02, 0x91, 0x06])
+    assert bytes_eq(close_frame(.Json).bytes_view(), std.bytes.of_str("{\"type\":7}\u{001e}").view_of())
+    assert bytes_eq(close_frame(.MessagePack).bytes_view(), [0x04, 0x93, 0x07, 0xc0, 0xc2])
+    let _ = make_test_headers()
+}
+
+test "payload_from_json_and_handshake_trailing_msgpack" {
+    let p = Payload.from_json<i64>(42)
+    assert p.decode_json<i64>()? == 42
+    assert p.as_raw_json() == .Some("42")
+    assert p.as_raw_msgpack() == .None
+    let raw_hs: Vec<u8> = std.bytes.of_str("{\"protocol\":\"messagepack\",\"version\":1}\u{001e}")
+    extend_vec(mut raw_hs, [0x02, 0x91, 0x06])
+    let parsed = parse_handshake_request(raw_hs.view_of())?
+    assert parsed.request.protocol == "messagepack"
+    assert parsed.request.version == 1
+    assert bytes_eq(parsed.trailing.view_of(), [0x02, 0x91, 0x06])
+    let resp_raw: Vec<u8> = std.bytes.of_str("{}\u{001e}")
+    extend_vec(mut resp_raw, [0x02, 0x91, 0x06])
+    let trailing = parse_handshake_response(resp_raw.view_of())?
+    assert bytes_eq(trailing.view_of(), [0x02, 0x91, 0x06])
+}

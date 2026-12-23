@@ -1,0 +1,820 @@
+namespace bsignalr_protocol
+
+/// An encoded outbound wire frame (`Text` JSON or `Binary` MessagePack).
+@derive(Eq, Show)
+pub enum SerializedFrame {
+    /// UTF-8 text frame (JSON, terminated by `0x1E`).
+    Text { bytes: Vec<u8> }
+    /// Binary frame (MessagePack, varint-prefixed, never terminated by `0x1E`).
+    Binary { bytes: Vec<u8> }
+}
+
+/// Wraps a UTF-8 string as a text frame.
+pub fn SerializedFrame.text(text: str) -> SerializedFrame {
+    .Text { bytes: std.bytes.of_str(text) }
+}
+
+/// Wraps UTF-8 JSON bytes as a text frame.
+pub fn SerializedFrame.json(bytes: Vec<u8>) -> SerializedFrame {
+    .Text { bytes: slice_to_vec(bytes.view_of()) }
+}
+
+/// Wraps raw binary bytes as a binary frame.
+pub fn SerializedFrame.binary(bytes: Vec<u8>) -> SerializedFrame {
+    .Binary { bytes: slice_to_vec(bytes.view_of()) }
+}
+
+/// Clones a `SerializedFrame`.
+pub fn SerializedFrame.duplicate(f: SerializedFrame) -> SerializedFrame {
+    match f {
+        .Text { bytes } => .Text { bytes: slice_to_vec(bytes.view_of()) }
+        .Binary { bytes } => .Binary { bytes: slice_to_vec(bytes.view_of()) }
+    }
+}
+
+/// Returns the encoded byte length.
+pub fn SerializedFrame.len(f: SerializedFrame) -> u64 {
+    match f {
+        .Text { bytes } => bytes.len()
+        .Binary { bytes } => bytes.len()
+    }
+}
+
+/// Returns whether the encoded frame is empty.
+pub fn SerializedFrame.is_empty(f: SerializedFrame) -> bool {
+    f.len() == 0
+}
+
+/// Returns a borrowed slice of the encoded bytes.
+pub fn SerializedFrame.bytes_view(f: SerializedFrame) -> [u8] {
+    match f {
+        .Text { bytes } => bytes.view_of()
+        .Binary { bytes } => bytes.view_of()
+    }
+}
+
+/// Views a text frame as UTF-8 `str`.
+pub fn SerializedFrame.as_text(f: SerializedFrame) -> str fails { ProtocolError } {
+    match f {
+        .Text { bytes } => {
+            try {
+                std.text.from_utf8_slice(bytes.view_of())?
+            } catch {
+                std.Malformed { .. } => fail protocol_err("a text frame is not UTF-8")
+            }
+        }
+        .Binary { .. } => fail protocol_err("expected a text frame, got binary")
+    }
+}
+
+/// One encoded outbound hub message paired with its discriminator and reply expectation flag.
+@derive(Eq, Show)
+pub struct OutboundMessage {
+    pub message_type: MessageType
+    pub frame: SerializedFrame
+    pub awaited: bool
+}
+
+/// Decoded inbound hub message including unknown message type codes (`Other`).
+pub enum InboundMessage {
+    Message { message: HubMessage }
+    Other { code: u8 }
+}
+
+/// Returns the `MessageType` discriminator for an `InboundMessage`.
+pub fn InboundMessage.message_type(m: InboundMessage) -> MessageType {
+    match m {
+        .Message { message } => message.message_type()
+        .Other { code } => .Other { code }
+    }
+}
+
+/// Splits a JSON text frame into its non-empty `0x1E`-delimited records.
+pub fn json_records(frame: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(frame)
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        match slice_find_byte(bytes.view_of(), pos, RECORD_SEPARATOR_BYTE) {
+            .Some(sep) => {
+                if sep > pos {
+                    out.push(frame[pos..sep].clone())
+                }
+                pos = sep + 1
+            }
+            .None => {
+                if pos < bytes.len() {
+                    out.push(frame[pos..bytes.len()].clone())
+                }
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn malformed(mt: MessageType, field: str) -> ProtocolError {
+    protocol_err("the $mt message has no valid $field")
+}
+
+priv fn parse_json_headers(c: std.json.Cursor) -> Map<str, str> fails { ProtocolError } {
+    let ck = try {
+        c.kind()?
+    } catch {
+        e => fail protocol_err("cannot parse the message: ${e.format()}")
+    }
+    if ck != .Object {
+        fail protocol_err("cannot parse the message: expected 'headers' to be an object")
+    }
+    let out: Map<str, str> = Map.new()
+    let cur = c
+    while true {
+        let next = try {
+            cur.next_field()?
+        } catch {
+            e => fail protocol_err("cannot parse the message: ${e.format()}")
+        }
+        let .Some(f) = next else {
+            break
+        }
+        let k = try {
+            std.json.key_str(f.key_raw)?
+        } catch {
+            e => fail protocol_err("cannot parse the message: ${e.format()}")
+        }
+        let vk = try {
+            f.value.kind()?
+        } catch {
+            e => fail protocol_err("cannot parse the message: ${e.format()}")
+        }
+        if vk != .Str {
+            fail protocol_err("cannot parse the message: expected header value to be a string")
+        }
+        let v = try {
+            f.value.as_str()?
+        } catch {
+            e => fail protocol_err("cannot parse the message: ${e.format()}")
+        }
+        out.insert(k, v)
+    }
+    out
+}
+
+priv fn parse_json_str_array(c: std.json.Cursor, field: str) -> Vec<str> fails { ProtocolError } {
+    let ck = try {
+        c.kind()?
+    } catch {
+        e => fail protocol_err("cannot parse the message: ${e.format()}")
+    }
+    if ck != .Array {
+        fail protocol_err("cannot parse the message: expected '$field' to be an array")
+    }
+    let out: Vec<str> = []
+    let cur = c
+    while true {
+        let next = try {
+            cur.next_elem()?
+        } catch {
+            e => fail protocol_err("cannot parse the message: ${e.format()}")
+        }
+        let .Some(elem) = next else {
+            break
+        }
+        let ek = try {
+            elem.kind()?
+        } catch {
+            e => fail protocol_err("cannot parse the message: ${e.format()}")
+        }
+        if ek != .Str {
+            fail protocol_err("cannot parse the message: expected string in '$field'")
+        }
+        let s = try {
+            elem.as_str()?
+        } catch {
+            e => fail protocol_err("cannot parse the message: ${e.format()}")
+        }
+        out.push(move s)
+    }
+    out
+}
+
+priv fn parse_json_args(c: std.json.Cursor) -> Vec<Payload> fails { ProtocolError } {
+    let ck = try {
+        c.kind()?
+    } catch {
+        e => fail protocol_err("cannot parse the message: ${e.format()}")
+    }
+    if ck != .Array {
+        fail protocol_err("cannot parse the message: expected 'arguments' to be an array")
+    }
+    let out: Vec<Payload> = []
+    let cur = c
+    while true {
+        let next = try {
+            cur.next_elem()?
+        } catch {
+            e => fail protocol_err("cannot parse the message: ${e.format()}")
+        }
+        let .Some(elem) = next else {
+            break
+        }
+        let raw_bytes = try {
+            elem.raw()?
+        } catch {
+            e => fail protocol_err("cannot parse the message: ${e.format()}")
+        }
+        let raw_str = try {
+            std.text.from_utf8_slice(raw_bytes)?
+        } catch {
+            std.Malformed { .. } => fail protocol_err("cannot parse the message: non-UTF-8 argument")
+        }
+        out.push(.Json { raw: raw_str })
+    }
+    out
+}
+
+priv fn raw_cursor_str(c: std.json.Cursor) -> str fails { ProtocolError } {
+    let raw_bytes = try {
+        c.raw()?
+    } catch {
+        e => fail protocol_err("cannot parse the message: ${e.format()}")
+    }
+    try {
+        std.text.from_utf8_slice(raw_bytes)?
+    } catch {
+        std.Malformed { .. } => fail protocol_err("cannot parse the message: invalid UTF-8")
+    }
+}
+
+priv fn check_close_doc(doc: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if doc.kind()? != .Object {
+        return false
+    }
+    let seen: Set<str> = Set.new()
+    let is_seven = false
+    let cur = doc
+    while true {
+        let .Some(f) = cur.next_field()? else {
+            break
+        }
+        let key = std.json.key_str(f.key_raw)?
+        if seen.contains(key.clone()) {
+            return false
+        }
+        seen.insert(key.clone())
+        if key == "type" {
+            if f.value.kind()? != .Number {
+                return false
+            }
+            if f.value.as_u64()? == 7 {
+                is_seven = true
+            }
+        } else {
+            f.value.skip_value()?
+        }
+    }
+    is_seven
+}
+
+priv fn probe_close_type(bytes: [u8]) -> bool {
+    let outer = std.json.Cursor.new(bytes)
+    let ok = try {
+        let .Some(doc) = outer.next_doc()? else {
+            return false
+        }
+        let is_seven = check_close_doc(doc)?
+        if !is_seven {
+            return false
+        }
+        outer.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    ok
+}
+
+priv fn decode_json_doc(doc: std.json.Cursor, bytes: [u8]) -> InboundMessage fails { ProtocolError } {
+    let dk = try {
+        doc.kind()?
+    } catch {
+        e => fail protocol_err("cannot parse the message: ${e.format()}")
+    }
+    if dk != .Object {
+        fail protocol_err("cannot parse the message: expected a JSON object")
+    }
+
+    let seen: Set<str> = Set.new()
+    let has_type = false
+    let kind_code: u64 = 0
+    let headers: Map<str, str> = Map.new()
+    let invocation_id: Option<str> = .None
+    let target: Option<str> = .None
+    let arguments: Option<Vec<Payload>> = .None
+    let item_raw: Option<str> = .None
+    let has_result = false
+    let result_raw: str = "null"
+    let has_error = false
+    let error_val: Option<str> = .None
+    let allow_reconnect: Option<bool> = .None
+    let stream_ids: Vec<str> = []
+    let sequence_id: Option<u64> = .None
+    let close_field_bad = false
+
+    let cur = doc
+    while true {
+        let next = try {
+            cur.next_field()?
+        } catch {
+            e => fail protocol_err("cannot parse the message: ${e.format()}")
+        }
+        let .Some(f) = next else {
+            break
+        }
+        let key = try {
+            std.json.key_str(f.key_raw)?
+        } catch {
+            e => fail protocol_err("cannot parse the message: ${e.format()}")
+        }
+        if key == "type" || key == "headers" || key == "invocationId" || key == "target"
+            || key == "arguments" || key == "item" || key == "result" || key == "error"
+            || key == "allowReconnect" || key == "streamIds" || key == "sequenceId" {
+            if seen.contains(key.clone()) {
+                fail protocol_err("duplicate property in message: $key")
+            }
+            seen.insert(key.clone())
+        }
+        let vk = try {
+            f.value.kind()?
+        } catch {
+            e => fail protocol_err("cannot parse the message: ${e.format()}")
+        }
+        if key == "type" {
+            if vk != .Number {
+                fail protocol_err("cannot parse the message: expected 'type' to be an integer")
+            }
+            let code = try {
+                f.value.as_u64()?
+            } catch {
+                _ => fail protocol_err("cannot parse the message: invalid 'type'")
+            }
+            kind_code = code
+            has_type = true
+        } else if key == "headers" {
+            if vk != .Null {
+                headers = parse_json_headers(f.value)?
+            }
+        } else if key == "invocationId" {
+            if vk == .Str {
+                let s = try { f.value.as_str()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
+                invocation_id = .Some(s)
+            } else if vk != .Null {
+                fail protocol_err("cannot parse the message: expected 'invocationId' to be a string")
+            }
+        } else if key == "target" {
+            if vk == .Str {
+                let s = try { f.value.as_str()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
+                target = .Some(s)
+            } else if vk != .Null {
+                fail protocol_err("cannot parse the message: expected 'target' to be a string")
+            }
+        } else if key == "arguments" {
+            if vk != .Null {
+                arguments = .Some(parse_json_args(f.value)?)
+            }
+        } else if key == "item" {
+            item_raw = .Some(raw_cursor_str(f.value)?)
+        } else if key == "result" {
+            has_result = true
+            result_raw = raw_cursor_str(f.value)?
+        } else if key == "error" {
+            if vk == .Str {
+                let s = try { f.value.as_str()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
+                has_error = true
+                error_val = .Some(s)
+            } else if vk != .Null {
+                close_field_bad = true
+            }
+        } else if key == "allowReconnect" {
+            if vk == .Bool {
+                let b = try { f.value.as_bool()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
+                allow_reconnect = .Some(b)
+            } else if vk != .Null {
+                close_field_bad = true
+            }
+        } else if key == "streamIds" {
+            if vk != .Null {
+                stream_ids = parse_json_str_array(f.value, "streamIds")?
+            }
+        } else if key == "sequenceId" {
+            if vk == .Number {
+                let sq = try {
+                    f.value.as_u64()?
+                } catch {
+                    _ => fail protocol_err("cannot parse the message: invalid 'sequenceId'")
+                }
+                sequence_id = .Some(sq)
+            } else if vk != .Null {
+                fail protocol_err("cannot parse the message: expected 'sequenceId' to be an integer")
+            }
+        }
+    }
+
+    if !has_type {
+        fail protocol_err("cannot parse the message: missing field 'type'")
+    }
+
+    let mt = message_type_from_code(kind_code)
+    if close_field_bad {
+        if mt == .Close && probe_close_type(bytes) {
+            return .Message { message: .Close { error: .None, allow_reconnect: .Some(false) } }
+        }
+        fail protocol_err("cannot parse the message: invalid 'error' or 'allowReconnect' field")
+    }
+
+    match mt {
+        .Invocation => {
+            let .Some(tgt) = target else { fail malformed(mt, "target") }
+            let .Some(args) = arguments else { fail malformed(mt, "arguments") }
+            .Message {
+                message: .Invocation {
+                    headers
+                    invocation_id
+                    target: tgt
+                    arguments: move args
+                    stream_ids: move stream_ids
+                }
+            }
+        }
+        .StreamItem => {
+            let .Some(iid) = invocation_id else { fail malformed(mt, "invocation id") }
+            let .Some(raw_item) = item_raw else { fail malformed(mt, "item") }
+            .Message {
+                message: .StreamItem {
+                    headers
+                    invocation_id: iid
+                    item: .Json { raw: raw_item }
+                }
+            }
+        }
+        .Completion => {
+            let .Some(iid) = invocation_id else { fail malformed(mt, "invocation id") }
+            let outcome: CompletionOutcome = if has_error && has_result {
+                fail protocol_err("The 'error' and 'result' properties are mutually exclusive.")
+            } else if has_error {
+                .Error { message: error_val ?? "" }
+            } else if has_result {
+                .Value { value: .Json { raw: result_raw } }
+            } else {
+                .Void
+            }
+            .Message {
+                message: .Completion {
+                    headers
+                    invocation_id: iid
+                    outcome
+                }
+            }
+        }
+        .StreamInvocation => {
+            let .Some(tgt) = target else { fail malformed(mt, "target") }
+            let .Some(iid) = invocation_id else { fail malformed(mt, "invocation id") }
+            let .Some(args) = arguments else { fail malformed(mt, "arguments") }
+            .Message {
+                message: .StreamInvocation {
+                    headers
+                    invocation_id: iid
+                    target: tgt
+                    arguments: move args
+                    stream_ids: move stream_ids
+                }
+            }
+        }
+        .CancelInvocation => {
+            let .Some(iid) = invocation_id else { fail malformed(mt, "invocation id") }
+            .Message {
+                message: .CancelInvocation {
+                    headers
+                    invocation_id: iid
+                }
+            }
+        }
+        .Ping => .Message { message: .Ping }
+        .Close => .Message { message: .Close { error: error_val, allow_reconnect } }
+        .Ack => {
+            let .Some(seq) = sequence_id else { fail malformed(mt, "sequenceId") }
+            if seq > std.i64.MAX.to_u64() {
+                fail malformed(mt, "sequenceId")
+            }
+            .Message { message: .Ack { sequence_id: seq.to_i64() } }
+        }
+        .Sequence => {
+            let .Some(seq) = sequence_id else { fail malformed(mt, "sequenceId") }
+            if seq > std.i64.MAX.to_u64() {
+                fail malformed(mt, "sequenceId")
+            }
+            .Message { message: .Sequence { sequence_id: seq.to_i64() } }
+        }
+        .Other { code } => .Other { code }
+    }
+}
+
+/// Decodes one JSON hub message record (without its trailing `0x1E` separator).
+/// Strictly rejects duplicate properties (even on `Close`), simultaneous `result` + `error`
+/// on `Completion`, trailing garbage, and invalid envelope field types.
+pub fn decode_json(record: str) -> InboundMessage fails { ProtocolError } {
+    if !starts_with_json_object(record) {
+        fail protocol_err("cannot parse the message: expected a JSON object")
+    }
+    let bytes = std.bytes.of_str(record)
+    let outer = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        outer.next_doc()?
+    } catch {
+        e => fail protocol_err("cannot parse the message: ${e.format()}")
+    }
+    let .Some(doc) = doc_opt else {
+        fail protocol_err("cannot parse the message: expected a JSON object")
+    }
+    let decoded = decode_json_doc(doc, bytes.view_of())?
+    if !outer.at_end() {
+        fail protocol_err("cannot parse the message: unexpected trailing data")
+    }
+    decoded
+}
+
+/// Decodes one JSON record into `Option<HubMessage>`, returning `.None` for unknown message types.
+pub fn decode_json_hub_message(record: str) -> Option<HubMessage> fails { ProtocolError } {
+    match decode_json(record)? {
+        .Message { message } => .Some(move message)
+        .Other { .. } => .None
+    }
+}
+
+/// Encodes a `HubMessage` as a canonical `0x1E`-terminated JSON frame.
+/// `Headers` are emitted exclusively on types `1..=5` (and omitted when empty).
+pub fn encode_json_hub_message(msg: HubMessage) -> Vec<u8> fails { ProtocolError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    match msg {
+        .Invocation { headers, invocation_id, target, arguments, stream_ids } => {
+            buf.push_str("{\"type\":1")
+            if !headers.is_empty() {
+                buf.push_str(",\"headers\":")
+                push_sorted_headers_json(mut buf, headers)
+            }
+            if invocation_id is .Some(id) {
+                buf.push_str(",\"invocationId\":")
+                std.json.push_str(mut buf, id)
+            }
+            buf.push_str(",\"target\":")
+            std.json.push_str(mut buf, target)
+            buf.push_str(",\"arguments\":[")
+            for i in 0..arguments.len() {
+                if i > 0 {
+                    buf.push_byte(0x2c)
+                }
+                match arguments[i] {
+                    .Json { raw } => buf.push_str(raw)
+                    .MessagePack { .. } => fail serialization_err("cannot encode MessagePack payload as JSON")
+                }
+            }
+            buf.push_byte(0x5d)
+            if !stream_ids.is_empty() {
+                buf.push_str(",\"streamIds\":[")
+                for i in 0..stream_ids.len() {
+                    if i > 0 {
+                        buf.push_byte(0x2c)
+                    }
+                    std.json.push_str(mut buf, stream_ids[i].clone())
+                }
+                buf.push_byte(0x5d)
+            }
+            buf.push_byte(0x7d)
+        }
+        .StreamItem { headers, invocation_id, item } => {
+            buf.push_str("{\"type\":2")
+            if !headers.is_empty() {
+                buf.push_str(",\"headers\":")
+                push_sorted_headers_json(mut buf, headers)
+            }
+            buf.push_str(",\"invocationId\":")
+            std.json.push_str(mut buf, invocation_id)
+            buf.push_str(",\"item\":")
+            match item {
+                .Json { raw } => buf.push_str(raw)
+                .MessagePack { .. } => fail serialization_err("cannot encode MessagePack payload as JSON")
+            }
+            buf.push_byte(0x7d)
+        }
+        .Completion { headers, invocation_id, outcome } => {
+            buf.push_str("{\"type\":3")
+            if !headers.is_empty() {
+                buf.push_str(",\"headers\":")
+                push_sorted_headers_json(mut buf, headers)
+            }
+            buf.push_str(",\"invocationId\":")
+            std.json.push_str(mut buf, invocation_id)
+            match outcome {
+                .Void => {}
+                .Value { value } => {
+                    buf.push_str(",\"result\":")
+                    match value {
+                        .Json { raw } => buf.push_str(raw)
+                        .MessagePack { .. } => fail serialization_err("cannot encode MessagePack payload as JSON")
+                    }
+                }
+                .Error { message } => {
+                    buf.push_str(",\"error\":")
+                    std.json.push_str(mut buf, message)
+                }
+            }
+            buf.push_byte(0x7d)
+        }
+        .StreamInvocation { headers, invocation_id, target, arguments, stream_ids } => {
+            buf.push_str("{\"type\":4")
+            if !headers.is_empty() {
+                buf.push_str(",\"headers\":")
+                push_sorted_headers_json(mut buf, headers)
+            }
+            buf.push_str(",\"invocationId\":")
+            std.json.push_str(mut buf, invocation_id)
+            buf.push_str(",\"target\":")
+            std.json.push_str(mut buf, target)
+            buf.push_str(",\"arguments\":[")
+            for i in 0..arguments.len() {
+                if i > 0 {
+                    buf.push_byte(0x2c)
+                }
+                match arguments[i] {
+                    .Json { raw } => buf.push_str(raw)
+                    .MessagePack { .. } => fail serialization_err("cannot encode MessagePack payload as JSON")
+                }
+            }
+            buf.push_byte(0x5d)
+            if !stream_ids.is_empty() {
+                buf.push_str(",\"streamIds\":[")
+                for i in 0..stream_ids.len() {
+                    if i > 0 {
+                        buf.push_byte(0x2c)
+                    }
+                    std.json.push_str(mut buf, stream_ids[i].clone())
+                }
+                buf.push_byte(0x5d)
+            }
+            buf.push_byte(0x7d)
+        }
+        .CancelInvocation { headers, invocation_id } => {
+            buf.push_str("{\"type\":5")
+            if !headers.is_empty() {
+                buf.push_str(",\"headers\":")
+                push_sorted_headers_json(mut buf, headers)
+            }
+            buf.push_str(",\"invocationId\":")
+            std.json.push_str(mut buf, invocation_id)
+            buf.push_byte(0x7d)
+        }
+        .Ping => {
+            buf.push_str("{\"type\":6}")
+        }
+        .Close { error, allow_reconnect } => {
+            buf.push_str("{\"type\":7")
+            if error is .Some(err_msg) {
+                buf.push_str(",\"error\":")
+                std.json.push_str(mut buf, err_msg)
+            }
+            if allow_reconnect is .Some(true) {
+                buf.push_str(",\"allowReconnect\":true")
+            }
+            buf.push_byte(0x7d)
+        }
+        .Ack { sequence_id } => {
+            if sequence_id < 0 {
+                fail protocol_err("Ack sequenceId must be non-negative")
+            }
+            buf.push_str("{\"type\":8,\"sequenceId\":")
+            buf.push_u64(sequence_id.to_u64())
+            buf.push_byte(0x7d)
+        }
+        .Sequence { sequence_id } => {
+            if sequence_id < 0 {
+                fail protocol_err("Sequence sequenceId must be non-negative")
+            }
+            buf.push_str("{\"type\":9,\"sequenceId\":")
+            buf.push_u64(sequence_id.to_u64())
+            buf.push_byte(0x7d)
+        }
+    }
+    buf.push_byte(RECORD_SEPARATOR_BYTE)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Encodes a JSON `Invocation` builder into an `OutboundMessage`.
+pub fn outbound_invocation_json(inv: Invocation) -> OutboundMessage fails { ProtocolError } {
+    if inv.protocol != .Json {
+        fail serialization_err("expected HubProtocolKind.Json")
+    }
+    let awaited = inv.invocation_id.is_some()
+    let mt = inv.message_type
+    let bytes = inv.json_record()
+    OutboundMessage { message_type: mt, frame: .Text { bytes }, awaited }
+}
+
+/// Encodes a JSON result `Completion` into an `OutboundMessage`.
+pub fn outbound_completion_json(
+    invocation_id: str,
+    result_raw: str,
+    headers: Map<str, str>,
+) -> OutboundMessage fails { ProtocolError } {
+    let bytes = encode_json_hub_message(.Completion {
+        headers: clone_str_map(headers)
+        invocation_id: invocation_id.clone()
+        outcome: .Value { value: .Json { raw: result_raw.clone() } }
+    })?
+    OutboundMessage { message_type: .Completion, frame: .Text { bytes }, awaited: true }
+}
+
+/// Encodes a JSON void `Completion` into an `OutboundMessage`.
+pub fn outbound_completion_void_json(
+    invocation_id: str,
+    headers: Map<str, str>,
+) -> OutboundMessage fails { ProtocolError } {
+    let bytes = encode_json_hub_message(.Completion {
+        headers: clone_str_map(headers)
+        invocation_id: invocation_id.clone()
+        outcome: .Void
+    })?
+    OutboundMessage { message_type: .Completion, frame: .Text { bytes }, awaited: false }
+}
+
+/// Encodes a JSON error `Completion` into an `OutboundMessage`.
+pub fn outbound_completion_error_json(
+    invocation_id: str,
+    message: str,
+    headers: Map<str, str>,
+) -> OutboundMessage fails { ProtocolError } {
+    let bytes = encode_json_hub_message(.Completion {
+        headers: clone_str_map(headers)
+        invocation_id: invocation_id.clone()
+        outcome: .Error { message: message.clone() }
+    })?
+    OutboundMessage { message_type: .Completion, frame: .Text { bytes }, awaited: true }
+}
+
+/// Encodes a JSON `StreamItem` into an `OutboundMessage`.
+pub fn outbound_stream_item_json(
+    stream_id: str,
+    item_raw: str,
+    headers: Map<str, str>,
+) -> OutboundMessage fails { ProtocolError } {
+    let bytes = encode_json_hub_message(.StreamItem {
+        headers: clone_str_map(headers)
+        invocation_id: stream_id.clone()
+        item: .Json { raw: item_raw.clone() }
+    })?
+    OutboundMessage { message_type: .StreamItem, frame: .Text { bytes }, awaited: false }
+}
+
+/// Encodes a JSON `CancelInvocation` into an `OutboundMessage`.
+pub fn outbound_cancel_json(
+    invocation_id: str,
+    headers: Map<str, str>,
+) -> OutboundMessage fails { ProtocolError } {
+    let bytes = encode_json_hub_message(.CancelInvocation {
+        headers: clone_str_map(headers)
+        invocation_id: invocation_id.clone()
+    })?
+    OutboundMessage { message_type: .CancelInvocation, frame: .Text { bytes }, awaited: false }
+}
+
+/// Encodes a JSON `Close` into an `OutboundMessage`.
+pub fn outbound_close_json(
+    error: Option<str>,
+    allow_reconnect: bool,
+) -> OutboundMessage fails { ProtocolError } {
+    let err_owned: Option<str> = match error {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let bytes = encode_json_hub_message(.Close {
+        error: err_owned
+        allow_reconnect: .Some(allow_reconnect)
+    })?
+    OutboundMessage { message_type: .Close, frame: .Text { bytes }, awaited: false }
+}
+
+/// Encodes a JSON `Ack` into an `OutboundMessage`.
+pub fn outbound_ack_json(sequence_id: u64) -> OutboundMessage fails { ProtocolError } {
+    if sequence_id > std.i64.MAX.to_u64() {
+        fail protocol_err("Ack sequenceId overflows i64")
+    }
+    let bytes = encode_json_hub_message(.Ack { sequence_id: sequence_id.to_i64() })?
+    OutboundMessage { message_type: .Ack, frame: .Text { bytes }, awaited: false }
+}
+
+/// Encodes a JSON `Sequence` into an `OutboundMessage`.
+pub fn outbound_sequence_json(sequence_id: u64) -> OutboundMessage fails { ProtocolError } {
+    if sequence_id > std.i64.MAX.to_u64() {
+        fail protocol_err("Sequence sequenceId overflows i64")
+    }
+    let bytes = encode_json_hub_message(.Sequence { sequence_id: sequence_id.to_i64() })?
+    OutboundMessage { message_type: .Sequence, frame: .Text { bytes }, awaited: false }
+}

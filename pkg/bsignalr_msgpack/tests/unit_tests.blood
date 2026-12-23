@@ -1,0 +1,204 @@
+namespace bsignalr_msgpack
+
+priv fn unit_b64_unframed(framed: [u8]) -> str fails { bsignalr_protocol.ProtocolError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_bytes(framed)
+    let .Some(payload) = try_parse_binary_message(mut buf)? else {
+        fail bsignalr_protocol.protocol_err("truncated framed message")
+    }
+    assert buf.is_empty()
+    std.enc.base64_str(payload.view_of(), .Standard)
+}
+
+priv fn make_raw_mp_str(s: str) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    let w = msgpack.Writer.with_capacity(s.len() + 5)
+    try { w.write_str(s)? } catch { e => fail bsignalr_protocol.serialization_err("$e") }
+    w.finish()
+}
+
+priv fn make_raw_mp_u64(v: u64) -> Vec<u8> {
+    let w = msgpack.Writer.with_capacity(9)
+    w.write_uint64(v)
+    w.finish()
+}
+
+// ── Frozen package identity ───────────────────────────────────────────────
+
+test "msgpack_protocol_kind_and_format" {
+    assert kind() == .MessagePack
+    assert transfer_format() == .Binary
+}
+
+// ── msgpack.rs inline tests (6) ───────────────────────────────────────────
+
+test "test_varint_roundtrip" {
+    let vals: Vec<u64> = [0, 1, 53, 127, 128, 5248, 16384, 2147483647]
+    for i in 0..vals.len() {
+        let v = vals[i]
+        let enc = encode_varint(v)?
+        let dec = decode_varint(enc.view_of())?
+        assert dec.length == v
+        assert dec.consumed == enc.len()
+    }
+    // Values > 0x7fffffff must be rejected on encode too.
+    let too_big: Result<Vec<u8>, bsignalr_protocol.ProtocolError> = try {
+        Result.Ok(encode_varint(2147483648)?)
+    } catch { e => Result.Err(e) }
+    assert too_big is .Err(e) && bsignalr_protocol.is_protocol_err(e)
+}
+
+test "test_varint_known_values" {
+    assert bsignalr_protocol.bytes_eq(encode_varint(53)?.view_of(), [0x35])
+    assert bsignalr_protocol.bytes_eq(encode_varint(5248)?.view_of(), [0x80, 0x29])
+}
+
+test "test_close_frame_matches_aspnetcore_baselines" {
+    assert unit_b64_unframed(encode_close_frame(.None, false)?.view_of())? == "kwfAwg=="
+    assert unit_b64_unframed(encode_close_frame(.Some("Error!"), false)?.view_of())? == "kwemRXJyb3Ihwg=="
+    assert unit_b64_unframed(encode_close_frame(.None, true)?.view_of())? == "kwfAww=="
+    assert unit_b64_unframed(encode_close_frame(.Some("Error!"), true)?.view_of())? == "kwemRXJyb3Ihww=="
+    // Close("") is preserved as Some(""), never collapsed to clean close None.
+    let empty_err_framed = encode_close_frame(.Some(""), false)?
+    let payloads = messagepack_records(empty_err_framed.view_of())?
+    assert payloads.len() == 1
+    match decode_messagepack(payloads[0].view_of())? {
+        .Message { message: .Close { error, allow_reconnect } } => {
+            assert error == .Some("")
+            assert !bsignalr_protocol.is_clean_close(error)
+            assert allow_reconnect == .Some(false)
+        }
+        _ => assert false
+    }
+}
+
+test "cancel_invocation_uses_the_signalr_messagepack_wire_shape" {
+    let framed = encode_cancel_invocation_with_headers("stream_42", Map.new())?
+    let payloads = messagepack_records(framed.view_of())?
+    assert payloads.len() == 1
+    // Must NOT emit 0x1E terminator.
+    assert framed[framed.len() - 1] != bsignalr_protocol.RECORD_SEPARATOR_BYTE
+    let arr = decode_value(payloads[0].view_of())?
+    match arr {
+        .Array(items) => {
+            assert items.len() == 3
+            assert items[0].as_u64() == .Some(5)
+            match items[1] {
+                .Map(entries) => assert entries.is_empty()
+                _ => assert false
+            }
+            assert items[2].as_str_view() == .Some("stream_42")
+        }
+        _ => assert false
+    }
+}
+
+test "encode_completion_preserves_wire_names" {
+    let w = msgpack.Writer.new()
+    w.write_map_len(1)
+    try { w.write_str("wireName")? } catch { e => fail bsignalr_protocol.serialization_err("$e") }
+    w.write_uint64(42)
+    let raw_obj = w.finish()
+    let framed = encode_completion_raw_with_headers("callback-7", raw_obj.view_of(), Map.new())?
+    let payloads = messagepack_records(framed.view_of())?
+    assert payloads.len() == 1
+    let val = decode_value(payloads[0].view_of())?
+    match val {
+        .Array(items) => {
+            assert items.len() == 5
+            assert items[0].as_u64() == .Some(3)
+            assert items[2].as_str_view() == .Some("callback-7")
+            assert items[3].as_u64() == .Some(3)
+            assert items[4].get_view("wireName") is .Some(v) && v.as_u64() == .Some(42)
+        }
+        _ => assert false
+    }
+}
+
+test "test_value_to_type_normalizes_pascal_case" {
+    let entries: Vec<msgpack.Entry> = [
+        msgpack.Entry { key: .Str("DisplayName"), value: .Str("test") },
+        msgpack.Entry { key: .Str("ItemValue"), value: .Int(42) },
+    ]
+    let val: msgpack.Value = .Map(move entries)
+    let normalized = normalize_keys_to_camel(val)
+    assert normalized.get_view("displayName") is .Some(s) && s.as_str_view() == .Some("test")
+    assert normalized.get_view("itemValue") is .Some(n) && n.as_i64() == .Some(42)
+}
+
+// ── stateful.rs inline MessagePack test (1) ───────────────────────────────
+
+test "stateful_golden_frames_messagepack_ack_and_sequence" {
+    let ack = encode_msgpack_control(.Ack, 42)?
+    let seq = encode_msgpack_control(.Sequence, 43)?
+    assert bsignalr_protocol.bytes_eq(ack.view_of(), [3, 0x92, 8, 42])
+    assert bsignalr_protocol.bytes_eq(seq.view_of(), [3, 0x92, 9, 43])
+    assert decode_msgpack_control(ack.view_of()[1..ack.len()], .Ack)? == 42
+    assert decode_msgpack_control(seq.view_of()[1..seq.len()], .Sequence)? == 43
+    let wide = encode_msgpack_control(.Ack, 300)?
+    assert decode_msgpack_control(wide.view_of()[1..wide.len()], .Ack)? == 300
+    let zero: Result<Vec<u8>, bsignalr_protocol.ProtocolError> = try {
+        Result.Ok(encode_msgpack_control(.Ack, 0)?)
+    } catch { e => Result.Err(e) }
+    assert zero is .Err(e) && bsignalr_protocol.is_protocol_err(e)
+}
+
+// ── MessagePackHubProtocol service + framing invariants ───────────────────
+
+test "messagepack_hub_protocol_service_and_no_headers_on_6_to_9" {
+    provide { MessagePackHubProtocol } {
+        assert bsignalr_protocol.HubProtocol.kind() == .MessagePack
+        assert bsignalr_protocol.HubProtocol.transfer_format() == .Binary
+        let p_bytes = bsignalr_protocol.HubProtocol.encode(.Ping)?
+        assert bsignalr_protocol.bytes_eq(p_bytes.view_of(), [0x02, 0x91, 0x06])
+        let c_bytes = bsignalr_protocol.HubProtocol.encode(.Close { error: .None, allow_reconnect: .Some(false) })?
+        assert bsignalr_protocol.bytes_eq(c_bytes.view_of(), [0x04, 0x93, 0x07, 0xc0, 0xc2])
+        let a_bytes = bsignalr_protocol.HubProtocol.encode(.Ack { sequence_id: 7 })?
+        assert bsignalr_protocol.bytes_eq(a_bytes.view_of(), [0x03, 0x92, 0x08, 0x07])
+        let s_bytes = bsignalr_protocol.HubProtocol.encode(.Sequence { sequence_id: 9 })?
+        assert bsignalr_protocol.bytes_eq(s_bytes.view_of(), [0x03, 0x92, 0x09, 0x09])
+
+        // Concatenated frames + unknown message type (42) + incomplete trailing frame.
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        buf.push_bytes(p_bytes.view_of())
+        buf.push_bytes([0x02, 0x91, 42])
+        buf.push_bytes(a_bytes.view_of())
+        buf.push_bytes([0x05, 0x93, 0x07])
+        let decoded = bsignalr_protocol.HubProtocol.decode_frames(mut buf)?
+        assert decoded.len() == 2
+        assert decoded[0].message_type() == .Ping
+        assert decoded[1].message_type() == .Ack
+        assert bsignalr_protocol.bytes_eq(buf.view_of(), [0x05, 0x93, 0x07])
+    }
+}
+
+test "handshake_json_then_coalesced_messagepack_frames" {
+    let raw: Vec<u8> = std.bytes.of_str("{\"protocol\":\"messagepack\",\"version\":1}\u{001e}")
+    let ping_framed = frame_message(encode_ping().view_of())?
+    let ack_framed = encode_msgpack_control(.Ack, 5)?
+    bsignalr_protocol.extend_vec(mut raw, ping_framed.view_of())
+    bsignalr_protocol.extend_vec(mut raw, ack_framed.view_of())
+    let hs = bsignalr_protocol.parse_handshake_request(raw.view_of())?
+    assert hs.request.protocol == "messagepack"
+    assert hs.request.version == 1
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_bytes(hs.trailing.view_of())
+    let msgs = decode_frames(mut buf)?
+    assert buf.is_empty()
+    assert msgs.len() == 2
+    assert msgs[0].message_type() == .Ping
+    assert msgs[1] is .Ack { sequence_id: 5 }
+    // Verify raw invocation round-trip with Payload.MessagePack.
+    let inv_msg: bsignalr_protocol.HubMessage = .Invocation {
+        headers: Map.new()
+        invocation_id: .Some("c1")
+        target: "Add"
+        arguments: [.MessagePack { bytes: make_raw_mp_u64(42) }, .MessagePack { bytes: make_raw_mp_str("ok")? }]
+        stream_ids: []
+    }
+    let inv_bytes = encode_hub_message(inv_msg)?
+    let inv_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    inv_buf.push_bytes(inv_bytes.view_of())
+    let back = decode_frames(mut inv_buf)?
+    assert back.len() == 1
+    assert back[0].is_trackable()
+}

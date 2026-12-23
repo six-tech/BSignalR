@@ -1,0 +1,518 @@
+namespace bsignalr_protocol
+
+/// Transport entry advertised in `availableTransports`.
+@derive(Eq, Show)
+pub struct TransportSpec {
+    /// Transport name (`"WebSockets"`, `"ServerSentEvents"`, `"LongPolling"`).
+    pub transport: str
+    /// Supported transfer formats (`"Text"`, `"Binary"`).
+    pub transfer_formats: Vec<str>
+}
+
+/// Clones a `TransportSpec`.
+pub fn TransportSpec.duplicate(s: TransportSpec) -> TransportSpec {
+    TransportSpec {
+        transport: s.transport.clone()
+        transfer_formats: clone_str_vec(s.transfer_formats.view_of())
+    }
+}
+
+/// Negotiate response version 0: `connectionId` is used directly as `?id=` on the transport URL.
+@derive(Eq, Show)
+pub struct NegotiateResponseV0 {
+    /// Public connection identifier (also the transport id in v0).
+    pub connection_id: str
+    /// Negotiate version (`0`).
+    pub negotiate_version: u8
+    /// Transports and transfer formats supported by the server.
+    pub available_transports: Vec<TransportSpec>
+    /// Whether the server enabled stateful reconnect (`"useStatefulReconnect"`).
+    pub use_stateful_reconnect: bool
+    /// Optional auth token lifetime in seconds for `/refresh`.
+    pub token_lifetime_seconds: Option<u64>
+}
+
+/// Negotiate response version 1: `connectionToken` MUST be used as `?id=` instead of `connectionId`.
+@derive(Eq, Show)
+pub struct NegotiateResponseV1 {
+    /// Public connection identifier.
+    pub connection_id: str
+    /// Secret transport token sent as `?id=` on transport requests.
+    pub connection_token: str
+    /// Negotiate protocol version (`1`).
+    pub negotiate_version: u8
+    /// Transports and transfer formats supported by the server.
+    pub available_transports: Vec<TransportSpec>
+    /// Whether the server enabled stateful reconnect (`"useStatefulReconnect"`).
+    pub use_stateful_reconnect: bool
+    /// Optional auth token lifetime in seconds for `/refresh`.
+    pub token_lifetime_seconds: Option<u64>
+}
+
+/// Negotiate redirect response (e.g., Azure SignalR Service or sharded edge router).
+@derive(Eq, Show)
+pub struct NegotiateRedirect {
+    /// Destination hub URL to negotiate against next.
+    pub url: str
+    /// Optional bearer token for the redirected endpoint.
+    pub access_token: Option<str>
+}
+
+/// Negotiate error response (for example, unsupported negotiate version).
+@derive(Eq, Show)
+pub struct NegotiateError {
+    /// Server-supplied negotiate error message.
+    pub error: str
+}
+
+/// Parsed direct negotiate response (v0 or v1).
+@derive(Eq, Show)
+pub enum NegotiateResponse {
+    V0 { response: NegotiateResponseV0 }
+    V1 { response: NegotiateResponseV1 }
+}
+
+/// Returns the ID the transport connects with: `connection_token` for v1, `connection_id` for v0.
+pub fn NegotiateResponse.transport_id(r: NegotiateResponse) -> str {
+    match r {
+        .V0 { response } => response.connection_id.clone()
+        .V1 { response } => response.connection_token.clone()
+    }
+}
+
+/// Returns the public connection identifier.
+pub fn NegotiateResponse.connection_id(r: NegotiateResponse) -> str {
+    match r {
+        .V0 { response } => response.connection_id.clone()
+        .V1 { response } => response.connection_id.clone()
+    }
+}
+
+/// Returns the advertised transports slice.
+pub fn NegotiateResponse.available_transports(r: NegotiateResponse) -> [TransportSpec] {
+    match r {
+        .V0 { response } => response.available_transports.view_of()
+        .V1 { response } => response.available_transports.view_of()
+    }
+}
+
+/// Returns whether the server enabled stateful reconnect (`useStatefulReconnect`).
+pub fn NegotiateResponse.use_stateful_reconnect(r: NegotiateResponse) -> bool {
+    match r {
+        .V0 { response } => response.use_stateful_reconnect
+        .V1 { response } => response.use_stateful_reconnect
+    }
+}
+
+/// Returns optional auth token lifetime in seconds, when advertised.
+pub fn NegotiateResponse.token_lifetime_seconds(r: NegotiateResponse) -> Option<u64> {
+    match r {
+        .V0 { response } => response.token_lifetime_seconds
+        .V1 { response } => response.token_lifetime_seconds
+    }
+}
+
+/// Any valid `/negotiate` response payload: direct V0/V1, redirect, or error.
+@derive(Eq, Show)
+pub enum NegotiatePayload {
+    V0 { response: NegotiateResponseV0 }
+    V1 { response: NegotiateResponseV1 }
+    Redirect { redirect: NegotiateRedirect }
+    Error { error: NegotiateError }
+}
+
+/// Closed negotiate outcome projection matching `context.md` §3.
+@derive(Eq, Show)
+pub enum NegotiateOutcome {
+    Direct {
+        version: u8
+        connection_id: str
+        connection_token: Option<str>
+        transports: Vec<TransportSpec>
+        use_stateful_reconnect: bool
+        token_lifetime_seconds: Option<u64>
+    }
+    Redirect {
+        url: str
+        access_token: Option<str>
+    }
+    Error {
+        message: str
+    }
+}
+
+priv fn clone_transport_specs(specs: [TransportSpec]) -> Vec<TransportSpec> {
+    let out: Vec<TransportSpec> = Vec.with_capacity(specs.len())
+    for i in 0..specs.len() {
+        out.push(specs[i].duplicate())
+    }
+    out
+}
+
+/// Converts a `NegotiatePayload` into the flattened `NegotiateOutcome`.
+pub fn negotiate_outcome_of(payload: NegotiatePayload) -> NegotiateOutcome {
+    match payload {
+        .V0 { response } => {
+            .Direct {
+                version: response.negotiate_version
+                connection_id: response.connection_id.clone()
+                connection_token: .None
+                transports: clone_transport_specs(response.available_transports.view_of())
+                use_stateful_reconnect: response.use_stateful_reconnect
+                token_lifetime_seconds: response.token_lifetime_seconds
+            }
+        }
+        .V1 { response } => {
+            .Direct {
+                version: response.negotiate_version
+                connection_id: response.connection_id.clone()
+                connection_token: .Some(response.connection_token.clone())
+                transports: clone_transport_specs(response.available_transports.view_of())
+                use_stateful_reconnect: response.use_stateful_reconnect
+                token_lifetime_seconds: response.token_lifetime_seconds
+            }
+        }
+        .Redirect { redirect } => {
+            let tok: Option<str> = match redirect.access_token {
+                .Some(t) => .Some(t.clone())
+                .None => .None
+            }
+            .Redirect { url: redirect.url.clone(), access_token: tok }
+        }
+        .Error { error } => .Error { message: error.error.clone() }
+    }
+}
+
+priv fn parse_transport_specs(c: std.json.Cursor) -> Vec<TransportSpec> fails { ProtocolError } {
+    let ck = try {
+        c.kind()?
+    } catch {
+        e => fail negotiate_err("Invalid negotiation response received: ${e.format()}")
+    }
+    if ck != .Array {
+        fail negotiate_err("Invalid negotiation response received: expected 'availableTransports' to be an array")
+    }
+    let out: Vec<TransportSpec> = []
+    let cur = c
+    while true {
+        let next = try {
+            cur.next_elem()?
+        } catch {
+            e => fail negotiate_err("Invalid negotiation response received: ${e.format()}")
+        }
+        let .Some(elem) = next else {
+            break
+        }
+        let ek = try {
+            elem.kind()?
+        } catch {
+            e => fail negotiate_err("Invalid negotiation response received: ${e.format()}")
+        }
+        if ek != .Object {
+            fail negotiate_err("Invalid negotiation response received: expected transport spec object")
+        }
+        let name: Option<str> = .None
+        let formats: Option<Vec<str>> = .None
+        let ec = elem
+        while true {
+            let ef = try {
+                ec.next_field()?
+            } catch {
+                e => fail negotiate_err("Invalid negotiation response received: ${e.format()}")
+            }
+            let .Some(f) = ef else {
+                break
+            }
+            let key = try {
+                std.json.key_str(f.key_raw)?
+            } catch {
+                e => fail negotiate_err("Invalid negotiation response received: ${e.format()}")
+            }
+            if key == "transport" {
+                let s = try {
+                    f.value.as_str()?
+                } catch {
+                    e => fail negotiate_err("Invalid negotiation response received: expected 'transport' string: ${e.format()}")
+                }
+                name = .Some(s)
+            } else if key == "transferFormats" {
+                let fk = try {
+                    f.value.kind()?
+                } catch {
+                    e => fail negotiate_err("Invalid negotiation response received: ${e.format()}")
+                }
+                if fk != .Array {
+                    fail negotiate_err("Invalid negotiation response received: expected 'transferFormats' array")
+                }
+                let fs: Vec<str> = []
+                let fc = f.value
+                while true {
+                    let fe = try {
+                        fc.next_elem()?
+                    } catch {
+                        e => fail negotiate_err("Invalid negotiation response received: ${e.format()}")
+                    }
+                    let .Some(fe_cur) = fe else {
+                        break
+                    }
+                    let fs_item = try {
+                        fe_cur.as_str()?
+                    } catch {
+                        e => fail negotiate_err("Invalid negotiation response received: expected format string: ${e.format()}")
+                    }
+                    fs.push(move fs_item)
+                }
+                formats = .Some(move fs)
+            }
+        }
+        let .Some(t_name) = name else {
+            fail negotiate_err("Invalid negotiation response received: missing 'transport'")
+        }
+        let .Some(t_formats) = formats else {
+            fail negotiate_err("Invalid negotiation response received: missing 'transferFormats'")
+        }
+        out.push(TransportSpec { transport: t_name, transfer_formats: move t_formats })
+    }
+    out
+}
+
+priv fn parse_negotiate_doc(doc: std.json.Cursor) -> NegotiatePayload fails { ProtocolError } {
+    let dk = try {
+        doc.kind()?
+    } catch {
+        e => fail negotiate_err("Invalid negotiation response received: ${e.format()}")
+    }
+    if dk != .Object {
+        fail negotiate_err("Invalid negotiation response received: expected a JSON object")
+    }
+
+    let has_protocol_version = false
+    let error_msg: Option<str> = .None
+    let redirect_url: Option<str> = .None
+    let access_token: Option<str> = .None
+    let version: u64 = 0
+    let connection_id: Option<str> = .None
+    let connection_token: Option<str> = .None
+    let transports: Option<Vec<TransportSpec>> = .None
+    let use_stateful_reconnect = false
+    let token_lifetime_seconds: Option<u64> = .None
+
+    let cur = doc
+    while true {
+        let next = try {
+            cur.next_field()?
+        } catch {
+            e => fail negotiate_err("Invalid negotiation response received: ${e.format()}")
+        }
+        let .Some(f) = next else {
+            break
+        }
+        let key = try {
+            std.json.key_str(f.key_raw)?
+        } catch {
+            e => fail negotiate_err("Invalid negotiation response received: ${e.format()}")
+        }
+        let vk = try {
+            f.value.kind()?
+        } catch {
+            e => fail negotiate_err("Invalid negotiation response received: ${e.format()}")
+        }
+        if key == "ProtocolVersion" {
+            has_protocol_version = true
+        } else if key == "error" {
+            if vk == .Str {
+                let s = try { f.value.as_str()? } catch { e => fail negotiate_err("Invalid negotiation response received: ${e.format()}") }
+                error_msg = .Some(s)
+            } else if vk != .Null {
+                fail negotiate_err("Invalid negotiation response received: expected 'error' to be a string")
+            }
+        } else if key == "url" {
+            if vk == .Str {
+                let s = try { f.value.as_str()? } catch { e => fail negotiate_err("Invalid negotiation response received: ${e.format()}") }
+                redirect_url = .Some(s)
+            } else if vk != .Null {
+                fail negotiate_err("Invalid negotiation response received: expected 'url' to be a string")
+            }
+        } else if key == "accessToken" {
+            if vk == .Str {
+                let s = try { f.value.as_str()? } catch { e => fail negotiate_err("Invalid negotiation response received: ${e.format()}") }
+                access_token = .Some(s)
+            } else if vk != .Null {
+                fail negotiate_err("Invalid negotiation response received: expected 'accessToken' to be a string")
+            }
+        } else if key == "negotiateVersion" {
+            if vk == .Number {
+                let n = try { f.value.as_u64()? } catch { _ => fail negotiate_err("Invalid negotiation response received: expected 'negotiateVersion' to be an integer") }
+                version = n
+            } else if vk != .Null {
+                fail negotiate_err("Invalid negotiation response received: expected 'negotiateVersion' to be a number")
+            }
+        } else if key == "connectionId" {
+            if vk == .Str {
+                let s = try { f.value.as_str()? } catch { e => fail negotiate_err("Invalid negotiation response received: ${e.format()}") }
+                connection_id = .Some(s)
+            }
+        } else if key == "connectionToken" {
+            if vk == .Str {
+                let s = try { f.value.as_str()? } catch { e => fail negotiate_err("Invalid negotiation response received: ${e.format()}") }
+                connection_token = .Some(s)
+            }
+        } else if key == "availableTransports" {
+            transports = .Some(parse_transport_specs(f.value)?)
+        } else if key == "useStatefulReconnect" {
+            if vk == .Bool {
+                let b = try { f.value.as_bool()? } catch { e => fail negotiate_err("Invalid negotiation response received: ${e.format()}") }
+                use_stateful_reconnect = b
+            } else if vk != .Null {
+                fail negotiate_err("Invalid negotiation response received: expected 'useStatefulReconnect' to be a boolean")
+            }
+        } else if key == "tokenLifetimeSeconds" {
+            if vk == .Number {
+                let n = try { f.value.as_u64()? } catch { _ => fail negotiate_err("Invalid negotiation response received: expected 'tokenLifetimeSeconds' to be an integer") }
+                token_lifetime_seconds = .Some(n)
+            } else if vk != .Null {
+                fail negotiate_err("Invalid negotiation response received: expected 'tokenLifetimeSeconds' to be a number")
+            }
+        }
+    }
+
+    if has_protocol_version {
+        fail negotiate_err(
+            "Detected a connection attempt to an ASP.NET SignalR Server. This client only supports connecting to an ASP.NET Core SignalR Server.",
+        )
+    }
+    if error_msg is .Some(err_str) {
+        return .Error { error: NegotiateError { error: err_str } }
+    }
+    if redirect_url is .Some(url_str) {
+        return .Redirect { redirect: NegotiateRedirect { url: url_str, access_token } }
+    }
+
+    let .Some(cid) = connection_id else {
+        fail negotiate_err("Invalid negotiation response received: missing 'connectionId'")
+    }
+    let .Some(avail) = transports else {
+        fail negotiate_err("Invalid negotiation response received: missing 'availableTransports'")
+    }
+    if version >= 1 {
+        let .Some(tok) = connection_token else {
+            fail negotiate_err("Invalid negotiation response received: missing 'connectionToken'")
+        }
+        let ver_u8: u8 = if version <= 255 { version.to_u8() } else { 255 }
+        return .V1 {
+            response: NegotiateResponseV1 {
+                connection_id: cid
+                connection_token: tok
+                negotiate_version: ver_u8
+                available_transports: move avail
+                use_stateful_reconnect
+                token_lifetime_seconds
+            }
+        }
+    }
+    .V0 {
+        response: NegotiateResponseV0 {
+            connection_id: cid
+            negotiate_version: 0
+            available_transports: move avail
+            use_stateful_reconnect
+            token_lifetime_seconds
+        }
+    }
+}
+
+/// Parses a `/negotiate` JSON response payload, rejecting legacy ASP.NET SignalR 2.x responses
+/// containing `"ProtocolVersion"`, handling redirects, errors, v0, and v1, and ignoring unknown
+/// fields.
+pub fn parse_negotiate_response(bytes: [u8]) -> NegotiatePayload fails { ProtocolError } {
+    if all_ascii_ws(bytes) {
+        fail negotiate_err("Invalid negotiation response received: empty response")
+    }
+    let outer = std.json.Cursor.new(bytes)
+    let doc_opt = try {
+        outer.next_doc()?
+    } catch {
+        e => fail negotiate_err("Invalid negotiation response received: ${e.format()}")
+    }
+    let .Some(doc) = doc_opt else {
+        fail negotiate_err("Invalid negotiation response received: empty response")
+    }
+    let parsed = parse_negotiate_doc(doc)?
+    if !outer.at_end() {
+        fail negotiate_err("Invalid negotiation response received: trailing data")
+    }
+    parsed
+}
+
+/// Parses a direct v0/v1 negotiate response from JSON text.
+pub fn parse_negotiate_direct(text: str) -> NegotiateResponse fails { ProtocolError } {
+    let bytes = std.bytes.of_str(text)
+    match parse_negotiate_response(bytes.view_of())? {
+        .V0 { response } => .V0 { response }
+        .V1 { response } => .V1 { response }
+        .Redirect { .. } => fail negotiate_err("expected a direct negotiate response, got redirect")
+        .Error { error } => fail negotiate_err(error.error)
+    }
+}
+
+priv fn write_transport_specs(mut w: std.json.Writer, specs: [TransportSpec]) {
+    w.begin_array()
+    for i in 0..specs.len() {
+        w.begin_object()
+        w.field_str("transport", specs[i].transport.clone())
+        w.key("transferFormats")
+        w.begin_array()
+        let fmts = specs[i].transfer_formats.view_of()
+        for j in 0..fmts.len() {
+            w.str(fmts[j].clone())
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Serializes a `NegotiatePayload` as UTF-8 JSON bytes.
+pub fn write_negotiate_response(payload: NegotiatePayload) -> Vec<u8> {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    match payload {
+        .V0 { response } => {
+            w.field_str("connectionId", response.connection_id)
+            w.field_u64("negotiateVersion", response.negotiate_version.to_u64())
+            w.key("availableTransports")
+            write_transport_specs(mut w, response.available_transports.view_of())
+            if response.use_stateful_reconnect {
+                w.field_bool("useStatefulReconnect", true)
+            }
+            if response.token_lifetime_seconds is .Some(secs) {
+                w.field_u64("tokenLifetimeSeconds", secs)
+            }
+        }
+        .V1 { response } => {
+            w.field_str("connectionId", response.connection_id)
+            w.field_str("connectionToken", response.connection_token)
+            w.field_u64("negotiateVersion", response.negotiate_version.to_u64())
+            w.key("availableTransports")
+            write_transport_specs(mut w, response.available_transports.view_of())
+            if response.use_stateful_reconnect {
+                w.field_bool("useStatefulReconnect", true)
+            }
+            if response.token_lifetime_seconds is .Some(secs) {
+                w.field_u64("tokenLifetimeSeconds", secs)
+            }
+        }
+        .Redirect { redirect } => {
+            w.field_str("url", redirect.url)
+            if redirect.access_token is .Some(tok) {
+                w.field_str("accessToken", tok)
+            }
+        }
+        .Error { error } => {
+            w.field_str("error", error.error)
+        }
+    }
+    w.end_object()
+    let out = w.finish_bytes()
+    std.bytes.Bytes.into_vec(move out)
+}

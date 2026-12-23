@@ -1,0 +1,331 @@
+namespace bsignalr_protocol
+
+/// Sent by the client to negotiate the hub protocol name and version.
+@derive(Eq, Show)
+pub struct HandshakeRequest {
+    /// The requested hub protocol name (for example `"json"` or `"messagepack"`).
+    pub protocol: str
+    /// The requested hub protocol version (`1` or `2`).
+    pub version: u32
+}
+
+/// Creates a handshake request for `protocol` at version `1`.
+pub fn HandshakeRequest.new(protocol: str) -> HandshakeRequest {
+    HandshakeRequest { protocol: protocol.clone(), version: 1 }
+}
+
+/// Creates a handshake request for `protocol` at `version`.
+pub fn HandshakeRequest.with_version(protocol: str, version: u32) -> HandshakeRequest {
+    HandshakeRequest { protocol: protocol.clone(), version }
+}
+
+/// Encodes the handshake request as a `0x1E`-terminated JSON frame.
+pub fn HandshakeRequest.to_json_frame(req: HandshakeRequest) -> SerializedFrame {
+    let w = std.json.Writer.with_capacity(req.protocol.len() + 32)
+    w.begin_object()
+    w.field_str("protocol", req.protocol)
+    w.field_u64("version", req.version.to_u64())
+    w.end_object()
+    let out = w.finish_bytes()
+    out.push_byte(RECORD_SEPARATOR_BYTE)
+    .Text { bytes: std.bytes.Bytes.into_vec(move out) }
+}
+
+/// Sent by the server in response to a `HandshakeRequest`.
+@derive(Eq, Show)
+pub struct HandshakeResponse {
+    /// The server's handshake error, if any (`""` is preserved as `.Some("")`).
+    pub error: Option<str>
+    /// True when the peer sent a hub message (containing `"type"`) instead of a handshake response.
+    pub is_hub_message: bool
+}
+
+/// Creates an empty successful handshake response (`{}`).
+pub fn HandshakeResponse.empty() -> HandshakeResponse {
+    HandshakeResponse { error: .None, is_hub_message: false }
+}
+
+/// Creates a handshake response carrying an error message.
+pub fn HandshakeResponse.with_error(error: str) -> HandshakeResponse {
+    HandshakeResponse { error: .Some(error.clone()), is_hub_message: false }
+}
+
+/// Result of parsing a client handshake request together with unconsumed trailing bytes after `0x1E`.
+@derive(Eq, Show)
+pub struct HandshakeRequestParse {
+    pub request: HandshakeRequest
+    pub trailing: Vec<u8>
+}
+
+/// Result of parsing a server handshake response together with unconsumed trailing bytes after `0x1E`.
+@derive(Eq, Show)
+pub struct HandshakeResponseParse {
+    pub response: HandshakeResponse
+    pub trailing: Vec<u8>
+}
+
+priv fn json_token_name(kind: std.json.Kind, c: std.json.Cursor) -> str {
+    match kind {
+        .Null => "Null"
+        .Bool => {
+            let b = c.as_bool() ?? false
+            if b { "True" } else { "False" }
+        }
+        .Number => "Number"
+        .Str => "String"
+        .Array => "Array"
+        .Object => "Object"
+    }
+}
+
+priv fn check_first_json_doc(record: [u8]) fails { ProtocolError } {
+    if all_ascii_ws(record) {
+        fail handshake_err("the SignalR handshake failed: empty handshake record")
+    }
+}
+
+/// Parses a client's handshake request from `frame`, splitting at the first `0x1E` separator and
+/// preserving any coalesced trailing hub-message bytes.
+/// Fails with `ProtocolError.Incomplete` when `frame` does not yet contain `0x1E`.
+pub fn parse_handshake_request(frame: [u8]) -> HandshakeRequestParse fails { ProtocolError } {
+    let .Some(sep) = slice_find_byte(frame, 0, RECORD_SEPARATOR_BYTE) else {
+        fail .Incomplete
+    }
+    let record = frame[0..sep]
+    let trailing = copy_range(frame, sep + 1, frame.len())
+
+    check_first_json_doc(record)?
+    let outer = std.json.Cursor.new(record)
+    let first_opt = try {
+        outer.next_doc()?
+    } catch {
+        e => fail handshake_err("the SignalR handshake failed: invalid JSON: ${e.format()}")
+    }
+    let .Some(doc) = first_opt else {
+        fail handshake_err("the SignalR handshake failed: empty handshake record")
+    }
+    let kind = try {
+        doc.kind()?
+    } catch {
+        e => fail handshake_err("the SignalR handshake failed: invalid JSON: ${e.format()}")
+    }
+    if kind != .Object {
+        let token = json_token_name(kind, doc)
+        fail handshake_err("Unexpected JSON Token Type '$token'. Expected a JSON Object.")
+    }
+
+    let protocol: Option<str> = .None
+    let protocol_bad = false
+    let version: Option<u32> = .None
+    let version_bad = false
+    let cur = doc
+    while true {
+        let next = try {
+            cur.next_field()?
+        } catch {
+            e => fail handshake_err("the SignalR handshake failed: invalid JSON: ${e.format()}")
+        }
+        let .Some(f) = next else {
+            break
+        }
+        let key = try {
+            std.json.key_str(f.key_raw)?
+        } catch {
+            e => fail handshake_err("the SignalR handshake failed: invalid JSON key: ${e.format()}")
+        }
+        if key == "protocol" {
+            let vk = try {
+                f.value.kind()?
+            } catch {
+                e => fail handshake_err("the SignalR handshake failed: invalid JSON: ${e.format()}")
+            }
+            if vk != .Str {
+                protocol = .None
+                protocol_bad = true
+            } else {
+                let s = try {
+                    f.value.as_str()?
+                } catch {
+                    e => fail handshake_err("the SignalR handshake failed: invalid JSON: ${e.format()}")
+                }
+                protocol = .Some(s)
+                protocol_bad = false
+            }
+        } else if key == "version" {
+            let vk = try {
+                f.value.kind()?
+            } catch {
+                e => fail handshake_err("the SignalR handshake failed: invalid JSON: ${e.format()}")
+            }
+            if vk != .Number {
+                version = .None
+                version_bad = true
+            } else {
+                let u_opt: Option<u64> = try {
+                    let u = f.value.as_u64()?
+                    Option.Some(u)
+                } catch {
+                    std.json.Bad { .. } => Option.None
+                }
+                match u_opt {
+                    .Some(u) if u <= std.u32.MAX.to_u64() => {
+                        version = .Some(u.to_u32())
+                        version_bad = false
+                    }
+                    _ => {
+                        version = .None
+                        version_bad = true
+                    }
+                }
+            }
+        }
+    }
+
+    let content = bytes_to_str_lossy(record)
+    if protocol_bad {
+        fail handshake_err("Expected 'protocol' to be of type String.")
+    }
+    let .Some(proto_val) = protocol else {
+        fail handshake_err("Missing required property 'protocol'. Message content: $content")
+    }
+    if version_bad {
+        fail handshake_err("Expected 'version' to be of type Number.")
+    }
+    let .Some(ver_val) = version else {
+        fail handshake_err("Missing required property 'version'. Message content: $content")
+    }
+    HandshakeRequestParse {
+        request: HandshakeRequest { protocol: proto_val, version: ver_val }
+        trailing
+    }
+}
+
+/// Convenience wrapper around `parse_handshake_request` returning `.None` when `frame` does not
+/// yet contain `0x1E`.
+pub fn try_parse_handshake_request(frame: [u8]) -> Option<HandshakeRequestParse> fails { ProtocolError } {
+    let res: Result<HandshakeRequestParse, ProtocolError> = try {
+        let parsed = parse_handshake_request(frame)?
+        Result.Ok(parsed)
+    } catch {
+        ProtocolError.Incomplete => return .None
+        e => fail e
+    }
+    match res {
+        .Ok(p) => .Some(p)
+        .Err(e) => fail e
+    }
+}
+
+/// Encodes a server handshake response as a `0x1E`-terminated JSON frame (`{}\x1e` on success,
+/// `{"error":"..."}\x1e` when `error` is non-empty).
+pub fn encode_handshake_response(error: Option<str>) -> SerializedFrame {
+    match error {
+        .Some(msg) if !msg.is_empty() => {
+            let w = std.json.Writer.with_capacity(msg.len() + 16)
+            w.begin_object()
+            w.field_str("error", msg)
+            w.end_object()
+            let out = w.finish_bytes()
+            out.push_byte(RECORD_SEPARATOR_BYTE)
+            .Text { bytes: std.bytes.Bytes.into_vec(move out) }
+        }
+        _ => SerializedFrame.text("{}\u{001e}")
+    }
+}
+
+/// Parses a server's handshake response message from `frame`, splitting at the first `0x1E`
+/// separator and returning both the parsed response and any unconsumed trailing bytes.
+/// Fails with `ProtocolError.Incomplete` when `frame` does not yet contain `0x1E`.
+pub fn parse_handshake_response_message(frame: [u8]) -> HandshakeResponseParse fails { ProtocolError } {
+    let .Some(sep) = slice_find_byte(frame, 0, RECORD_SEPARATOR_BYTE) else {
+        fail .Incomplete
+    }
+    let record = frame[0..sep]
+    let trailing = copy_range(frame, sep + 1, frame.len())
+
+    if all_ascii_ws(record) {
+        fail handshake_err("the SignalR handshake failed: the server sent an empty response")
+    }
+
+    check_first_json_doc(record)?
+    let outer = std.json.Cursor.new(record)
+    let first_opt = try {
+        outer.next_doc()?
+    } catch {
+        e => fail handshake_err("the SignalR handshake failed: invalid JSON: ${e.format()}")
+    }
+    let .Some(doc) = first_opt else {
+        fail handshake_err("the SignalR handshake failed: empty handshake record")
+    }
+    let kind = try {
+        doc.kind()?
+    } catch {
+        e => fail handshake_err("the SignalR handshake failed: invalid JSON: ${e.format()}")
+    }
+    if kind != .Object {
+        let token = json_token_name(kind, doc)
+        fail handshake_err("Unexpected JSON Token Type '$token'. Expected a JSON Object.")
+    }
+
+    let has_type = false
+    let error: Option<str> = .None
+    let cur = doc
+    while true {
+        let next = try {
+            cur.next_field()?
+        } catch {
+            e => fail handshake_err("the SignalR handshake failed: invalid JSON: ${e.format()}")
+        }
+        let .Some(f) = next else {
+            break
+        }
+        let key = try {
+            std.json.key_str(f.key_raw)?
+        } catch {
+            e => fail handshake_err("the SignalR handshake failed: invalid JSON key: ${e.format()}")
+        }
+        if key == "type" {
+            has_type = true
+        } else if key == "error" {
+            let vk = try {
+                f.value.kind()?
+            } catch {
+                e => fail handshake_err("the SignalR handshake failed: invalid JSON: ${e.format()}")
+            }
+            if vk != .Str {
+                fail handshake_err("Expected 'error' to be of type String.")
+            }
+            let s = try {
+                f.value.as_str()?
+            } catch {
+                e => fail handshake_err("the SignalR handshake failed: invalid JSON: ${e.format()}")
+            }
+            error = .Some(s)
+        }
+    }
+
+    if has_type {
+        fail handshake_err("the SignalR handshake failed: expected a handshake response from the server")
+    }
+
+    HandshakeResponseParse {
+        response: HandshakeResponse { error, is_hub_message: false }
+        trailing
+    }
+}
+
+/// Validates the server's handshake response for a client connection.
+/// Always expects JSON + `0x1E` even when negotiating MessagePack. Returns any coalesced
+/// trailing bytes following the record separator.
+pub fn parse_handshake_response(frame: [u8]) -> Vec<u8> fails { ProtocolError } {
+    let parsed = try {
+        parse_handshake_response_message(frame)?
+    } catch {
+        ProtocolError.Incomplete => fail handshake_err("the SignalR handshake failed: the server sent an invalid response")
+        e => fail e
+    }
+    match parsed.response.error {
+        .Some(msg) => fail handshake_err("the SignalR handshake failed: $msg")
+        .None => parsed.trailing
+    }
+}

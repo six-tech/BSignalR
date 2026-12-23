@@ -1,0 +1,243 @@
+namespace bsignalr_protocol
+
+// Deterministic property-style vector tests ported from `framing_carryover_properties` (7 tests)
+// using a fixed-seed SplitMix64 PRNG so every split boundary and payload vector is 100% reproducible.
+
+@derive(Copy)
+priv struct Rng {
+    state: u64
+}
+
+@overflow(wrap)
+priv fn mix_add(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn mix_step(s: u64) -> u64 {
+    let z: u64 = s + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+priv fn Rng.next_u64(mut rng: Rng) -> u64 {
+    let next_state: u64 = mix_add(rng.state, 0x9e3779b97f4a7c15)
+    rng.state = next_state
+    mix_step(next_state)
+}
+
+priv fn make_cuts(mut rng: Rng, total_len: u64, count: u64) -> Vec<u64> {
+    let cuts: Vec<u64> = []
+    if total_len == 0 {
+        return cuts
+    }
+    for _ in 0..count {
+        cuts.push(rng.next_u64() % (total_len + 1))
+    }
+    cuts.sort()
+    let dedup: Vec<u64> = []
+    for i in 0..cuts.len() {
+        if dedup.is_empty() || dedup[dedup.len() - 1] != cuts[i] {
+            dedup.push(cuts[i])
+        }
+    }
+    dedup
+}
+
+priv fn feed_split_bytes(limit: Option<u64>, stream: [u8], cuts: [u64]) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let r = BinaryRecords.new(limit)
+    let seen: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    for i in 0..cuts.len() {
+        let pos: u64 = cuts[i]
+        let batch = r.feed(stream[start..pos])?
+        for j in 0..batch.len() {
+            seen.push(slice_to_vec(batch[j].view_of()))
+        }
+        start = pos
+    }
+    let tail = r.feed(stream[start..stream.len()])?
+    for j in 0..tail.len() {
+        seen.push(slice_to_vec(tail[j].view_of()))
+    }
+    seen
+}
+
+priv fn feed_split_text(limit: Option<u64>, stream: str, cuts: [u64]) -> Vec<str> fails { ProtocolError } {
+    let r = TextRecords.new(limit)
+    let seen: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..cuts.len() {
+        let pos: u64 = cuts[i]
+        let batch = r.feed(stream[start..pos].clone())?
+        for j in 0..batch.len() {
+            seen.push(batch[j].clone())
+        }
+        start = pos
+    }
+    let tail = r.feed(stream[start..stream.len()].clone())?
+    for j in 0..tail.len() {
+        seen.push(tail[j].clone())
+    }
+    seen
+}
+
+test "framing_carryover_properties::framing_carryover_json_records_survive_any_split" {
+    let rng = Rng { state: 0x123456789abcdef0 }
+    for _ in 0..64 {
+        let n_recs: u64 = rng.next_u64() % 8
+        let expected: Vec<str> = []
+        let stream_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0..n_recs {
+            let rec_len: u64 = rng.next_u64() % 24
+            let rb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rec_len)
+            for _ in 0..rec_len {
+                let ch: u8 = 0x20 + (rng.next_u64() % 95).to_u8()
+                rb.push_byte(ch)
+            }
+            let rec = rb.to_str()?
+            stream_buf.push_str(rec)
+            stream_buf.push_byte(RECORD_SEPARATOR_BYTE)
+            if !rec.is_empty() {
+                expected.push(rec)
+            }
+        }
+        let stream = stream_buf.to_str()?
+        let cuts = make_cuts(mut rng, stream.len(), rng.next_u64() % 8)
+        let got = feed_split_text(.None, stream, cuts.view_of())?
+        assert got.len() == expected.len()
+        for k in 0..expected.len() {
+            assert got[k] == expected[k]
+        }
+    }
+}
+
+test "framing_carryover_properties::framing_carryover_arbitrary_text_never_panics" {
+    let rng = Rng { state: 0x0fedcba987654321 }
+    for _ in 0..64 {
+        let n_chunks: u64 = rng.next_u64() % 6
+        let has_limit = (rng.next_u64() & 1) == 1
+        let limit: Option<u64> = if has_limit { .Some(rng.next_u64() % 48) } else { .None }
+        let r = TextRecords.new(limit)
+        for _ in 0..n_chunks {
+            let len: u64 = rng.next_u64() % 32
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+            for _ in 0..len {
+                let pick = rng.next_u64() % 10
+                if pick == 0 {
+                    b.push_byte(RECORD_SEPARATOR_BYTE)
+                } else {
+                    b.push_byte(0x41 + (rng.next_u64() % 26).to_u8())
+                }
+            }
+            let chunk = b.to_str()?
+            let res: Result<Vec<str>, ProtocolError> = try { Result.Ok(r.feed(chunk)?) } catch { e => Result.Err(e) }
+            if res is .Err(e) {
+                assert is_protocol_err(e)
+                assert limit.is_some()
+            }
+        }
+    }
+}
+
+test "framing_carryover_properties::framing_carryover_json_records_above_the_maximum_size_fail" {
+    let rng = Rng { state: 0x3333333333333333 }
+    for _ in 0..32 {
+        let len: u64 = 9 + (rng.next_u64() % 24)
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len + 1)
+        for _ in 0..len {
+            b.push_byte(0x61 + (rng.next_u64() % 26).to_u8())
+        }
+        b.push_byte(RECORD_SEPARATOR_BYTE)
+        let stream = b.to_str()?
+        let res: Result<Vec<str>, ProtocolError> = try { Result.Ok(feed_split_text(.Some(8), stream, [])?) } catch { e => Result.Err(e) }
+        assert res is .Err(e) && is_protocol_err(e)
+    }
+}
+
+test "framing_carryover_properties::framing_carryover_messagepack_messages_survive_any_split" {
+    let rng = Rng { state: 0xdeadbeefcafebabe }
+    for _ in 0..64 {
+        let n_msgs: u64 = rng.next_u64() % 6
+        let payloads: Vec<Vec<u8>> = []
+        let stream: Vec<u8> = []
+        for _ in 0..n_msgs {
+            let len: u64 = rng.next_u64() % 300
+            let p: Vec<u8> = Vec.with_capacity(len)
+            for _ in 0..len {
+                p.push((rng.next_u64() & 0xff).to_u8())
+            }
+            let framed = frame_binary_message(p.view_of())
+            extend_vec(mut stream, framed.view_of())
+            payloads.push(move p)
+        }
+        let cuts = make_cuts(mut rng, stream.len(), rng.next_u64() % 8)
+        let got = feed_split_bytes(.None, stream.view_of(), cuts.view_of())?
+        assert got.len() == payloads.len()
+        for k in 0..payloads.len() {
+            assert bytes_eq(got[k].view_of(), payloads[k].view_of())
+        }
+    }
+}
+
+test "framing_carryover_properties::framing_carryover_arbitrary_bytes_never_panic" {
+    let rng = Rng { state: 0xabcdef0123456789 }
+    let iterations: u64 = 0
+    for _ in 0..64 {
+        let len: u64 = rng.next_u64() % 256
+        let bytes: Vec<u8> = Vec.with_capacity(len)
+        for _ in 0..len {
+            bytes.push((rng.next_u64() & 0xff).to_u8())
+        }
+        let has_limit = (rng.next_u64() & 1) == 1
+        let limit: Option<u64> = if has_limit { .Some(rng.next_u64() % 64) } else { .None }
+        let cuts = make_cuts(mut rng, len, rng.next_u64() % 6)
+        let res: Result<Vec<Vec<u8>>, ProtocolError> = try { Result.Ok(feed_split_bytes(limit, bytes.view_of(), cuts.view_of())?) } catch { e => Result.Err(e) }
+        if res is .Err(e) {
+            assert is_protocol_err(e)
+        }
+        iterations += 1
+    }
+    assert iterations == 64
+}
+
+test "framing_carryover_properties::framing_carryover_messagepack_messages_within_the_maximum_size_survive_any_split" {
+    let rng = Rng { state: 0x55aa55aa55aa55aa }
+    for _ in 0..48 {
+        let n_msgs: u64 = rng.next_u64() % 4
+        let payloads: Vec<Vec<u8>> = []
+        let stream: Vec<u8> = []
+        for _ in 0..n_msgs {
+            let len: u64 = rng.next_u64() % 201
+            let p: Vec<u8> = Vec.with_capacity(len)
+            for _ in 0..len {
+                p.push((rng.next_u64() & 0xff).to_u8())
+            }
+            let framed = frame_binary_message(p.view_of())
+            extend_vec(mut stream, framed.view_of())
+            payloads.push(move p)
+        }
+        let cuts = make_cuts(mut rng, stream.len(), rng.next_u64() % 8)
+        let got = feed_split_bytes(.Some(200), stream.view_of(), cuts.view_of())?
+        assert got.len() == payloads.len()
+        for k in 0..payloads.len() {
+            assert bytes_eq(got[k].view_of(), payloads[k].view_of())
+        }
+    }
+}
+
+test "framing_carryover_properties::framing_carryover_messagepack_messages_above_the_maximum_size_fail" {
+    let rng = Rng { state: 0x7777777777777777 }
+    for _ in 0..32 {
+        let len: u64 = 9 + (rng.next_u64() % 56)
+        let p: Vec<u8> = Vec.with_capacity(len)
+        for _ in 0..len {
+            p.push((rng.next_u64() & 0xff).to_u8())
+        }
+        let stream = frame_binary_message(p.view_of())
+        let cuts = make_cuts(mut rng, stream.len(), rng.next_u64() % 4)
+        let res: Result<Vec<Vec<u8>>, ProtocolError> = try { Result.Ok(feed_split_bytes(.Some(8), stream.view_of(), cuts.view_of())?) } catch { e => Result.Err(e) }
+        assert res is .Err(e) && is_protocol_err(e)
+    }
+}

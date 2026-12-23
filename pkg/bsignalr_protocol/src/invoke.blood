@@ -1,0 +1,169 @@
+namespace bsignalr_protocol
+
+/// Outbound `Invocation` (type `1`) or `StreamInvocation` (type `4`) builder.
+/// Arguments are pre-encoded in the invocation's hub protocol as added.
+pub struct Invocation {
+    pub message_type: MessageType
+    pub headers: Option<Map<str, str>>
+    pub invocation_id: Option<str>
+    pub target: str
+    pub json_arguments: Vec<u8>
+    pub stream_ids: Option<Vec<str>>
+    pub protocol: HubProtocolKind
+    pub msgpack_arguments: Vec<u8>
+    pub msgpack_argument_count: u32
+}
+
+priv fn new_invocation(mt: MessageType, target: str, protocol: HubProtocolKind) -> Invocation {
+    Invocation {
+        message_type: mt
+        headers: .None
+        invocation_id: .None
+        target: target.clone()
+        json_arguments: []
+        stream_ids: .None
+        protocol
+        msgpack_arguments: []
+        msgpack_argument_count: 0
+    }
+}
+
+/// Creates a non-streaming `Invocation` (type `1`).
+pub fn Invocation.create_single(target: str, protocol: HubProtocolKind) -> Invocation {
+    new_invocation(.Invocation, target, protocol)
+}
+
+/// Creates a server-streaming `StreamInvocation` (type `4`).
+pub fn Invocation.create_multiple(target: str, protocol: HubProtocolKind) -> Invocation {
+    new_invocation(.StreamInvocation, target, protocol)
+}
+
+/// Encodes `data` as JSON and appends it (requires `HubProtocolKind.Json`).
+pub fn Invocation.with_argument_json<T: std.Json>(mut inv: Invocation, data: T) fails { ProtocolError } {
+    if inv.protocol != .Json {
+        fail serialization_err("JSON arguments require HubProtocolKind.Json")
+    }
+    let encoded: str = std.json.encode(data)
+    inv.with_raw_json_argument(encoded)?
+}
+
+/// Appends a pre-encoded raw JSON argument string (requires `HubProtocolKind.Json`).
+pub fn Invocation.with_raw_json_argument(mut inv: Invocation, raw_json: str) fails { ProtocolError } {
+    if inv.protocol != .Json {
+        fail serialization_err("raw JSON arguments require HubProtocolKind.Json")
+    }
+    if !inv.json_arguments.is_empty() {
+        inv.json_arguments.push(0x2c)
+    }
+    let bytes = std.bytes.of_str(raw_json)
+    extend_vec(mut inv.json_arguments, bytes.view_of())
+}
+
+/// Appends a pre-encoded raw MessagePack argument byte slice (requires `HubProtocolKind.MessagePack`).
+pub fn Invocation.with_raw_msgpack_argument(mut inv: Invocation, raw_msgpack: [u8]) fails { ProtocolError } {
+    if inv.protocol != .MessagePack {
+        fail serialization_err("raw MessagePack arguments require HubProtocolKind.MessagePack")
+    }
+    if inv.msgpack_argument_count == std.u32.MAX {
+        fail serialization_err("too many MessagePack arguments")
+    }
+    extend_vec(mut inv.msgpack_arguments, raw_msgpack)
+    inv.msgpack_argument_count += 1
+}
+
+/// Sets message headers (omitted on wire when empty).
+pub fn Invocation.with_headers(mut inv: Invocation, headers: Map<str, str>) {
+    if headers.is_empty() {
+        inv.headers = .None
+    } else {
+        inv.headers = .Some(clone_str_map(headers))
+    }
+}
+
+/// Sets the invocation identifier.
+pub fn Invocation.with_invocation_id(mut inv: Invocation, invocation_id: str) {
+    inv.invocation_id = .Some(invocation_id.clone())
+}
+
+/// Sets client-to-server upload stream identifiers (omitted on wire when empty).
+pub fn Invocation.with_streams(mut inv: Invocation, stream_ids: Vec<str>) {
+    if !stream_ids.is_empty() {
+        inv.stream_ids = .Some(clone_str_vec(stream_ids.view_of()))
+    }
+}
+
+/// Returns a copy of the stream identifiers (empty if none were attached).
+pub fn Invocation.stream_ids_owned(inv: Invocation) -> Vec<str> {
+    match inv.stream_ids {
+        .Some(ids) => clone_str_vec(ids.view_of())
+        .None => []
+    }
+}
+
+/// Writes the canonical JSON record (`0x1E`-terminated) in SignalR member order:
+/// `type`, `headers`, `invocationId`, `target`, `arguments`, `streamIds`.
+pub fn Invocation.json_record(inv: Invocation) -> Vec<u8> {
+    // Emit canonical JSON directly so pre-encoded comma-separated arguments avoid re-parsing.
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(inv.json_arguments.len() + inv.target.len() + 64)
+    buf.push_str("{\"type\":")
+    buf.push_u64(message_type_code(inv.message_type).to_u64())
+    if inv.headers is .Some(h) && !h.is_empty() {
+        buf.push_str(",\"headers\":")
+        push_sorted_headers_json(mut buf, h)
+    }
+    if inv.invocation_id is .Some(id) {
+        buf.push_str(",\"invocationId\":")
+        std.json.push_str(mut buf, id)
+    }
+    buf.push_str(",\"target\":")
+    std.json.push_str(mut buf, inv.target)
+    buf.push_str(",\"arguments\":[")
+    buf.push_bytes(inv.json_arguments.view_of())
+    buf.push_byte(0x5d)
+    if inv.stream_ids is .Some(ids) && !ids.is_empty() {
+        buf.push_str(",\"streamIds\":[")
+        for i in 0..ids.len() {
+            if i > 0 {
+                buf.push_byte(0x2c)
+            }
+            std.json.push_str(mut buf, ids[i].clone())
+        }
+        buf.push_byte(0x5d)
+    }
+    buf.push_byte(0x7d)
+    buf.push_byte(RECORD_SEPARATOR_BYTE)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Appends sorted JSON object `"key":"val",...` for `headers` to `buf`.
+pub fn push_sorted_headers_json(mut buf: std.bytes.Bytes, headers: Map<str, str>) {
+    let keys = sorted_map_keys(headers)
+    buf.push_byte(0x7b)
+    for i in 0..keys.len() {
+        if i > 0 {
+            buf.push_byte(0x2c)
+        }
+        let k: str = keys[i].clone()
+        let v: str = headers.lookup(k.clone()) ?? ""
+        std.json.push_str(mut buf, k)
+        buf.push_byte(0x3a)
+        std.json.push_str(mut buf, v)
+    }
+    buf.push_byte(0x7d)
+}
+
+/// Writes sorted `"headers":{...}` field into a `std.json.Writer`.
+pub fn write_sorted_headers(mut w: std.json.Writer, headers: Map<str, str>) {
+    if headers.is_empty() {
+        return
+    }
+    let keys = sorted_map_keys(headers)
+    w.key("headers")
+    w.begin_object()
+    for i in 0..keys.len() {
+        let k: str = keys[i].clone()
+        let v: str = headers.lookup(k.clone()) ?? ""
+        w.field_str(k, v)
+    }
+    w.end_object()
+}

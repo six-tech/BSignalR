@@ -1,0 +1,326 @@
+namespace bsignalr_protocol
+
+/// The ASCII Record Separator (`0x1E`) terminating every JSON SignalR frame.
+pub const RECORD_SEPARATOR: str = "\u{001e}"
+
+/// The ASCII Record Separator byte (`0x1E`).
+pub const RECORD_SEPARATOR_BYTE: u8 = 0x1e
+
+/// The longest unsigned 32-bit LEB128 varint length prefix a binary frame permits (up to 2 GiB).
+pub const MAX_VARINT_PREFIX: u64 = 5
+
+/// Maximum payload length allowed by ASP.NET Core `BinaryMessageParser` (`0x7FFF_FFFF`).
+pub const MAX_BINARY_MESSAGE_LEN: u64 = 0x7fffffff
+
+/// Span of one complete framed record inside an input buffer, plus the offset after its framing.
+@derive(Copy, Eq, Show)
+pub struct FrameSpan {
+    pub start: u64
+    pub end: u64
+    pub next: u64
+}
+
+/// Result of decoding an unsigned 32-bit LEB128 varint length prefix.
+@derive(Copy, Eq, Show)
+pub struct VarintDecode {
+    pub length: u64
+    pub consumed: u64
+}
+
+priv fn too_large(limit: u64) -> ProtocolError {
+    protocol_err("the peer sent a message larger than the $limit-byte maximum message size")
+}
+
+priv fn check_limit(limit: Option<u64>, length: u64) fails { ProtocolError } {
+    if limit is .Some(max_len) && length > max_len {
+        fail too_large(max_len)
+    }
+}
+
+/// Appends `payload` followed by the ASCII record separator (`0x1E`) to `out`.
+pub fn write_text_message(payload: [u8], mut out: Vec<u8>) {
+    extend_vec(mut out, payload)
+    out.push(RECORD_SEPARATOR_BYTE)
+}
+
+/// Appends `payload` UTF-8 text followed by `0x1E` to a `std.bytes.Bytes` buffer.
+pub fn write_text_str(payload: str, mut out: std.bytes.Bytes) {
+    out.push_str(payload)
+    out.push_byte(RECORD_SEPARATOR_BYTE)
+}
+
+/// Attempts to locate one `0x1E`-delimited text record starting at `offset` in `input`.
+/// Returns `.None` when no record separator is present yet.
+pub fn try_parse_text_at(input: [u8], offset: u64) -> Option<FrameSpan> {
+    if offset >= input.len() {
+        return .None
+    }
+    let sep = slice_find_byte(input, offset, RECORD_SEPARATOR_BYTE)
+    match sep {
+        .Some(pos) => .Some(FrameSpan { start: offset, end: pos, next: pos + 1 })
+        .None => .None
+    }
+}
+
+/// Removes and returns one `0x1E`-delimited text record from `buf`, leaving trailing bytes intact.
+pub fn try_parse_text_message(mut buf: std.bytes.Bytes) -> Option<Vec<u8>> {
+    let view_bytes = buf.view_of()
+    let .Some(span) = try_parse_text_at(view_bytes, 0) else {
+        return .None
+    }
+    let record = copy_range(view_bytes, span.start, span.end)
+    let rest = copy_range(view_bytes, span.next, view_bytes.len())
+    let next_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rest.len())
+    next_buf.push_bytes(rest.view_of())
+    buf = move next_buf
+    .Some(move record)
+}
+
+/// Incremental framer for `0x1E`-delimited JSON records across chunked text WebSocket frames.
+pub struct TextRecords {
+    priv pending: str
+    priv limit: Option<u64>
+}
+
+/// Creates a new text record framer with an optional maximum record size in bytes.
+pub fn TextRecords.new(limit: Option<u64>) -> TextRecords {
+    TextRecords { pending: "", limit }
+}
+
+/// Returns any incomplete trailing text buffered from previous feeds.
+pub fn TextRecords.pending(r: TextRecords) -> str {
+    r.pending.clone()
+}
+
+/// Returns whether there are no buffered incomplete trailing bytes.
+pub fn TextRecords.is_pending_empty(r: TextRecords) -> bool {
+    r.pending.is_empty()
+}
+
+/// Clears any buffered trailing text (avoiding `str.clear()` in pure code).
+pub fn TextRecords.clear(mut r: TextRecords) {
+    r.pending = ""
+}
+
+/// Feeds `text` and returns every complete non-empty record, preserving any incomplete remainder.
+pub fn TextRecords.feed(mut r: TextRecords, text: str) -> Vec<str> fails { ProtocolError } {
+    let combined: str = if r.pending.is_empty() {
+        text.clone()
+    } else {
+        let prev: str = std.mem.replace(mut r.pending, "")
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prev.len() + text.len())
+        buf.push_str(prev)
+        buf.push_str(text)
+        buf.to_str() ?? ""
+    }
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(combined)
+    let pos: u64 = 0
+    while true {
+        match try_parse_text_at(bytes.view_of(), pos) {
+            .Some(span) => {
+                let rec_len: u64 = span.end - span.start
+                if rec_len > 0 {
+                    check_limit(r.limit, rec_len)?
+                    let rec: str = combined[span.start..span.end].clone()
+                    out.push(move rec)
+                }
+                pos = span.next
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    let rest_len: u64 = bytes.len() - pos
+    check_limit(r.limit, rest_len)?
+    if rest_len > 0 {
+        r.pending = combined[pos..bytes.len()].clone()
+    } else {
+        r.pending = ""
+    }
+    out
+}
+
+/// Writes `value` as an unsigned LEB128 varint (at most 5 bytes) into `out`.
+pub fn write_length_prefix(value: u64, mut out: Vec<u8>) {
+    let v: u64 = value
+    let written: u64 = 0
+    while written < MAX_VARINT_PREFIX {
+        let byte: u8 = (v & 0x7f).to_u8()
+        v = v >> 7
+        if v > 0 {
+            byte = byte | 0x80
+        }
+        out.push(byte)
+        written += 1
+        if v == 0 {
+            break
+        }
+    }
+}
+
+/// Writes `value` as an unsigned LEB128 varint (at most 5 bytes) into a `std.bytes.Bytes` buffer.
+pub fn write_length_prefix_bytes(value: u64, mut out: std.bytes.Bytes) {
+    let v: u64 = value
+    let written: u64 = 0
+    while written < MAX_VARINT_PREFIX {
+        let byte: u8 = (v & 0x7f).to_u8()
+        v = v >> 7
+        if v > 0 {
+            byte = byte | 0x80
+        }
+        out.push_byte(byte)
+        written += 1
+        if v == 0 {
+            break
+        }
+    }
+}
+
+/// Encodes `value` as an unsigned little-endian base-128 varint.
+pub fn encode_varint(value: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(MAX_VARINT_PREFIX)
+    write_length_prefix(value, mut out)
+    out
+}
+
+/// Frames a binary payload with its varint length prefix (never appends `0x1E`).
+pub fn frame_binary_message(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(MAX_VARINT_PREFIX + payload.len())
+    write_length_prefix(payload.len(), mut out)
+    extend_vec(mut out, payload)
+    out
+}
+
+/// Parses a length prefix starting at `offset` in `bytes`.
+/// Returns `.None` when more prefix bytes are needed; fails `.Protocol` when `> 5` bytes or
+/// 5th byte `> 0x07` (`> 2 GiB`).
+pub fn try_parse_varint_at(bytes: [u8], offset: u64) -> Option<VarintDecode> fails { ProtocolError } {
+    let length: u64 = 0
+    let avail: u64 = if offset < bytes.len() { bytes.len() - offset } else { 0 }
+    let limit: u64 = if avail < MAX_VARINT_PREFIX { avail } else { MAX_VARINT_PREFIX }
+    for idx in 0..limit {
+        let b: u8 = bytes[offset + idx]
+        if idx == 4 && b > 0x07 {
+            fail protocol_err("Messages over 2GB in size are not supported.")
+        }
+        let low: u64 = (b & 0x7f).to_u64()
+        length = length | (low << (7 * idx))
+        if (b & 0x80) == 0 {
+            return .Some(VarintDecode { length, consumed: idx + 1 })
+        }
+    }
+    if avail >= MAX_VARINT_PREFIX {
+        fail protocol_err("Messages over 2GB in size are not supported.")
+    }
+    .None
+}
+
+/// Decodes a complete varint length prefix from `data`.
+pub fn decode_varint(data: [u8]) -> VarintDecode fails { ProtocolError } {
+    match try_parse_varint_at(data, 0)? {
+        .Some(decoded) => decoded
+        .None => fail protocol_err("the MessagePack length prefix is truncated")
+    }
+}
+
+/// Attempts to locate one varint-length-prefixed binary frame starting at `offset` in `input`.
+/// Returns `.None` without error when empty or incomplete; fails `.Protocol` if the varint
+/// exceeds 2 GiB (`> 5` bytes or 5th byte `> 0x07`).
+pub fn try_parse_binary_at(input: [u8], offset: u64) -> Option<FrameSpan> fails { ProtocolError } {
+    if offset >= input.len() {
+        return .None
+    }
+    let .Some(prefix) = try_parse_varint_at(input, offset)? else {
+        return .None
+    }
+    let avail: u64 = input.len() - offset
+    if prefix.consumed > avail {
+        return .None
+    }
+    if prefix.length > avail - prefix.consumed {
+        return .None
+    }
+    let start: u64 = offset + prefix.consumed
+    let end: u64 = start + prefix.length
+    .Some(FrameSpan { start, end, next: end })
+}
+
+/// Removes and returns one varint-length-prefixed binary payload from `buf`, leaving incomplete
+/// trailing bytes intact.
+pub fn try_parse_binary_message(mut buf: std.bytes.Bytes) -> Option<Vec<u8>> fails { ProtocolError } {
+    let view_bytes = buf.view_of()
+    let .Some(span) = try_parse_binary_at(view_bytes, 0)? else {
+        return .None
+    }
+    let record = copy_range(view_bytes, span.start, span.end)
+    let rest = copy_range(view_bytes, span.next, view_bytes.len())
+    let next_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rest.len())
+    next_buf.push_bytes(rest.view_of())
+    buf = move next_buf
+    .Some(move record)
+}
+
+/// Incremental framer for varint-length-prefixed binary (MessagePack) frames.
+pub struct BinaryRecords {
+    priv pending: Vec<u8>
+    priv limit: Option<u64>
+}
+
+/// Creates a new binary record framer with an optional maximum payload size in bytes.
+pub fn BinaryRecords.new(limit: Option<u64>) -> BinaryRecords {
+    BinaryRecords { pending: [], limit }
+}
+
+/// Returns any incomplete trailing bytes buffered from previous feeds.
+pub fn BinaryRecords.pending_view(r: BinaryRecords) -> [u8] {
+    r.pending.view_of()
+}
+
+/// Returns an owned copy of any incomplete trailing bytes.
+pub fn BinaryRecords.pending(r: BinaryRecords) -> Vec<u8> {
+    slice_to_vec(r.pending.view_of())
+}
+
+/// Returns whether no incomplete trailing bytes are buffered.
+pub fn BinaryRecords.is_pending_empty(r: BinaryRecords) -> bool {
+    r.pending.is_empty()
+}
+
+/// Clears any buffered trailing bytes.
+pub fn BinaryRecords.clear(mut r: BinaryRecords) {
+    r.pending = []
+}
+
+/// Feeds `bytes` and returns every complete payload, preserving any incomplete remainder.
+pub fn BinaryRecords.feed(mut r: BinaryRecords, bytes: [u8]) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let buffer: Vec<u8> = if r.pending.is_empty() {
+        slice_to_vec(bytes)
+    } else {
+        let prev = std.mem.replace(mut r.pending, [])
+        let merged: Vec<u8> = Vec.with_capacity(prev.len() + bytes.len())
+        extend_vec(mut merged, prev.view_of())
+        extend_vec(mut merged, bytes)
+        move merged
+    }
+    let out: Vec<Vec<u8>> = []
+    let pos: u64 = 0
+    let buf_view = buffer.view_of()
+    while pos < buf_view.len() {
+        let .Some(prefix) = try_parse_varint_at(buf_view, pos)? else {
+            break
+        }
+        check_limit(r.limit, prefix.length)?
+        let avail: u64 = buf_view.len() - pos
+        if prefix.length > avail - prefix.consumed {
+            break
+        }
+        let start: u64 = pos + prefix.consumed
+        let end: u64 = start + prefix.length
+        out.push(copy_range(buf_view, start, end))
+        pos = end
+    }
+    r.pending = copy_range(buf_view, pos, buf_view.len())
+    out
+}

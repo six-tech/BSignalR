@@ -1,0 +1,105 @@
+namespace bsignalr_protocol
+
+/// Errors produced by SignalR wire framing, handshake, negotiation, serialization, and stateful
+/// sequencing.
+@derive(Eq, Show)
+pub enum ProtocolError {
+    /// A malformed or unexpected wire message or framing violation.
+    Protocol { message: str }
+    /// A payload could not be encoded or decoded.
+    Serialization { message: str }
+    /// A SignalR handshake request or response was rejected or invalid.
+    Handshake { message: str }
+    /// More bytes are required before a complete record or handshake can be parsed.
+    Incomplete
+    /// A negotiate payload could not be parsed or represented a legacy SignalR 2.x server.
+    Negotiate { message: str }
+    /// A configuration parameter is invalid.
+    Configuration { setting: str, message: str }
+    /// The remote hub returned an error completion.
+    Hub { message: str }
+    /// The logical stateful connection was disposed or canceled.
+    Canceled { message: str }
+    /// A writer for a superseded physical transport attempted to track a stateful frame.
+    StaleTransport { message: str }
+}
+
+/// Creates a `ProtocolError.Protocol`.
+pub fn protocol_err(message: str) -> ProtocolError {
+    .Protocol { message: message.clone() }
+}
+
+/// Creates a `ProtocolError.Serialization`.
+pub fn serialization_err(message: str) -> ProtocolError {
+    .Serialization { message: message.clone() }
+}
+
+/// Creates a `ProtocolError.Handshake`.
+pub fn handshake_err(message: str) -> ProtocolError {
+    .Handshake { message: message.clone() }
+}
+
+/// Creates a `ProtocolError.Negotiate`.
+pub fn negotiate_err(message: str) -> ProtocolError {
+    .Negotiate { message: message.clone() }
+}
+
+/// Creates a `ProtocolError.Configuration`.
+pub fn configuration_err(setting: str, message: str) -> ProtocolError {
+    .Configuration { setting: setting.clone(), message: message.clone() }
+}
+
+/// Creates a `ProtocolError.Hub`.
+pub fn hub_err(message: str) -> ProtocolError {
+    .Hub { message: message.clone() }
+}
+
+/// Creates a `ProtocolError.Canceled`.
+pub fn canceled_err(message: str) -> ProtocolError {
+    .Canceled { message: message.clone() }
+}
+
+/// Creates a `ProtocolError.StaleTransport`.
+pub fn stale_transport_err(message: str) -> ProtocolError {
+    .StaleTransport { message: message.clone() }
+}
+
+/// Formats a `ProtocolError` into a human-readable diagnostic message.
+pub fn protocol_error_message(err: ProtocolError) -> str {
+    match err {
+        .Protocol { message } => message.clone()
+        .Serialization { message } => message.clone()
+        .Handshake { message } => message.clone()
+        .Incomplete => "incomplete SignalR frame"
+        .Negotiate { message } => message.clone()
+        .Configuration { setting, message } => "invalid configuration ($setting): $message"
+        .Hub { message } => message.clone()
+        .Canceled { message } => message.clone()
+        .StaleTransport { message } => message.clone()
+    }
+}
+
+/// Returns whether an error represents an incomplete wire frame requiring more bytes.
+pub fn is_incomplete_err(err: ProtocolError) -> bool {
+    err is .Incomplete
+}
+
+/// Returns whether an error is a protocol framing/validation violation.
+pub fn is_protocol_err(err: ProtocolError) -> bool {
+    err is .Protocol { .. }
+}
+
+/// Returns whether an error is a payload serialization/binding error.
+pub fn is_serialization_err(err: ProtocolError) -> bool {
+    err is .Serialization { .. }
+}
+
+/// Returns whether an error is a handshake rejection or malformed handshake error.
+pub fn is_handshake_err(err: ProtocolError) -> bool {
+    err is .Handshake { .. }
+}
+
+/// Returns whether an error is a negotiate error.
+pub fn is_negotiate_err(err: ProtocolError) -> bool {
+    err is .Negotiate { .. }
+}

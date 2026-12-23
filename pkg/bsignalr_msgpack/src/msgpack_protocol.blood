@@ -1,0 +1,897 @@
+namespace bsignalr_msgpack
+
+priv fn encoding_err(e: msgpack.Error) -> bsignalr_protocol.ProtocolError {
+    bsignalr_protocol.serialization_err("cannot encode a MessagePack message: $e")
+}
+
+priv fn decoding_err(e: msgpack.Error) -> bsignalr_protocol.ProtocolError {
+    bsignalr_protocol.protocol_err("cannot parse the MessagePack message: $e")
+}
+
+priv fn truncated_err() -> bsignalr_protocol.ProtocolError {
+    bsignalr_protocol.protocol_err("the MessagePack message is truncated")
+}
+
+@derive(Copy)
+priv struct MsgPackReader {
+    data: [u8]
+    pos: u64
+}
+
+priv fn MsgPackReader.new(data: [u8]) -> MsgPackReader {
+    MsgPackReader { data, pos: 0 }
+}
+
+priv fn MsgPackReader.remaining(r: MsgPackReader) -> u64 {
+    if r.pos < r.data.len() { r.data.len() - r.pos } else { 0 }
+}
+
+priv fn MsgPackReader.take(mut r: MsgPackReader, count: u64) -> [u8] fails { bsignalr_protocol.ProtocolError } {
+    if count > r.remaining() {
+        fail truncated_err()
+    }
+    let start: u64 = r.pos
+    let end: u64 = start + count
+    r.pos = end
+    r.data[start..end]
+}
+
+priv fn MsgPackReader.byte(mut r: MsgPackReader) -> u8 fails { bsignalr_protocol.ProtocolError } {
+    let b = r.take(1)?
+    b[0]
+}
+
+priv fn MsgPackReader.peek(r: MsgPackReader) -> u8 fails { bsignalr_protocol.ProtocolError } {
+    if r.remaining() == 0 {
+        fail truncated_err()
+    }
+    r.data[r.pos]
+}
+
+priv fn MsgPackReader.big_endian(mut r: MsgPackReader, count: u64) -> u64 fails { bsignalr_protocol.ProtocolError } {
+    let bytes = r.take(count)?
+    let value: u64 = 0
+    for i in 0..bytes.len() {
+        value = (value << 8) | bytes[i].to_u64()
+    }
+    value
+}
+
+priv fn MsgPackReader.array_len(mut r: MsgPackReader) -> u64 fails { bsignalr_protocol.ProtocolError } {
+    let marker: u8 = r.byte()?
+    if marker >= 0x90 && marker <= 0x9f {
+        return (marker & 0x0f).to_u64()
+    }
+    if marker == 0xdc {
+        return r.big_endian(2)?
+    }
+    if marker == 0xdd {
+        return r.big_endian(4)?
+    }
+    fail bsignalr_protocol.protocol_err("the MessagePack message is not an array")
+}
+
+priv fn MsgPackReader.map_len(mut r: MsgPackReader) -> u64 fails { bsignalr_protocol.ProtocolError } {
+    let marker: u8 = r.byte()?
+    if marker >= 0x80 && marker <= 0x8f {
+        return (marker & 0x0f).to_u64()
+    }
+    if marker == 0xde {
+        return r.big_endian(2)?
+    }
+    if marker == 0xdf {
+        return r.big_endian(4)?
+    }
+    fail bsignalr_protocol.protocol_err("Reading map length for 'headers' failed.")
+}
+
+priv fn MsgPackReader.read_str(mut r: MsgPackReader) -> str fails { bsignalr_protocol.ProtocolError } {
+    let marker: u8 = r.byte()?
+    let length: u64 = if marker >= 0xa0 && marker <= 0xbf {
+        (marker & 0x1f).to_u64()
+    } else if marker == 0xd9 {
+        r.big_endian(1)?
+    } else if marker == 0xda {
+        r.big_endian(2)?
+    } else if marker == 0xdb {
+        r.big_endian(4)?
+    } else {
+        fail bsignalr_protocol.protocol_err("a MessagePack string was expected")
+    }
+    let slice = r.take(length)?
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { .. } => fail bsignalr_protocol.protocol_err("a MessagePack string is not UTF-8")
+    }
+}
+
+priv fn MsgPackReader.non_empty_str(mut r: MsgPackReader, field: str) -> str fails { bsignalr_protocol.ProtocolError } {
+    let s = r.read_str()?
+    if s.is_empty() {
+        fail bsignalr_protocol.protocol_err("Null or empty $field received.")
+    }
+    s
+}
+
+priv fn MsgPackReader.str_or_nil(mut r: MsgPackReader) -> Option<str> fails { bsignalr_protocol.ProtocolError } {
+    if r.peek()? == 0xc0 {
+        r.pos += 1
+        return .None
+    }
+    .Some(r.read_str()?)
+}
+
+priv fn MsgPackReader.headers(mut r: MsgPackReader) -> Map<str, str> fails { bsignalr_protocol.ProtocolError } {
+    let count: u64 = r.map_len()?
+    let map: Map<str, str> = Map.new()
+    if count == 0 {
+        return map
+    }
+    if count > r.remaining() / 2 {
+        fail truncated_err()
+    }
+    for _ in 0..count {
+        let key = r.read_str()?
+        if key.is_empty() {
+            fail bsignalr_protocol.protocol_err("Null or empty key in header.")
+        }
+        let value = r.read_str()?
+        if value.is_empty() {
+            fail bsignalr_protocol.protocol_err("Null or empty value in header.")
+        }
+        map.insert(key, value)
+    }
+    map
+}
+
+priv fn MsgPackReader.uint(mut r: MsgPackReader) -> u64 fails { bsignalr_protocol.ProtocolError } {
+    let marker: u8 = r.byte()?
+    if marker <= 0x7f {
+        return marker.to_u64()
+    }
+    if marker == 0xcc { return r.big_endian(1)? }
+    if marker == 0xcd { return r.big_endian(2)? }
+    if marker == 0xce { return r.big_endian(4)? }
+    if marker == 0xcf { return r.big_endian(8)? }
+    if marker >= 0xd0 && marker <= 0xd3 {
+        let shift: u64 = (marker - 0xd0).to_u64()
+        let width: u64 = 1 << shift
+        let raw: u64 = r.big_endian(width)?
+        let sign_bit: u64 = 1 << (width * 8 - 1)
+        if (raw & sign_bit) == 0 {
+            return raw
+        }
+        fail bsignalr_protocol.protocol_err("a MessagePack integer is negative")
+    }
+    fail bsignalr_protocol.protocol_err("a MessagePack integer was expected")
+}
+
+priv fn MsgPackReader.stream_ids(mut r: MsgPackReader) -> Vec<str> fails { bsignalr_protocol.ProtocolError } {
+    let count: u64 = r.array_len()?
+    let rem: u64 = r.remaining()
+    let cap: u64 = if count < rem { count } else { rem }
+    let ids: Vec<str> = Vec.with_capacity(cap)
+    for _ in 0..count {
+        ids.push(r.non_empty_str("value in streamIds")?)
+    }
+    ids
+}
+
+priv fn MsgPackReader.bool_or_default(mut r: MsgPackReader) -> bool fails { bsignalr_protocol.ProtocolError } {
+    let marker: u8 = r.byte()?
+    if marker == 0xc3 { return true }
+    if marker == 0xc2 || marker == 0xc0 { return false }
+    fail bsignalr_protocol.protocol_err("a MessagePack boolean was expected")
+}
+
+/// Skips one complete MessagePack value iteratively (constant call stack for 100k+ nested arrays).
+priv fn MsgPackReader.skip_value(mut r: MsgPackReader) fails { bsignalr_protocol.ProtocolError } {
+    let pending: u64 = 1
+    while pending > 0 {
+        pending -= 1
+        let marker: u8 = r.byte()?
+        let skip_bytes: u64 = 0
+        let children: u64 = 0
+        if marker <= 0x7f || marker >= 0xe0 || marker == 0xc0 || marker == 0xc2 || marker == 0xc3 {
+            skip_bytes = 0
+            children = 0
+        } else if marker >= 0x80 && marker <= 0x8f {
+            children = 2 * (marker & 0x0f).to_u64()
+        } else if marker >= 0x90 && marker <= 0x9f {
+            children = (marker & 0x0f).to_u64()
+        } else if marker >= 0xa0 && marker <= 0xbf {
+            skip_bytes = (marker & 0x1f).to_u64()
+        } else if marker == 0xc4 || marker == 0xd9 {
+            skip_bytes = r.big_endian(1)?
+        } else if marker == 0xc5 || marker == 0xda {
+            skip_bytes = r.big_endian(2)?
+        } else if marker == 0xc6 || marker == 0xdb {
+            skip_bytes = r.big_endian(4)?
+        } else if marker == 0xc7 {
+            skip_bytes = r.big_endian(1)? + 1
+        } else if marker == 0xc8 {
+            skip_bytes = r.big_endian(2)? + 1
+        } else if marker == 0xc9 {
+            skip_bytes = r.big_endian(4)? + 1
+        } else if marker == 0xca {
+            skip_bytes = 4
+        } else if marker == 0xcb {
+            skip_bytes = 8
+        } else if marker == 0xcc || marker == 0xd0 {
+            skip_bytes = 1
+        } else if marker == 0xcd || marker == 0xd1 {
+            skip_bytes = 2
+        } else if marker == 0xce || marker == 0xd2 {
+            skip_bytes = 4
+        } else if marker == 0xcf || marker == 0xd3 {
+            skip_bytes = 8
+        } else if marker == 0xd4 {
+            skip_bytes = 2
+        } else if marker == 0xd5 {
+            skip_bytes = 3
+        } else if marker == 0xd6 {
+            skip_bytes = 5
+        } else if marker == 0xd7 {
+            skip_bytes = 9
+        } else if marker == 0xd8 {
+            skip_bytes = 17
+        } else if marker == 0xdc {
+            children = r.big_endian(2)?
+        } else if marker == 0xdd {
+            children = r.big_endian(4)?
+        } else if marker == 0xde {
+            children = 2 * r.big_endian(2)?
+        } else if marker == 0xdf {
+            children = 2 * r.big_endian(4)?
+        } else {
+            // 0xc1 reserved never-used marker
+            fail bsignalr_protocol.protocol_err("the MessagePack message uses a reserved marker")
+        }
+        let _ = r.take(skip_bytes)?
+        let rem: u64 = r.remaining()
+        if children > rem || pending > rem - children {
+            fail truncated_err()
+        }
+        pending += children
+    }
+}
+
+priv fn MsgPackReader.raw_value(mut r: MsgPackReader) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    let start: u64 = r.pos
+    r.skip_value()?
+    bsignalr_protocol.copy_range(r.data, start, r.pos)
+}
+
+priv fn check_min_len(
+    mt: bsignalr_protocol.MessageType,
+    length: u64,
+    minimum: u64,
+) fails { bsignalr_protocol.ProtocolError } {
+    if length < minimum {
+        fail bsignalr_protocol.protocol_err("the $mt message has $length items, fewer than $minimum")
+    }
+}
+
+/// Decodes one unframed MessagePack hub message (without its varint length prefix).
+/// Enforces exact SignalR positional arrays (`1..=9`), rejects stray/invalid headers on `1..=5`,
+/// never expects headers on `6..=9`, preserves `Close { error: .Some("") }`, and maps unknown
+/// message type codes to `InboundMessage.Other`.
+pub fn decode_messagepack(
+    record: [u8],
+) -> bsignalr_protocol.InboundMessage fails { bsignalr_protocol.ProtocolError } {
+    let r = MsgPackReader.new(record)
+    let length: u64 = r.array_len()?
+    if length == 0 {
+        fail bsignalr_protocol.protocol_err("the MessagePack message is an empty array")
+    }
+    let code: u64 = r.uint()?
+    let mt = bsignalr_protocol.message_type_from_code(code)
+    match mt {
+        .Invocation => {
+            check_min_len(mt, length, 5)?
+            let headers = r.headers()?
+            let invocation_id = r.str_or_nil()?
+            let target = r.non_empty_str("target for Invocation message")?
+            let arg_count: u64 = r.array_len()?
+            let rem: u64 = r.remaining()
+            let cap: u64 = if arg_count < rem { arg_count } else { rem }
+            let arguments: Vec<bsignalr_protocol.Payload> = Vec.with_capacity(cap)
+            for _ in 0..arg_count {
+                arguments.push(.MessagePack { bytes: r.raw_value()? })
+            }
+            let stream_ids: Vec<str> = if length >= 6 {
+                r.stream_ids()?
+            } else {
+                []
+            }
+            .Message {
+                message: .Invocation {
+                    headers
+                    invocation_id
+                    target
+                    arguments: move arguments
+                    stream_ids: move stream_ids
+                }
+            }
+        }
+        .StreamItem => {
+            check_min_len(mt, length, 4)?
+            let headers = r.headers()?
+            let invocation_id = r.non_empty_str("invocation ID for StreamItem message")?
+            let item_bytes = r.raw_value()?
+            .Message {
+                message: .StreamItem {
+                    headers
+                    invocation_id
+                    item: .MessagePack { bytes: item_bytes }
+                }
+            }
+        }
+        .Completion => {
+            check_min_len(mt, length, 4)?
+            let headers = r.headers()?
+            let invocation_id = r.non_empty_str("invocation ID for Completion message")?
+            let result_kind: u64 = r.uint()?
+            let outcome: bsignalr_protocol.CompletionOutcome = match result_kind {
+                1 => {
+                    check_min_len(mt, length, 5)?
+                    .Error { message: r.read_str()? }
+                }
+                2 => .Void
+                3 => {
+                    check_min_len(mt, length, 5)?
+                    .Value { value: .MessagePack { bytes: r.raw_value()? } }
+                }
+                other => fail bsignalr_protocol.protocol_err("the completion has an unknown result kind $other")
+            }
+            .Message {
+                message: .Completion {
+                    headers
+                    invocation_id
+                    outcome
+                }
+            }
+        }
+        .StreamInvocation => {
+            check_min_len(mt, length, 5)?
+            let headers = r.headers()?
+            let invocation_id = r.non_empty_str("invocation ID for StreamInvocation message")?
+            let target = r.non_empty_str("target for StreamInvocation message")?
+            let arg_count: u64 = r.array_len()?
+            let rem: u64 = r.remaining()
+            let cap: u64 = if arg_count < rem { arg_count } else { rem }
+            let arguments: Vec<bsignalr_protocol.Payload> = Vec.with_capacity(cap)
+            for _ in 0..arg_count {
+                arguments.push(.MessagePack { bytes: r.raw_value()? })
+            }
+            let stream_ids: Vec<str> = if length >= 6 {
+                r.stream_ids()?
+            } else {
+                []
+            }
+            .Message {
+                message: .StreamInvocation {
+                    headers
+                    invocation_id
+                    target
+                    arguments: move arguments
+                    stream_ids: move stream_ids
+                }
+            }
+        }
+        .CancelInvocation => {
+            check_min_len(mt, length, 3)?
+            let headers = r.headers()?
+            let invocation_id = r.non_empty_str("invocation ID for CancelInvocation message")?
+            .Message {
+                message: .CancelInvocation {
+                    headers
+                    invocation_id
+                }
+            }
+        }
+        .Ping => .Message { message: .Ping }
+        .Close => {
+            let error: Option<str> = if length > 1 {
+                let start: u64 = r.pos
+                let parsed: Result<Option<str>, u8> = try {
+                    let e = r.str_or_nil()?
+                    Result.Ok(e)
+                } catch {
+                    bsignalr_protocol.ProtocolError.Protocol { .. } => Result.Err(0)
+                    e => fail e
+                }
+                match parsed {
+                    .Ok(e) => e
+                    .Err(_) => {
+                        r.pos = start
+                        let skipped = try {
+                            r.skip_value()?
+                            true
+                        } catch {
+                            bsignalr_protocol.ProtocolError.Protocol { .. } => false
+                            e => fail e
+                        }
+                        if !skipped {
+                            r.pos = r.data.len()
+                        }
+                        .None
+                    }
+                }
+            } else {
+                .None
+            }
+            let allow_reconnect: Option<bool> = if length > 2 {
+                let b = try {
+                    r.bool_or_default()?
+                } catch {
+                    bsignalr_protocol.ProtocolError.Protocol { .. } => false
+                    e => fail e
+                }
+                .Some(b)
+            } else {
+                .None
+            }
+            .Message { message: .Close { error, allow_reconnect } }
+        }
+        .Ack => {
+            check_min_len(mt, length, 2)?
+            let seq: u64 = r.uint()?
+            if seq > std.i64.MAX.to_u64() {
+                fail bsignalr_protocol.protocol_err("Ack sequenceId overflows i64")
+            }
+            .Message { message: .Ack { sequence_id: seq.to_i64() } }
+        }
+        .Sequence => {
+            check_min_len(mt, length, 2)?
+            let seq: u64 = r.uint()?
+            if seq > std.i64.MAX.to_u64() {
+                fail bsignalr_protocol.protocol_err("Sequence sequenceId overflows i64")
+            }
+            .Message { message: .Sequence { sequence_id: seq.to_i64() } }
+        }
+        .Other { code: narrow } => .Other { code: narrow }
+    }
+}
+
+/// Decodes one unframed MessagePack hub message, returning `.None` for unknown message types.
+pub fn decode_messagepack_hub_message(
+    record: [u8],
+) -> Option<bsignalr_protocol.HubMessage> fails { bsignalr_protocol.ProtocolError } {
+    match decode_messagepack(record)? {
+        .Message { message } => .Some(move message)
+        .Other { .. } => .None
+    }
+}
+
+/// Writes sorted MessagePack headers map (empty map writes `0x80` fixmap 0).
+priv fn write_headers(
+    mut w: msgpack.Writer,
+    headers: Map<str, str>,
+) fails { bsignalr_protocol.ProtocolError } {
+    if headers.is_empty() {
+        w.write_map_len(0)
+        return
+    }
+    if headers.len() > std.u32.MAX.to_u64() {
+        fail bsignalr_protocol.serialization_err("too many MessagePack headers")
+    }
+    let keys = bsignalr_protocol.sorted_map_keys(headers)
+    w.write_map_len(keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k: str = keys[i].clone()
+        let v: str = headers.lookup(k.clone()) ?? ""
+        try {
+            w.write_str(k)?
+            w.write_str(v)?
+        } catch {
+            e => fail encoding_err(e)
+        }
+    }
+}
+
+priv fn write_str_checked(
+    mut w: msgpack.Writer,
+    s: str,
+) fails { bsignalr_protocol.ProtocolError } {
+    try {
+        w.write_str(s)?
+    } catch {
+        e => fail encoding_err(e)
+    }
+}
+
+/// Encodes an unframed `Ping` (type `6`): `[6]` (`0x91, 0x06`).
+pub fn encode_ping() -> Vec<u8> {
+    [0x91, 0x06]
+}
+
+/// Encodes an unframed empty `Close` (type `7`): `[7, nil, false]` (`0x93, 0x07, 0xc0, 0xc2`).
+pub fn encode_close() -> Vec<u8> {
+    [0x93, 0x07, 0xc0, 0xc2]
+}
+
+/// Encodes and frames a `Close` (type `7`) as `[7, Error?, AllowReconnect]` (never emits `0x1E`).
+pub fn encode_close_frame(
+    error: Option<str>,
+    allow_reconnect: bool,
+) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    let w = msgpack.Writer.with_capacity(16)
+    w.write_array_len(3)
+    w.write_uint64(7)
+    match error {
+        .Some(msg) => write_str_checked(mut w, msg)?
+        .None => w.write_nil()
+    }
+    w.write_bool(allow_reconnect)
+    let payload = w.finish()
+    frame_message(payload.view_of())?
+}
+
+/// Encodes and frames an `Invocation` (type `1`) or `StreamInvocation` (type `4`) around
+/// pre-encoded MessagePack arguments (`6`-element array).
+pub fn encode_invocation_frame(
+    inv: bsignalr_protocol.Invocation,
+) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    if inv.protocol != .MessagePack {
+        fail bsignalr_protocol.serialization_err("expected HubProtocolKind.MessagePack")
+    }
+    let w = msgpack.Writer.with_capacity(inv.msgpack_arguments.len() + inv.target.len() + 32)
+    w.write_array_len(6)
+    w.write_uint64(bsignalr_protocol.message_type_code(inv.message_type).to_u64())
+    match inv.headers {
+        .Some(h) => write_headers(mut w, h)?
+        .None => w.write_map_len(0)
+    }
+    match inv.invocation_id {
+        .Some(id) => write_str_checked(mut w, id)?
+        .None => w.write_nil()
+    }
+    write_str_checked(mut w, inv.target)?
+    w.write_array_len(inv.msgpack_argument_count)
+    w.write_raw_bytes(inv.msgpack_arguments.view_of())
+    let sids = inv.stream_ids_owned()
+    if sids.len() > std.u32.MAX.to_u64() {
+        fail bsignalr_protocol.serialization_err("too many streamIds")
+    }
+    w.write_array_len(sids.len().to_u32())
+    for i in 0..sids.len() {
+        write_str_checked(mut w, sids[i].clone())?
+    }
+    let payload = w.finish()
+    frame_message(payload.view_of())?
+}
+
+/// Encodes and frames a result `Completion` (type `3`, 5-element `0x95`):
+/// `[3, Headers, InvocationId, 3, RawResult]`.
+pub fn encode_completion_raw_with_headers(
+    invocation_id: str,
+    raw_result: [u8],
+    headers: Map<str, str>,
+) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    let w = msgpack.Writer.with_capacity(raw_result.len() + invocation_id.len() + 16)
+    w.write_array_len(5)
+    w.write_uint64(3)
+    write_headers(mut w, headers)?
+    write_str_checked(mut w, invocation_id)?
+    w.write_uint64(3)
+    w.write_raw_bytes(raw_result)
+    let payload = w.finish()
+    frame_message(payload.view_of())?
+}
+
+/// Encodes and frames an error `Completion` (type `3`, 5-element `0x95`):
+/// `[3, Headers, InvocationId, 1, Error]`.
+pub fn encode_completion_error_with_headers(
+    invocation_id: str,
+    message: str,
+    headers: Map<str, str>,
+) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    let w = msgpack.Writer.with_capacity(invocation_id.len() + message.len() + 16)
+    w.write_array_len(5)
+    w.write_uint64(3)
+    write_headers(mut w, headers)?
+    write_str_checked(mut w, invocation_id)?
+    w.write_uint64(1)
+    write_str_checked(mut w, message)?
+    let payload = w.finish()
+    frame_message(payload.view_of())?
+}
+
+/// Encodes and frames a void `Completion` (type `3`, 4-element `0x94`):
+/// `[3, Headers, InvocationId, 2]`.
+pub fn encode_completion_void_with_headers(
+    invocation_id: str,
+    headers: Map<str, str>,
+) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    let w = msgpack.Writer.with_capacity(invocation_id.len() + 16)
+    w.write_array_len(4)
+    w.write_uint64(3)
+    write_headers(mut w, headers)?
+    write_str_checked(mut w, invocation_id)?
+    w.write_uint64(2)
+    let payload = w.finish()
+    frame_message(payload.view_of())?
+}
+
+/// Encodes and frames a `StreamItem` (type `2`, 4-element `0x94`):
+/// `[2, Headers, InvocationId, RawItem]`.
+pub fn encode_stream_item_raw_with_headers(
+    stream_id: str,
+    raw_item: [u8],
+    headers: Map<str, str>,
+) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    let w = msgpack.Writer.with_capacity(raw_item.len() + stream_id.len() + 16)
+    w.write_array_len(4)
+    w.write_uint64(2)
+    write_headers(mut w, headers)?
+    write_str_checked(mut w, stream_id)?
+    w.write_raw_bytes(raw_item)
+    let payload = w.finish()
+    frame_message(payload.view_of())?
+}
+
+/// Encodes and frames a `CancelInvocation` (type `5`, 3-element `0x93`):
+/// `[5, Headers, InvocationId]`.
+pub fn encode_cancel_invocation_with_headers(
+    invocation_id: str,
+    headers: Map<str, str>,
+) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    let w = msgpack.Writer.with_capacity(invocation_id.len() + 16)
+    w.write_array_len(3)
+    w.write_uint64(5)
+    write_headers(mut w, headers)?
+    write_str_checked(mut w, invocation_id)?
+    let payload = w.finish()
+    frame_message(payload.view_of())?
+}
+
+/// Encodes and frames a MessagePack `Ack` (`8`) or `Sequence` (`9`) control frame (`[type, seq]`).
+pub fn encode_msgpack_control(
+    mt: bsignalr_protocol.MessageType,
+    sequence_id: u64,
+) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    let _ = bsignalr_protocol.validate_sequence_id(sequence_id)?
+    if mt != .Ack && mt != .Sequence {
+        fail bsignalr_protocol.protocol_err("only Ack and Sequence are stateful control messages")
+    }
+    let w = msgpack.Writer.with_capacity(12)
+    w.write_array_len(2)
+    w.write_uint64(bsignalr_protocol.message_type_code(mt).to_u64())
+    w.write_uint64(sequence_id)
+    let payload = w.finish()
+    frame_message(payload.view_of())?
+}
+
+/// Decodes an unframed MessagePack `Ack` or `Sequence` (`[type, sequenceId]`) into its sequence ID.
+pub fn decode_msgpack_control(
+    payload: [u8],
+    expected: bsignalr_protocol.MessageType,
+) -> u64 fails { bsignalr_protocol.ProtocolError } {
+    let r = MsgPackReader.new(payload)
+    let len = r.array_len()?
+    if len != 2 {
+        fail bsignalr_protocol.protocol_err("Ack and Sequence MessagePack arrays must contain two items")
+    }
+    let code = r.uint()?
+    if code != bsignalr_protocol.message_type_code(expected).to_u64() {
+        fail bsignalr_protocol.protocol_err("expected a $expected control message")
+    }
+    r.uint()?
+}
+
+/// Encodes a `HubMessage` into a varint-length-prefixed MessagePack frame (never emits `0x1E`).
+pub fn encode_hub_message(
+    msg: bsignalr_protocol.HubMessage,
+) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    match msg {
+        .Invocation { headers, invocation_id, target, arguments, stream_ids } => {
+            if arguments.len() > std.u32.MAX.to_u64() || stream_ids.len() > std.u32.MAX.to_u64() {
+                fail bsignalr_protocol.serialization_err("too many MessagePack items")
+            }
+            let w = msgpack.Writer.with_capacity(target.len() + 32)
+            w.write_array_len(6)
+            w.write_uint64(1)
+            write_headers(mut w, headers)?
+            match invocation_id {
+                .Some(id) => write_str_checked(mut w, id)?
+                .None => w.write_nil()
+            }
+            write_str_checked(mut w, target)?
+            w.write_array_len(arguments.len().to_u32())
+            for i in 0..arguments.len() {
+                match arguments[i] {
+                    .MessagePack { bytes } => w.write_raw_bytes(bytes.view_of())
+                    .Json { .. } => fail bsignalr_protocol.serialization_err("cannot encode JSON payload as MessagePack")
+                }
+            }
+            w.write_array_len(stream_ids.len().to_u32())
+            for i in 0..stream_ids.len() {
+                write_str_checked(mut w, stream_ids[i].clone())?
+            }
+            let payload = w.finish()
+            frame_message(payload.view_of())?
+        }
+        .StreamItem { headers, invocation_id, item } => {
+            match item {
+                .MessagePack { bytes } => encode_stream_item_raw_with_headers(invocation_id, bytes.view_of(), headers)?
+                .Json { .. } => fail bsignalr_protocol.serialization_err("cannot encode JSON payload as MessagePack")
+            }
+        }
+        .Completion { headers, invocation_id, outcome } => {
+            match outcome {
+                .Void => encode_completion_void_with_headers(invocation_id, headers)?
+                .Value { value } => {
+                    match value {
+                        .MessagePack { bytes } => encode_completion_raw_with_headers(invocation_id, bytes.view_of(), headers)?
+                        .Json { .. } => fail bsignalr_protocol.serialization_err("cannot encode JSON payload as MessagePack")
+                    }
+                }
+                .Error { message } => encode_completion_error_with_headers(invocation_id, message, headers)?
+            }
+        }
+        .StreamInvocation { headers, invocation_id, target, arguments, stream_ids } => {
+            if arguments.len() > std.u32.MAX.to_u64() || stream_ids.len() > std.u32.MAX.to_u64() {
+                fail bsignalr_protocol.serialization_err("too many MessagePack items")
+            }
+            let w = msgpack.Writer.with_capacity(target.len() + 32)
+            w.write_array_len(6)
+            w.write_uint64(4)
+            write_headers(mut w, headers)?
+            write_str_checked(mut w, invocation_id)?
+            write_str_checked(mut w, target)?
+            w.write_array_len(arguments.len().to_u32())
+            for i in 0..arguments.len() {
+                match arguments[i] {
+                    .MessagePack { bytes } => w.write_raw_bytes(bytes.view_of())
+                    .Json { .. } => fail bsignalr_protocol.serialization_err("cannot encode JSON payload as MessagePack")
+                }
+            }
+            w.write_array_len(stream_ids.len().to_u32())
+            for i in 0..stream_ids.len() {
+                write_str_checked(mut w, stream_ids[i].clone())?
+            }
+            let payload = w.finish()
+            frame_message(payload.view_of())?
+        }
+        .CancelInvocation { headers, invocation_id } => {
+            encode_cancel_invocation_with_headers(invocation_id, headers)?
+        }
+        .Ping => frame_message([0x91, 0x06])?
+        .Close { error, allow_reconnect } => {
+            let allow: bool = allow_reconnect ?? false
+            encode_close_frame(error, allow)?
+        }
+        .Ack { sequence_id } => {
+            if sequence_id <= 0 {
+                fail bsignalr_protocol.protocol_err("SignalR stateful sequence ids start at 1")
+            }
+            encode_msgpack_control(.Ack, sequence_id.to_u64())?
+        }
+        .Sequence { sequence_id } => {
+            if sequence_id <= 0 {
+                fail bsignalr_protocol.protocol_err("SignalR stateful sequence ids start at 1")
+            }
+            encode_msgpack_control(.Sequence, sequence_id.to_u64())?
+        }
+    }
+}
+
+/// Decodes all complete varint-framed MessagePack hub messages from `buf`, leaving incomplete
+/// trailing bytes in `buf` and silently ignoring unknown message types.
+pub fn decode_frames(
+    mut buf: std.bytes.Bytes,
+) -> Vec<bsignalr_protocol.HubMessage> fails { bsignalr_protocol.ProtocolError } {
+    let out: Vec<bsignalr_protocol.HubMessage> = []
+    let bytes = buf.view_of()
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let .Some(span) = bsignalr_protocol.try_parse_binary_at(bytes, pos)? else {
+            break
+        }
+        if decode_messagepack_hub_message(bytes[span.start..span.end])? is .Some(msg) {
+            out.push(move msg)
+        }
+        pos = span.next
+    }
+    let rest = bsignalr_protocol.copy_range(bytes, pos, bytes.len())
+    let next_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rest.len())
+    next_buf.push_bytes(rest.view_of())
+    buf = move next_buf
+    out
+}
+
+/// Decodes raw MessagePack payload bytes into a `msgpack.Value` using `pkg/msgpack`.
+pub fn decode_value(bytes: [u8]) -> msgpack.Value fails { bsignalr_protocol.ProtocolError } {
+    let r = try {
+        msgpack.Reader.new(bytes)?
+    } catch {
+        e => fail decoding_err(e)
+    }
+    let v = try {
+        r.read_value()?
+    } catch {
+        e => fail decoding_err(e)
+    }
+    try {
+        r.expect_end()?
+    } catch {
+        e => fail decoding_err(e)
+    }
+    v
+}
+
+/// Encodes a `msgpack.Value` into raw MessagePack bytes using `pkg/msgpack`.
+pub fn encode_value(v: msgpack.Value) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    try {
+        msgpack.encode_value(v)?
+    } catch {
+        e => fail encoding_err(e)
+    }
+}
+
+/// Wraps a `msgpack.Value` as a `bsignalr_protocol.Payload.MessagePack`.
+pub fn value_to_payload(v: msgpack.Value) -> bsignalr_protocol.Payload fails { bsignalr_protocol.ProtocolError } {
+    .MessagePack { bytes: encode_value(v)? }
+}
+
+/// Converts a `str` from PascalCase to camelCase (lowercasing only the first ASCII letter).
+pub fn to_camel_case(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let first_b: u8 = s.byte(0)
+    if first_b >= 0x41 && first_b <= 0x5a {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+        out.push_byte(first_b + 32)
+        if s.len() > 1 {
+            out.push_str(s[1..s.len()])
+        }
+        return out.to_str() ?? s.clone()
+    }
+    s.clone()
+}
+
+/// Recursively converts string map keys in a `msgpack.Value` from PascalCase to camelCase.
+pub fn normalize_keys_to_camel(v: msgpack.Value) -> msgpack.Value {
+    match v {
+        .Map(entries) => {
+            let out: Vec<msgpack.Entry> = Vec.with_capacity(entries.len())
+            for i in 0..entries.len() {
+                let entry_k = entries[i].key.clone()
+                let mapped_k: msgpack.Value = match entry_k {
+                    .Str(s) => .Str(to_camel_case(s))
+                    other => other.clone()
+                }
+                let mapped_v = normalize_keys_to_camel(entries[i].value.clone())
+                out.push(msgpack.Entry { key: mapped_k, value: mapped_v })
+            }
+            .Map(move out)
+        }
+        .Array(items) => {
+            let out: Vec<msgpack.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(normalize_keys_to_camel(items[i].clone()))
+            }
+            .Array(move out)
+        }
+        other => other.clone()
+    }
+}
+
+/// MessagePack `HubProtocol` implementation using `pkg/msgpack` and 5-byte max LEB128 framing.
+pub layer MessagePackHubProtocol: bsignalr_protocol.HubProtocol {
+    fn kind() -> bsignalr_protocol.HubProtocolKind {
+        .MessagePack
+    }
+    fn transfer_format() -> bsignalr_protocol.TransferFormat {
+        .Binary
+    }
+    fn encode(msg: bsignalr_protocol.HubMessage) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+        encode_hub_message(msg)?
+    }
+    fn decode_frames(mut buf: std.bytes.Bytes) -> Vec<bsignalr_protocol.HubMessage> fails { bsignalr_protocol.ProtocolError } {
+        decode_frames(mut buf)?
+    }
+}
