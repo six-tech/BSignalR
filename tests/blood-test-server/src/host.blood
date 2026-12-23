@@ -674,6 +674,8 @@ priv fn perf_send_mp_framed(
     }
 }
 
+priv const PERF_STREAM_BATCH_TARGET: u64 = 16_384u64
+
 priv fn emit_perf_stream_fast(
     kind: bsignalr_protocol.HubProtocolKind,
     mut ws: bsignalr_server_http.WsServer,
@@ -697,22 +699,24 @@ priv fn emit_perf_stream_fast(
             suffix.push_str("}}\x1e")
             let pview = prefix.view_of()
             let sview = suffix.view_of()
+            let batch = std.bytes.Bytes.with_capacity(PERF_STREAM_BATCH_TARGET + 256u64)
             let seq: i64 = 1i64
             while seq <= n {
-                scratch.clear()
-                scratch.push_bytes(pview)
-                scratch.push_i64(seq)
-                scratch.push_bytes(sview)
-                if (try ws.send_text_bytes(scratch.view_of())) is .Err(_) {
-                    return
+                batch.push_bytes(pview)
+                batch.push_i64(seq)
+                batch.push_bytes(sview)
+                if batch.len() >= PERF_STREAM_BATCH_TARGET {
+                    if (try ws.send_text_bytes(batch.view_of())) is .Err(_) {
+                        return
+                    }
+                    batch.clear()
                 }
                 seq += 1i64
             }
-            scratch.clear()
-            scratch.push_str("{\"type\":3,\"invocationId\":")
-            std.json.push_str(mut scratch, inv_id)
-            scratch.push_str("}\x1e")
-            if (try ws.send_text_bytes(scratch.view_of())) is .Err(_) { () }
+            batch.push_str("{\"type\":3,\"invocationId\":")
+            std.json.push_str(mut batch, inv_id)
+            batch.push_str("}\x1e")
+            if (try ws.send_text_bytes(batch.view_of())) is .Err(_) { () }
         }
         .MessagePack => {
             // [2, {}, inv_id, {"sequence": <seq>, "data": <data>}]
@@ -730,14 +734,21 @@ priv fn emit_perf_stream_fast(
 
             let pview = mp_prefix.view_of()
             let sview = mp_suffix.view_of()
+            let batch = std.bytes.Bytes.with_capacity(PERF_STREAM_BATCH_TARGET + 256u64)
             let seq: i64 = 1i64
             while seq <= n {
                 mp_body.clear()
                 mp_body.push_bytes(pview)
                 push_mp_uint(mut mp_body, seq.to_u64())
                 mp_body.push_bytes(sview)
-                if !perf_send_mp_framed(mut ws, mut scratch, mp_body.view_of()) {
-                    return
+                let body_view = mp_body.view_of()
+                bsignalr_protocol.write_length_prefix_bytes(body_view.len(), mut batch)
+                batch.push_bytes(body_view)
+                if batch.len() >= PERF_STREAM_BATCH_TARGET {
+                    if (try ws.send_binary(batch.view_of())) is .Err(_) {
+                        return
+                    }
+                    batch.clear()
                 }
                 seq += 1i64
             }
@@ -748,9 +759,13 @@ priv fn emit_perf_stream_fast(
             mp_body.push_byte(0x80u8)
             push_mp_str(mut mp_body, inv_id)
             mp_body.push_byte(0x02u8)
-            let _ = perf_send_mp_framed(mut ws, mut scratch, mp_body.view_of())
+            let done_view = mp_body.view_of()
+            bsignalr_protocol.write_length_prefix_bytes(done_view.len(), mut batch)
+            batch.push_bytes(done_view)
+            if (try ws.send_binary(batch.view_of())) is .Err(_) { () }
         }
     }
+    scratch.clear()
 }
 
 priv fn emit_perf_stream_direct(
