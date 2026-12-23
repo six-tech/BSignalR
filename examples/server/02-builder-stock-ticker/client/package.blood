@@ -1,7 +1,7 @@
 /// BSignalR example client 02: dual JSON + MessagePack stock ticker client dashboard.
 Package {
     name: "ex_server_02_client"
-    version: "1.2.2"
+    version: "1.2.3"
     entry: "ex_server_02_client.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

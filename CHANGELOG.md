@@ -2,6 +2,36 @@
 
 All notable changes to `BSignalR` are documented in this file.
 
+## [1.2.3](https://github.com/six-tech/BSignalR/compare/v1.2.2...v1.2.3) - 2026-12-23
+
+### Other
+
+- *(ws)* 64KB recv_upto, skip redundant WouldBlock recv, lazy IoSlot watch flags
+- *(server)* add send_text_bytes and lock-free worker-local PerfWsState
+
+## [1.2.3](https://github.com/six-tech/BSignalR/compare/v1.2.2...v1.2.3) - 2026-12-23
+
+## [1.2.3](https://github.com/six-tech/BSignalR/compare/v1.2.2...v1.2.3) - 2026-12-23
+
+## [1.2.3](https://github.com/six-tech/BSignalR/compare/v1.2.2...v1.2.3) - 2026-12-23
+
+### Other
+
+- *(client)* direct WsWritePipe frame encode and zero-alloc stream consumer
+- *(client)* zero-spin 1-syscall blocking recv_upto fast path on timeout=0
+- *(client)* single-inflight InvocationRegistry fast slot and zero-clone invoke path
+- *(ws)* 64KB recv_upto, skip redundant WouldBlock recv, lazy IoSlot watch flags
+
+## [1.2.3](https://github.com/six-tech/BSignalR/compare/v1.2.2...v1.2.3) - 2026-12-23
+
+## [1.2.3](https://github.com/six-tech/BSignalR/compare/v1.2.2...v1.2.3) - 2026-12-23
+
+## [1.2.3](https://github.com/six-tech/BSignalR/compare/v1.2.2...v1.2.3) - 2026-12-23
+
+### Other
+
+- *(protocol)* zero-copy JSON decode bitmask, SIMD memchr, and memcpy helpers
+
 ## [1.2.2] - 2026-12-23
 
 - **Cloudflare Workers & Durable Objects (`pkg/bsignalr_cloudflare`):** ported pure `caps: []` 12-module Cloudflare adapter (WebSocket hibernation, edge JSON ping auto-response, zero-alloc MsgPack ping fast-path, HMAC-SHA256 stateless `/negotiate`, multiplexed alarms, multi-shard coordinator; 41/41 tests incl. 23-spec scaleout).
