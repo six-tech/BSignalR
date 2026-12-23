@@ -1,0 +1,1362 @@
+namespace bsignalr_gen
+
+// Closed validation diagnostic enum and semantic validator mirroring upstream
+// `dxn-signalr-macros` compile-time rules for `@hub`, `@hub_method`,
+// `@authorize`, `@allow_anonymous`, and `@hub_client` annotations.
+
+/// Closed set of codegen validation diagnostics emitted by `bsignalr_gen`.
+@derive(Eq, Show)
+pub enum CodegenDiagnostic {
+    /// `@hub` placed on a generic struct or `impl<T>` block.
+    GenericHubBlock { hub_name: str }
+    /// Public instance hub method declares generic type parameters.
+    GenericHubMethod { hub_name: str, method_name: str }
+    /// Two hub methods collide case-insensitively on the wire method name.
+    DuplicateWireMethod {
+        hub_name: str
+        method_name: str
+        wire_name: str
+        first_method: str
+    }
+    /// `@hub_client` placed on a generic `service` or `trait`.
+    GenericClientBlock { client_name: str }
+    /// Typed client method declares generic type parameters.
+    GenericClientMethod { client_name: str, method_name: str }
+    /// Two typed client methods collide case-insensitively on the wire method name.
+    DuplicateClientWireMethod {
+        client_name: str
+        method_name: str
+        wire_name: str
+        first_method: str
+    }
+    /// Malformed `/// @hub` annotation.
+    InvalidHubAttr { location: str, message: str }
+    /// Malformed `/// @hub_method` annotation.
+    InvalidHubMethodAttr { location: str, message: str }
+    /// Malformed `/// @authorize` annotation.
+    InvalidAuthorizeAttr { location: str, message: str }
+    /// Malformed `/// @allow_anonymous` annotation.
+    InvalidAllowAnonymousAttr { location: str, message: str }
+    /// Malformed `/// @hub_client` annotation.
+    InvalidHubClientAttr { location: str, message: str }
+    /// Malformed doc-tag syntax or JSON map payload.
+    InvalidTagSyntax { location: str, message: str }
+    /// Hub method attribute placed on a non-public or static function.
+    NonInstanceMethodTag { hub_name: str, method_name: str, tag_name: str }
+    /// Invalid or unsupported special injected parameter type or position.
+    InvalidSpecialParam {
+        owner_name: str
+        method_name: str
+        param_name: str
+        param_ty: str
+        message: str
+    }
+    /// Invalid or unsupported return type (e.g. nested `ServerStream`, stream on client).
+    InvalidReturnType {
+        owner_name: str
+        method_name: str
+        return_ty: str
+        message: str
+    }
+    /// Server-only auth annotation placed on a `@hub_client` method.
+    ClientMethodAuthTag { client_name: str, method_name: str, tag_name: str }
+    /// More than one `CancelToken` / `CancellationToken` parameter on one method.
+    DuplicateCancelToken { owner_name: str, method_name: str, param_name: str }
+    /// Duplicate `@hub` or `@hub_client` annotation on the same declaration.
+    DuplicateContainerTag { owner_name: str, tag_name: str }
+}
+
+/// Returns the stable snake_case rule identifier for a diagnostic.
+pub fn CodegenDiagnostic.rule_id(d: CodegenDiagnostic) -> str {
+    match d {
+        .GenericHubBlock { .. } => "generic_hub_block"
+        .GenericHubMethod { .. } => "generic_hub_method"
+        .DuplicateWireMethod { .. } => "duplicate_wire_method"
+        .GenericClientBlock { .. } => "generic_client_block"
+        .GenericClientMethod { .. } => "generic_client_method"
+        .DuplicateClientWireMethod { .. } => "duplicate_client_wire_method"
+        .InvalidHubAttr { .. } => "invalid_hub_attr"
+        .InvalidHubMethodAttr { .. } => "invalid_hub_method_attr"
+        .InvalidAuthorizeAttr { .. } => "invalid_authorize_attr"
+        .InvalidAllowAnonymousAttr { .. } => "invalid_allow_anonymous_attr"
+        .InvalidHubClientAttr { .. } => "invalid_hub_client_attr"
+        .InvalidTagSyntax { .. } => "invalid_tag_syntax"
+        .NonInstanceMethodTag { .. } => "non_instance_method_tag"
+        .InvalidSpecialParam { .. } => "invalid_special_param"
+        .InvalidReturnType { .. } => "invalid_return_type"
+        .ClientMethodAuthTag { .. } => "client_method_auth_tag"
+        .DuplicateCancelToken { .. } => "duplicate_cancel_token"
+        .DuplicateContainerTag { .. } => "duplicate_container_tag"
+    }
+}
+
+/// Formats a `CodegenDiagnostic` into a human-readable message matching upstream diagnostics.
+pub fn CodegenDiagnostic.to_str(d: CodegenDiagnostic) -> str {
+    match d {
+        .GenericHubBlock { hub_name } => "Generic hub '$hub_name' is not supported."
+        .GenericHubMethod { .. } => "Generic hub methods are not supported."
+        .DuplicateWireMethod { wire_name, .. } => {
+            "Duplicate definitions of '$wire_name'. Overloading is not supported."
+        }
+        .GenericClientBlock { client_name } => "Generic hub_client '$client_name' is not supported."
+        .GenericClientMethod { .. } => "Generic hub client methods are not supported."
+        .DuplicateClientWireMethod { wire_name, .. } => {
+            "Duplicate definitions of '$wire_name'. Overloading is not supported."
+        }
+        .InvalidHubAttr { location, message } => "$location: $message"
+        .InvalidHubMethodAttr { location, message } => "$location: $message"
+        .InvalidAuthorizeAttr { location, message } => "$location: $message"
+        .InvalidAllowAnonymousAttr { location, message } => "$location: $message"
+        .InvalidHubClientAttr { location, message } => "$location: $message"
+        .InvalidTagSyntax { location, message } => "$location: $message"
+        .NonInstanceMethodTag { hub_name, method_name, tag_name } => {
+            "`@$tag_name` on '$hub_name.$method_name' requires a public instance method."
+        }
+        .InvalidSpecialParam { owner_name, method_name, param_name, param_ty, message } => {
+            "$owner_name.$method_name($param_name: $param_ty): $message"
+        }
+        .InvalidReturnType { owner_name, method_name, return_ty, message } => {
+            "$owner_name.$method_name -> $return_ty: $message"
+        }
+        .ClientMethodAuthTag { client_name, method_name, tag_name } => {
+            "`@$tag_name` is only supported on hub methods, not client method '$client_name.$method_name'."
+        }
+        .DuplicateCancelToken { owner_name, method_name, param_name } => {
+            "$owner_name.$method_name: duplicate cancellation token parameter '$param_name'."
+        }
+        .DuplicateContainerTag { owner_name, tag_name } => {
+            "$owner_name: duplicate `@$tag_name` annotation."
+        }
+    }
+}
+
+/// Value of an argument inside a doc-tag annotation.
+@derive(Eq, Show)
+pub enum TagArgValue {
+    /// Bare flag identifier without value.
+    Flag
+    /// String literal value (positional or named).
+    Str { value: str }
+}
+
+/// One argument entry inside a `/// @name(...)` annotation.
+@derive(Eq, Show)
+pub struct TagArg {
+    pub key: str
+    pub is_positional: bool
+    pub value: TagArgValue
+}
+
+/// One parsed `/// @name` or `/// @name(...)` annotation from a doc comment.
+@derive(Eq, Show)
+pub struct Tag {
+    pub name: str
+    pub has_parens: bool
+    pub args: Vec<TagArg>
+}
+
+/// Structural kind of a scanned container declaration.
+@derive(Copy, Eq, Show)
+pub enum ContainerKind {
+    Struct
+    Impl
+    Service
+    Trait
+}
+
+/// One parsed parameter on a hub or client method.
+@derive(Eq, Show)
+pub struct ParamSpec {
+    pub name: str
+    pub ty: str
+    pub is_receiver: bool
+    pub is_ref: bool
+    pub is_mut: bool
+}
+
+/// One parsed container declaration (`struct`, `impl`, `service`, or `trait`).
+@derive(Eq)
+pub struct ContainerSpec {
+    pub name: str
+    pub namespace_name: str
+    pub file: str
+    pub kind: ContainerKind
+    pub type_params: Vec<str>
+    pub is_pub: bool
+    pub has_fields: bool
+    pub docs: Vec<str>
+    pub raw_tags: Vec<Tag>
+}
+
+/// One parsed function/method declaration (top-level companion, `impl`, `service`, or `trait`).
+@derive(Eq)
+pub struct MethodSpec {
+    pub name: str
+    pub owner_name: str
+    pub namespace_name: str
+    pub file: str
+    pub is_pub: bool
+    pub is_async: bool
+    pub is_interface_method: bool
+    pub type_params: Vec<str>
+    pub params: Vec<ParamSpec>
+    pub return_ty: str
+    pub fails_ty: str
+    pub needs_ty: str
+    pub docs: Vec<str>
+    pub raw_tags: Vec<Tag>
+}
+
+/// Authorization metadata attached to a hub method, preserved in declaration order.
+@derive(Eq, Show)
+pub enum AuthMeta {
+    /// `/// @authorize` (requires the default authorization policy).
+    DefaultAuthorize
+    /// `/// @authorize("PolicyName")` (requires a named authorization policy).
+    NamedPolicy { policy: str }
+    /// `/// @allow_anonymous` (allows anonymous access).
+    AllowAnonymous
+}
+
+/// Classified kind of a method parameter.
+@derive(Eq, Show)
+pub enum ParamKind {
+    /// Receiver parameter (`me: MyHub`, `&self`, etc.).
+    Receiver
+    /// `CancelToken` / `CancellationToken` injected from connection lifetime.
+    CancelToken { is_ref: bool }
+    /// `HubCallerContext` injected from invocation context.
+    HubCallerContext { is_ref: bool }
+    /// `HubMethodContext` injected from invocation context.
+    HubMethodContext { is_ref: bool }
+    /// `HubCallerClients` injected from invocation context.
+    HubCallerClients
+    /// `GroupManager` injected from invocation context.
+    GroupManager
+    /// `ClientStreamReceiver<T>` / `ClientStreamReceiver` upload stream parameter.
+    ClientStreamReceiver { stream_index: u64, item_ty: str }
+    /// Wire-serialized argument decoded at positional index `wire_index`.
+    WireArg {
+        wire_index: u64
+        ty: str
+        is_str_slice: bool
+        is_bytes: bool
+    }
+}
+
+/// Validated parameter ready for code emission.
+@derive(Eq, Show)
+pub struct ValidatedParam {
+    pub name: str
+    pub raw_ty: str
+    pub kind: ParamKind
+}
+
+/// Classified return shape of a hub or client method.
+@derive(Eq, Show)
+pub enum ReturnKind {
+    /// Returns nothing (`()` / unit).
+    Unit
+    /// Returns a serialized value of type `ty`.
+    Value { ty: str }
+    /// Returns a server-to-client stream (`ServerStream` or `ServerStream<T>`).
+    ServerStream { item_ty: str }
+}
+
+/// Validated hub method ready for descriptor emission.
+@derive(Eq)
+pub struct ValidatedHubMethod {
+    pub blood_name: str
+    pub wire_name: str
+    pub is_async: bool
+    pub is_fallible: bool
+    pub params: Vec<ValidatedParam>
+    pub wire_arg_count: u64
+    pub upload_stream_count: u64
+    pub return_kind: ReturnKind
+    pub auth: Vec<AuthMeta>
+    pub docs: str
+}
+
+/// Validated hub declaration ready for `*_gen.blood` emission.
+@derive(Eq)
+pub struct ValidatedHub {
+    pub name: str
+    pub wire_hub_name: str
+    pub namespace_name: str
+    pub file: str
+    pub is_pub: bool
+    pub has_fields: bool
+    pub methods: Vec<ValidatedHubMethod>
+    pub docs: str
+}
+
+/// Validated typed client method ready for proxy + callback dispatcher emission.
+@derive(Eq)
+pub struct ValidatedClientMethod {
+    pub blood_name: str
+    pub wire_name: str
+    pub is_async: bool
+    pub is_fallible: bool
+    pub params: Vec<ValidatedParam>
+    pub wire_arg_count: u64
+    pub has_cancel: bool
+    pub cancel_is_ref: bool
+    pub return_kind: ReturnKind
+    pub docs: str
+}
+
+/// Validated `/// @hub_client` declaration ready for proxy + callback dispatcher emission.
+@derive(Eq)
+pub struct ValidatedClient {
+    pub name: str
+    pub wire_client_name: str
+    pub namespace_name: str
+    pub file: str
+    pub is_pub: bool
+    pub is_service: bool
+    pub methods: Vec<ValidatedClientMethod>
+    pub docs: str
+}
+
+/// Complete validated bundle ready for hub and client code emission.
+@derive(Eq)
+pub struct ValidatedBundle {
+    pub hubs: Vec<ValidatedHub>
+    pub clients: Vec<ValidatedClient>
+}
+
+/// Returns a deep copy of a `TagArg`.
+pub fn TagArg.duplicate(a: TagArg) -> TagArg {
+    let v: TagArgValue = match a.value {
+        .Flag => .Flag
+        .Str { value } => .Str { value: value.clone() }
+    }
+    TagArg { key: a.key.clone(), is_positional: a.is_positional, value: move v }
+}
+
+/// Returns a deep copy of a `Tag`.
+pub fn Tag.duplicate(t: Tag) -> Tag {
+    let args: Vec<TagArg> = []
+    for a in t.args {
+        args.push(a.duplicate())
+    }
+    Tag { name: t.name.clone(), has_parens: t.has_parens, args: move args }
+}
+
+/// Returns a deep copy of a `ParamSpec`.
+pub fn ParamSpec.duplicate(p: ParamSpec) -> ParamSpec {
+    ParamSpec {
+        name: p.name.clone(),
+        ty: p.ty.clone(),
+        is_receiver: p.is_receiver,
+        is_ref: p.is_ref,
+        is_mut: p.is_mut,
+    }
+}
+
+priv fn dup_strs(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs {
+        out.push(x.clone())
+    }
+    move out
+}
+
+priv fn dup_tags(xs: [Tag]) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    for x in xs {
+        out.push(x.duplicate())
+    }
+    move out
+}
+
+priv fn dup_params(xs: [ParamSpec]) -> Vec<ParamSpec> {
+    let out: Vec<ParamSpec> = []
+    for x in xs {
+        out.push(x.duplicate())
+    }
+    move out
+}
+
+/// Returns `true` when `tags` contains a tag with the given name.
+pub fn has_tag(tags: [Tag], name: str) -> bool {
+    for t in tags {
+        if t.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_doc_lines(lines: [str]) -> str {
+    let copy: Vec<str> = []
+    for line in lines {
+        copy.push(line.clone())
+    }
+    std.text.join(copy, "\n")
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_blank(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if !is_ws_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_leading_colons(s: str) -> str {
+    let t = s.trim()
+    std.text.strip_prefix(t, "::") catch {
+        std.NotFound { .. } => t
+    }
+}
+
+priv fn strip_outer_parens(s: str) -> str {
+    let cur = s.trim()
+    loop {
+        if cur.len() < 2 || cur.byte(0) != '(' || cur.byte(cur.len() - 1) != ')' {
+            break
+        }
+        let depth: i64 = 0
+        let has_top_comma = false
+        let wraps_all = for i in 0u64..cur.len() {
+            let b = cur.byte(i)
+            if b == '(' {
+                depth += 1
+            } else if b == ')' {
+                depth -= 1
+                if depth == 0 && i + 1 < cur.len() {
+                    break false
+                }
+            } else if b == ',' && depth == 1 {
+                has_top_comma = true
+            }
+        } else {
+            true
+        }
+        if !wraps_all || depth != 0 || has_top_comma {
+            break
+        }
+        cur = cur[1..cur.len() - 1].trim()
+    }
+    cur
+}
+
+/// Strips leading reference/borrow/lifetime/mode qualifiers (`&`, `&'a`, `&mut`, `view`, `mut`, `move`).
+pub fn strip_type_qualifiers(raw_ty: str) -> (str, bool, bool) {
+    let cur = raw_ty.trim()
+    let is_ref = false
+    let is_mut = false
+    loop {
+        if cur.starts_with("&mut ") {
+            is_ref = true
+            is_mut = true
+            cur = cur[5..].trim()
+        } else if cur.starts_with("&'") {
+            is_ref = true
+            let i: u64 = 2
+            while i < cur.len() && !is_ws_byte(cur.byte(i)) {
+                i += 1
+            }
+            cur = cur[i..].trim()
+            if cur.starts_with("mut ") {
+                is_mut = true
+                cur = cur[4..].trim()
+            }
+        } else if cur.starts_with("&") {
+            is_ref = true
+            cur = cur[1..].trim()
+        } else if cur.starts_with("view ") {
+            is_ref = true
+            cur = cur[5..].trim()
+        } else if cur.starts_with("mut ") {
+            is_mut = true
+            cur = cur[4..].trim()
+        } else if cur.starts_with("move ") {
+            cur = cur[5..].trim()
+        } else {
+            break
+        }
+    }
+    (cur, is_ref, is_mut)
+}
+
+priv fn split_top_level_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let angle: i64 = 0
+    let paren: i64 = 0
+    let bracket: i64 = 0
+    let start: u64 = 0
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == '<' {
+            angle += 1
+        } else if b == '>' && angle > 0 {
+            angle -= 1
+        } else if b == '(' {
+            paren += 1
+        } else if b == ')' && paren > 0 {
+            paren -= 1
+        } else if b == '[' {
+            bracket += 1
+        } else if b == ']' && bracket > 0 {
+            bracket -= 1
+        } else if b == ',' && angle == 0 && paren == 0 && bracket == 0 {
+            let part = s[start..i].trim()
+            out.push(part)
+            start = i + 1
+        }
+    }
+    let tail = s[start..n].trim()
+    if !tail.is_empty() || !out.is_empty() {
+        out.push(tail)
+    }
+    move out
+}
+
+priv fn split_generic_type(s: str) -> Option<(str, str)> {
+    let t = s.trim()
+    let lt = t.find("<") catch { std.NotFound { .. } => return .None }
+    if t.len() == 0 || t.byte(t.len() - 1) != '>' {
+        return .None
+    }
+    let head = t[0..lt].trim()
+    let inner = t[lt + 1..t.len() - 1].trim()
+    .Some((head, inner))
+}
+
+/// Returns the final path segment of a Blood (`.`) or Rust (`::`) type path.
+pub fn last_type_segment(raw_ty: str) -> str {
+    let (base, _, _) = strip_type_qualifiers(raw_ty)
+    let no_gen = match split_generic_type(strip_outer_parens(base)) {
+        .Some((head, _)) => head
+        .None => strip_outer_parens(base)
+    }
+    let norm = strip_leading_colons(no_gen.replace("::", "."))
+    match try { Option.Some(std.text.rsplit_once(norm, ".")?) } catch { std.NotFound { .. } => .None } {
+        .Some(pair) => pair.after.trim()
+        .None => norm.trim()
+    }
+}
+
+priv fn is_unit_type(raw_ty: str) -> bool {
+    let t = strip_outer_parens(raw_ty)
+    t.is_empty() || t == "()"
+}
+
+priv fn is_str_slice_type(raw_ty: str) -> bool {
+    let (base, is_ref, _) = strip_type_qualifiers(raw_ty)
+    let seg = last_type_segment(base)
+    is_ref && seg == "str"
+}
+
+priv fn is_byte_slice_type(raw_ty: str) -> bool {
+    let (base, is_ref, _) = strip_type_qualifiers(raw_ty)
+    let t = strip_outer_parens(base)
+    is_ref && t.starts_with("[") && t.ends_with("]") && t[1..t.len() - 1].trim() == "u8"
+}
+
+priv fn is_arc_dyn_service(raw_ty: str, target_name: str) -> bool {
+    let (base, _, _) = strip_type_qualifiers(raw_ty)
+    let seg = last_type_segment(base)
+    if seg == target_name {
+        return true
+    }
+    if seg == "Arc" {
+        match split_generic_type(base) {
+            .Some((_, inner)) => {
+                let clean = inner.trim()
+                let without_dyn = std.text.strip_prefix(clean, "dyn ") catch {
+                    std.NotFound { .. } => clean
+                }
+                return last_type_segment(without_dyn) == target_name
+            }
+            .None => return false
+        }
+    }
+    false
+}
+
+priv fn is_server_stream_head(raw_ty: str) -> bool {
+    let (base, _, _) = strip_type_qualifiers(raw_ty)
+    last_type_segment(base) == "ServerStream"
+}
+
+priv fn is_option_head(raw_ty: str) -> bool {
+    let (base, _, _) = strip_type_qualifiers(raw_ty)
+    last_type_segment(base) == "Option"
+}
+
+priv fn is_result_head(raw_ty: str) -> bool {
+    let (base, _, _) = strip_type_qualifiers(raw_ty)
+    last_type_segment(base) == "Result"
+}
+
+priv fn is_box_future_head(raw_ty: str) -> bool {
+    let (base, _, _) = strip_type_qualifiers(raw_ty)
+    last_type_segment(base) == "BoxFuture"
+}
+
+priv struct MethodSite {
+    owner_name: str
+    method_name: str
+    param_name: str
+}
+
+priv fn extract_single_generic_arg(
+    raw_ty: str,
+    site: MethodSite,
+    kind_name: str,
+    is_return: bool,
+) -> str fails { CodegenDiagnostic } {
+    let (base, _, _) = strip_type_qualifiers(raw_ty)
+    match split_generic_type(strip_outer_parens(base)) {
+        .None => ""
+        .Some((_, inner)) => {
+            if is_blank(inner) {
+                if is_return {
+                    fail .InvalidReturnType {
+                        owner_name: site.owner_name.clone(),
+                        method_name: site.method_name.clone(),
+                        return_ty: raw_ty.clone(),
+                        message: "$kind_name requires a non-empty type argument.",
+                    }
+                }
+                fail .InvalidSpecialParam {
+                    owner_name: site.owner_name.clone(),
+                    method_name: site.method_name.clone(),
+                    param_name: site.param_name.clone(),
+                    param_ty: raw_ty.clone(),
+                    message: "$kind_name requires a non-empty type argument.",
+                }
+            }
+            let args = split_top_level_commas(inner)
+            if args.len() != 1 || is_blank(args[0]) {
+                if is_return {
+                    fail .InvalidReturnType {
+                        owner_name: site.owner_name.clone(),
+                        method_name: site.method_name.clone(),
+                        return_ty: raw_ty.clone(),
+                        message: "$kind_name accepts at most one type argument.",
+                    }
+                }
+                fail .InvalidSpecialParam {
+                    owner_name: site.owner_name.clone(),
+                    method_name: site.method_name.clone(),
+                    param_name: site.param_name.clone(),
+                    param_ty: raw_ty.clone(),
+                    message: "$kind_name accepts at most one type argument.",
+                }
+            }
+            args[0].clone()
+        }
+    }
+}
+
+priv fn parse_optional_name_tag(
+    tag: Tag,
+    location: str,
+    is_hub: bool,
+) -> Option<str> fails { CodegenDiagnostic } {
+    let label = if is_hub { "hub" } else { "hub_client" }
+    if !tag.has_parens || tag.args.is_empty() {
+        return .None
+    }
+    if tag.args.len() != 1 {
+        if is_hub {
+            fail .InvalidHubAttr {
+                location: location.clone(),
+                message: "`@$label` accepts at most one string name argument.",
+            }
+        }
+        fail .InvalidHubClientAttr {
+            location: location.clone(),
+            message: "`@$label` accepts at most one string name argument.",
+        }
+    }
+    let arg = tag.args[0].duplicate()
+    if !arg.is_positional && arg.key != "name" {
+        if is_hub {
+            fail .InvalidHubAttr {
+                location: location.clone(),
+                message: "unknown `@$label` attribute `${arg.key}`; expected a string name or `name: \"...\"`.",
+            }
+        }
+        fail .InvalidHubClientAttr {
+            location: location.clone(),
+            message: "unknown `@$label` attribute `${arg.key}`; expected a string name or `name: \"...\"`.",
+        }
+    }
+    let .Str { value } = arg.value else {
+        if is_hub {
+            fail .InvalidHubAttr {
+                location: location.clone(),
+                message: "`@$label` requires a non-empty string literal argument.",
+            }
+        }
+        fail .InvalidHubClientAttr {
+            location: location.clone(),
+            message: "`@$label` requires a non-empty string literal argument.",
+        }
+    }
+    if is_blank(value) {
+        if is_hub {
+            fail .InvalidHubAttr {
+                location: location.clone(),
+                message: "`@$label` name cannot be empty.",
+            }
+        }
+        fail .InvalidHubClientAttr {
+            location: location.clone(),
+            message: "`@$label` name cannot be empty.",
+        }
+    }
+    .Some(value)
+}
+
+priv fn parse_hub_method_override(tags: [Tag], location: str) -> Option<str> fails { CodegenDiagnostic } {
+    let chosen: Option<str> = .None
+    for tag in tags {
+        if tag.name != "hub_method" {
+            continue
+        }
+        if chosen.is_some() {
+            fail .InvalidHubMethodAttr {
+                location: location.clone(),
+                message: "duplicate `@hub_method` annotation.",
+            }
+        }
+        if !tag.has_parens || tag.args.len() != 1 {
+            fail .InvalidHubMethodAttr {
+                location: location.clone(),
+                message: "`@hub_method` requires exactly one string argument: `@hub_method(\"CustomName\")`.",
+            }
+        }
+        let arg = tag.args[0].duplicate()
+        if !arg.is_positional && arg.key != "name" {
+            fail .InvalidHubMethodAttr {
+                location: location.clone(),
+                message: "unknown `@hub_method` attribute `${arg.key}`; expected a string literal or `name: \"...\"`.",
+            }
+        }
+        let .Str { value } = arg.value else {
+            fail .InvalidHubMethodAttr {
+                location: location.clone(),
+                message: "`@hub_method` requires a string literal argument.",
+            }
+        }
+        if is_blank(value) {
+            fail .InvalidHubMethodAttr {
+                location: location.clone(),
+                message: "`@hub_method` wire method name cannot be empty.",
+            }
+        }
+        chosen = .Some(value)
+    }
+    chosen
+}
+
+priv fn parse_auth_tags(tags: [Tag], location: str) -> Vec<AuthMeta> fails { CodegenDiagnostic } {
+    let out: Vec<AuthMeta> = []
+    for tag in tags {
+        if tag.name == "authorize" {
+            if !tag.has_parens || tag.args.is_empty() {
+                out.push(.DefaultAuthorize)
+            } else if tag.args.len() != 1 {
+                fail .InvalidAuthorizeAttr {
+                    location: location.clone(),
+                    message: "`@authorize` accepts zero or one policy name string argument.",
+                }
+            } else {
+                let arg = tag.args[0].duplicate()
+                if !arg.is_positional && arg.key != "policy" {
+                    fail .InvalidAuthorizeAttr {
+                        location: location.clone(),
+                        message: "unknown `@authorize` attribute `${arg.key}`; expected a policy string or `policy: \"...\"`.",
+                    }
+                }
+                let .Str { value } = arg.value else {
+                    fail .InvalidAuthorizeAttr {
+                        location: location.clone(),
+                        message: "`@authorize` policy name must be a string literal.",
+                    }
+                }
+                if is_blank(value) {
+                    fail .InvalidAuthorizeAttr {
+                        location: location.clone(),
+                        message: "`@authorize` policy name cannot be empty.",
+                    }
+                }
+                out.push(.NamedPolicy { policy: value })
+            }
+        } else if tag.name == "allow_anonymous" {
+            if tag.has_parens && !tag.args.is_empty() {
+                fail .InvalidAllowAnonymousAttr {
+                    location: location.clone(),
+                    message: "`@allow_anonymous` takes no arguments.",
+                }
+            }
+            out.push(.AllowAnonymous)
+        }
+    }
+    move out
+}
+
+priv fn unwrap_future_and_result(
+    raw_ty: str,
+    owner_name: str,
+    method_name: str,
+) -> (str, bool) fails { CodegenDiagnostic } {
+    let cur = strip_outer_parens(raw_ty)
+    let is_result = false
+    if is_box_future_head(cur) {
+        match split_generic_type(cur) {
+            .Some((_, inner)) => {
+                let args = split_top_level_commas(inner)
+                let picked = if args.len() >= 2 { args[1] } else if args.len() == 1 { args[0] } else { "" }
+                if is_blank(picked) {
+                    fail .InvalidReturnType {
+                        owner_name: owner_name.clone(),
+                        method_name: method_name.clone(),
+                        return_ty: raw_ty.clone(),
+                        message: "BoxFuture requires an output type argument.",
+                    }
+                }
+                cur = strip_outer_parens(picked)
+            }
+            .None => {
+                fail .InvalidReturnType {
+                    owner_name: owner_name.clone(),
+                    method_name: method_name.clone(),
+                    return_ty: raw_ty.clone(),
+                    message: "BoxFuture requires an output type argument.",
+                }
+            }
+        }
+    }
+    if is_result_head(cur) {
+        is_result = true
+        match split_generic_type(cur) {
+            .Some((_, inner)) => {
+                let args = split_top_level_commas(inner)
+                if args.is_empty() || is_blank(args[0]) {
+                    fail .InvalidReturnType {
+                        owner_name: owner_name.clone(),
+                        method_name: method_name.clone(),
+                        return_ty: raw_ty.clone(),
+                        message: "Result requires an Ok type argument.",
+                    }
+                }
+                cur = strip_outer_parens(args[0])
+            }
+            .None => {
+                fail .InvalidReturnType {
+                    owner_name: owner_name.clone(),
+                    method_name: method_name.clone(),
+                    return_ty: raw_ty.clone(),
+                    message: "Result requires an Ok type argument.",
+                }
+            }
+        }
+        if is_result_head(cur) {
+            fail .InvalidReturnType {
+                owner_name: owner_name.clone(),
+                method_name: method_name.clone(),
+                return_ty: raw_ty.clone(),
+                message: "Nested Result return types are not supported.",
+            }
+        }
+    }
+    (cur, is_result)
+}
+
+priv fn classify_return_type(
+    raw_ty: str,
+    fails_ty: str,
+    site: MethodSite,
+    is_client: bool,
+) -> (ReturnKind, bool) fails { CodegenDiagnostic } {
+    let (inner_ty, is_result) = unwrap_future_and_result(raw_ty, site.owner_name, site.method_name)?
+    let is_fallible = is_result || !is_blank(fails_ty)
+    if is_unit_type(inner_ty) {
+        return (.Unit, is_fallible)
+    }
+    if is_server_stream_head(inner_ty) {
+        if is_client {
+            fail .InvalidReturnType {
+                owner_name: site.owner_name.clone(),
+                method_name: site.method_name.clone(),
+                return_ty: raw_ty.clone(),
+                message: "Typed client methods cannot return ServerStream.",
+            }
+        }
+        let item_ty = extract_single_generic_arg(inner_ty, site, "ServerStream", true)?
+        if !item_ty.is_empty() && is_server_stream_head(item_ty) {
+            fail .InvalidReturnType {
+                owner_name: site.owner_name.clone(),
+                method_name: site.method_name.clone(),
+                return_ty: raw_ty.clone(),
+                message: "Nested ServerStream<ServerStream<...>> is not supported.",
+            }
+        }
+        return (.ServerStream { item_ty: item_ty }, is_fallible)
+    }
+    if is_option_head(inner_ty) {
+        match split_generic_type(inner_ty) {
+            .Some((_, opt_inner)) => {
+                if is_server_stream_head(opt_inner) {
+                    fail .InvalidReturnType {
+                        owner_name: site.owner_name.clone(),
+                        method_name: site.method_name.clone(),
+                        return_ty: raw_ty.clone(),
+                        message: "ServerStream cannot be wrapped in Option.",
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    (.Value { ty: inner_ty }, is_fallible)
+}
+
+priv fn is_instance_method(m: MethodSpec, owner_name: str) -> bool {
+    if m.params.is_empty() {
+        return false
+    }
+    let first = m.params[0].duplicate()
+    if first.is_receiver {
+        return true
+    }
+    last_type_segment(first.ty) == owner_name
+}
+
+priv fn is_generated_helper_name(name: str) -> bool {
+    name == "discovered_hub_methods" || name == "build_hub_descriptor"
+}
+
+priv fn validate_hub_method(
+    hub_name: str,
+    m: MethodSpec,
+) -> ValidatedHubMethod fails { CodegenDiagnostic } {
+    if !m.type_params.is_empty() {
+        fail .GenericHubMethod {
+            hub_name: hub_name.clone(),
+            method_name: m.name.clone(),
+        }
+    }
+    let loc = "$hub_name.${m.name}"
+    let wire_name = match parse_hub_method_override(m.raw_tags.view_of(), loc)? {
+        .Some(custom) => custom
+        .None => m.name.clone()
+    }
+    let auth = parse_auth_tags(m.raw_tags.view_of(), loc)?
+    let params: Vec<ValidatedParam> = []
+    let wire_idx: u64 = 0
+    let stream_idx: u64 = 0
+    let saw_cancel = false
+    for i in 0u64..m.params.len() {
+        let p = m.params[i].duplicate()
+        if i == 0 && (p.is_receiver || last_type_segment(p.ty) == hub_name) {
+            params.push(ValidatedParam {
+                name: p.name,
+                raw_ty: p.ty,
+                kind: .Receiver,
+            })
+            continue
+        }
+        let (base_ty, ref_flag, _) = strip_type_qualifiers(p.ty)
+        let is_ref = p.is_ref || ref_flag
+        let seg = last_type_segment(base_ty)
+        if seg == "CancelToken" || seg == "CancellationToken" {
+            if saw_cancel {
+                fail .DuplicateCancelToken {
+                    owner_name: hub_name.clone(),
+                    method_name: m.name.clone(),
+                    param_name: p.name,
+                }
+            }
+            saw_cancel = true
+            params.push(ValidatedParam {
+                name: p.name,
+                raw_ty: p.ty,
+                kind: .CancelToken { is_ref: is_ref },
+            })
+        } else if seg == "HubCallerContext" {
+            params.push(ValidatedParam {
+                name: p.name,
+                raw_ty: p.ty,
+                kind: .HubCallerContext { is_ref: is_ref },
+            })
+        } else if seg == "HubMethodContext" {
+            params.push(ValidatedParam {
+                name: p.name,
+                raw_ty: p.ty,
+                kind: .HubMethodContext { is_ref: is_ref },
+            })
+        } else if is_arc_dyn_service(base_ty, "HubCallerClients") {
+            params.push(ValidatedParam {
+                name: p.name,
+                raw_ty: p.ty,
+                kind: .HubCallerClients,
+            })
+        } else if is_arc_dyn_service(base_ty, "GroupManager") {
+            params.push(ValidatedParam {
+                name: p.name,
+                raw_ty: p.ty,
+                kind: .GroupManager,
+            })
+        } else if seg == "ClientStreamReceiver" {
+            let p_site = MethodSite {
+                owner_name: hub_name.clone(),
+                method_name: m.name.clone(),
+                param_name: p.name.clone(),
+            }
+            let item_ty = extract_single_generic_arg(p.ty, p_site, "ClientStreamReceiver", false)?
+            let cur_stream = stream_idx
+            stream_idx += 1
+            params.push(ValidatedParam {
+                name: p.name,
+                raw_ty: p.ty,
+                kind: .ClientStreamReceiver {
+                    stream_index: cur_stream,
+                    item_ty: item_ty,
+                },
+            })
+        } else {
+            let cur_wire = wire_idx
+            wire_idx += 1
+            params.push(ValidatedParam {
+                name: p.name,
+                raw_ty: p.ty.clone(),
+                kind: .WireArg {
+                    wire_index: cur_wire,
+                    ty: base_ty,
+                    is_str_slice: is_str_slice_type(p.ty),
+                    is_bytes: is_byte_slice_type(p.ty),
+                },
+            })
+        }
+    }
+    let ret_site = MethodSite {
+        owner_name: hub_name.clone(),
+        method_name: m.name.clone(),
+        param_name: "",
+    }
+    let (return_kind, is_fallible) = classify_return_type(m.return_ty, m.fails_ty, ret_site, false)?
+    ValidatedHubMethod {
+        blood_name: m.name.clone(),
+        wire_name: wire_name,
+        is_async: m.is_async,
+        is_fallible: is_fallible,
+        params: move params,
+        wire_arg_count: wire_idx,
+        upload_stream_count: stream_idx,
+        return_kind: move return_kind,
+        auth: move auth,
+        docs: join_doc_lines(m.docs.view_of()),
+    }
+}
+
+priv fn validate_client_method(
+    client_name: str,
+    m: MethodSpec,
+) -> ValidatedClientMethod fails { CodegenDiagnostic } {
+    if !m.type_params.is_empty() {
+        fail .GenericClientMethod {
+            client_name: client_name.clone(),
+            method_name: m.name.clone(),
+        }
+    }
+    for tag in m.raw_tags {
+        if tag.name == "authorize" || tag.name == "allow_anonymous" {
+            fail .ClientMethodAuthTag {
+                client_name: client_name.clone(),
+                method_name: m.name.clone(),
+                tag_name: tag.name.clone(),
+            }
+        }
+    }
+    let loc = "$client_name.${m.name}"
+    let wire_name = match parse_hub_method_override(m.raw_tags.view_of(), loc)? {
+        .Some(custom) => custom
+        .None => m.name.clone()
+    }
+    let params: Vec<ValidatedParam> = []
+    let wire_idx: u64 = 0
+    let has_cancel = false
+    let cancel_is_ref = false
+    for i in 0u64..m.params.len() {
+        let p = m.params[i].duplicate()
+        if i == 0 && p.is_receiver {
+            params.push(ValidatedParam {
+                name: p.name,
+                raw_ty: p.ty,
+                kind: .Receiver,
+            })
+            continue
+        }
+        let (base_ty, ref_flag, _) = strip_type_qualifiers(p.ty)
+        let is_ref = p.is_ref || ref_flag
+        let seg = last_type_segment(base_ty)
+        if seg == "CancelToken" || seg == "CancellationToken" {
+            if has_cancel {
+                fail .DuplicateCancelToken {
+                    owner_name: client_name.clone(),
+                    method_name: m.name.clone(),
+                    param_name: p.name,
+                }
+            }
+            has_cancel = true
+            cancel_is_ref = is_ref
+            params.push(ValidatedParam {
+                name: p.name,
+                raw_ty: p.ty,
+                kind: .CancelToken { is_ref: is_ref },
+            })
+        } else if seg == "HubCallerContext"
+            || seg == "HubMethodContext"
+            || seg == "ClientStreamReceiver"
+            || is_arc_dyn_service(base_ty, "HubCallerClients")
+            || is_arc_dyn_service(base_ty, "GroupManager")
+        {
+            fail .InvalidSpecialParam {
+                owner_name: client_name.clone(),
+                method_name: m.name.clone(),
+                param_name: p.name,
+                param_ty: p.ty,
+                message: "Server-only parameter type '$seg' is not allowed on a `@hub_client` method.",
+            }
+        } else {
+            let cur_wire = wire_idx
+            wire_idx += 1
+            params.push(ValidatedParam {
+                name: p.name,
+                raw_ty: p.ty.clone(),
+                kind: .WireArg {
+                    wire_index: cur_wire,
+                    ty: base_ty,
+                    is_str_slice: is_str_slice_type(p.ty),
+                    is_bytes: is_byte_slice_type(p.ty),
+                },
+            })
+        }
+    }
+    let ret_site = MethodSite {
+        owner_name: client_name.clone(),
+        method_name: m.name.clone(),
+        param_name: "",
+    }
+    let (return_kind, is_fallible) = classify_return_type(m.return_ty, m.fails_ty, ret_site, true)?
+    ValidatedClientMethod {
+        blood_name: m.name.clone(),
+        wire_name: wire_name,
+        is_async: m.is_async,
+        is_fallible: is_fallible,
+        params: move params,
+        wire_arg_count: wire_idx,
+        has_cancel: has_cancel,
+        cancel_is_ref: cancel_is_ref,
+        return_kind: move return_kind,
+        docs: join_doc_lines(m.docs.view_of()),
+    }
+}
+
+priv fn find_method_tag_name(tags: [Tag]) -> Option<str> {
+    for t in tags {
+        if t.name == "hub_method" || t.name == "authorize" || t.name == "allow_anonymous" {
+            return .Some(t.name.clone())
+        }
+    }
+    .None
+}
+
+priv fn validate_hub(
+    c: ContainerSpec,
+    all_methods: [MethodSpec],
+) -> ValidatedHub fails { CodegenDiagnostic } {
+    let hub_tag_count: u64 = 0
+    let wire_hub_name = c.name.clone()
+    for t in c.raw_tags {
+        if t.name == "hub" {
+            hub_tag_count += 1
+            if hub_tag_count > 1 {
+                fail .DuplicateContainerTag { owner_name: c.name.clone(), tag_name: "hub" }
+            }
+            match parse_optional_name_tag(t, c.name, true)? {
+                .Some(custom) => wire_hub_name = custom
+                .None => {}
+            }
+        }
+    }
+    if !c.type_params.is_empty() {
+        fail .GenericHubBlock { hub_name: c.name.clone() }
+    }
+    let methods: Vec<ValidatedHubMethod> = []
+    let seen_lower: Map<str, str> = Map.new()
+    for m in all_methods {
+        if m.owner_name != c.name {
+            continue
+        }
+        if !m.namespace_name.is_empty() && !c.namespace_name.is_empty() && m.namespace_name != c.namespace_name {
+            continue
+        }
+        if is_generated_helper_name(m.name) {
+            continue
+        }
+        let is_inst = is_instance_method(m, c.name)
+        if !m.is_pub || !is_inst {
+            match find_method_tag_name(m.raw_tags.view_of()) {
+                .Some(bad_tag) => fail .NonInstanceMethodTag {
+                    hub_name: c.name.clone(),
+                    method_name: m.name.clone(),
+                    tag_name: bad_tag,
+                }
+                .None => continue
+            }
+        }
+        let vm = validate_hub_method(c.name, m)?
+        let lower = bsignalr_protocol.fold_lower(vm.wire_name)
+        match seen_lower.get_cloned(lower) {
+            .Some(first_method) => fail .DuplicateWireMethod {
+                hub_name: c.name.clone(),
+                method_name: vm.blood_name,
+                wire_name: vm.wire_name,
+                first_method: first_method,
+            }
+            .None => {
+                seen_lower.insert(lower, vm.blood_name.clone())
+                methods.push(move vm)
+            }
+        }
+    }
+    ValidatedHub {
+        name: c.name.clone(),
+        wire_hub_name: wire_hub_name,
+        namespace_name: c.namespace_name.clone(),
+        file: c.file.clone(),
+        is_pub: c.is_pub,
+        has_fields: c.has_fields,
+        methods: move methods,
+        docs: join_doc_lines(c.docs.view_of()),
+    }
+}
+
+priv fn validate_client(
+    c: ContainerSpec,
+    all_methods: [MethodSpec],
+) -> ValidatedClient fails { CodegenDiagnostic } {
+    let client_tag_count: u64 = 0
+    let wire_client_name = c.name.clone()
+    for t in c.raw_tags {
+        if t.name == "hub_client" {
+            client_tag_count += 1
+            if client_tag_count > 1 {
+                fail .DuplicateContainerTag { owner_name: c.name.clone(), tag_name: "hub_client" }
+            }
+            match parse_optional_name_tag(t, c.name, false)? {
+                .Some(custom) => wire_client_name = custom
+                .None => {}
+            }
+        }
+    }
+    if !c.type_params.is_empty() {
+        fail .GenericClientBlock { client_name: c.name.clone() }
+    }
+    let methods: Vec<ValidatedClientMethod> = []
+    let seen_lower: Map<str, str> = Map.new()
+    for m in all_methods {
+        if m.owner_name != c.name {
+            continue
+        }
+        if !m.namespace_name.is_empty() && !c.namespace_name.is_empty() && m.namespace_name != c.namespace_name {
+            continue
+        }
+        let vm = validate_client_method(c.name, m)?
+        let lower = bsignalr_protocol.fold_lower(vm.wire_name)
+        match seen_lower.get_cloned(lower) {
+            .Some(first_method) => fail .DuplicateClientWireMethod {
+                client_name: c.name.clone(),
+                method_name: vm.blood_name,
+                wire_name: vm.wire_name,
+                first_method: first_method,
+            }
+            .None => {
+                seen_lower.insert(lower, vm.blood_name.clone())
+                methods.push(move vm)
+            }
+        }
+    }
+    ValidatedClient {
+        name: c.name.clone(),
+        wire_client_name: wire_client_name,
+        namespace_name: c.namespace_name.clone(),
+        file: c.file.clone(),
+        is_pub: c.is_pub,
+        is_service: c.kind is .Service,
+        methods: move methods,
+        docs: join_doc_lines(c.docs.view_of()),
+    }
+}
+
+/// Validates all scanned `@hub` and `@hub_client` declarations and their methods.
+pub fn validate_bundle(
+    containers: [ContainerSpec],
+    methods: [MethodSpec],
+) -> ValidatedBundle fails { CodegenDiagnostic } {
+    let hubs: Vec<ValidatedHub> = []
+    let clients: Vec<ValidatedClient> = []
+    let seen_hubs: Set<str> = Set.new()
+    let seen_clients: Set<str> = Set.new()
+    for c in containers {
+        let is_hub = has_tag(c.raw_tags.view_of(), "hub")
+        let is_client = has_tag(c.raw_tags.view_of(), "hub_client")
+        if is_hub {
+            if c.kind is .Service || c.kind is .Trait {
+                fail .InvalidHubAttr {
+                    location: c.name.clone(),
+                    message: "`@hub` can only be placed on a `struct` or `impl` block.",
+                }
+            }
+            let key = if c.namespace_name.is_empty() { c.name.clone() } else { "${c.namespace_name}.${c.name}" }
+            if seen_hubs.contains(key) {
+                fail .DuplicateContainerTag { owner_name: c.name.clone(), tag_name: "hub" }
+            }
+            seen_hubs.insert(key)
+            hubs.push(validate_hub(c, methods)?)
+        }
+        if is_client {
+            if !(c.kind is .Service) && !(c.kind is .Trait) {
+                fail .InvalidHubClientAttr {
+                    location: c.name.clone(),
+                    message: "`@hub_client` can only be placed on a `service` or `trait` declaration.",
+                }
+            }
+            let key = if c.namespace_name.is_empty() { c.name.clone() } else { "${c.namespace_name}.${c.name}" }
+            if seen_clients.contains(key) {
+                fail .DuplicateContainerTag { owner_name: c.name.clone(), tag_name: "hub_client" }
+            }
+            seen_clients.insert(key)
+            clients.push(validate_client(c, methods)?)
+        }
+    }
+    // Check orphaned method annotations outside declared `@hub`/`@hub_client` containers.
+    for m in methods {
+        if m.owner_name.is_empty() {
+            match find_method_tag_name(m.raw_tags.view_of()) {
+                .Some(bad_tag) => fail .InvalidTagSyntax {
+                    location: m.name.clone(),
+                    message: "`@$bad_tag` must appear on a method belonging to a `@hub` or `@hub_client`.",
+                }
+                .None => {}
+            }
+        }
+    }
+    ValidatedBundle { hubs: move hubs, clients: move clients }
+}

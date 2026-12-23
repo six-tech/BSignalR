@@ -1,0 +1,181 @@
+namespace bsignalr_gen
+
+// Deterministic Blood emitter for `@hub_client`:
+// 1. Strongly-typed server->client proxy (`<Client>Proxy`) targeting
+//    `bsignalr_server.ClientProxy` / `bsignalr_server.SingleClientProxy`
+//    service seams (fire-and-forget `send_core` + client-result `start_invoke`).
+// 2. Strongly-typed client-side callback dispatcher layer (`<Client>Dispatcher`)
+//    targeting `bsignalr_client.ClientHandler` for incoming invocations.
+
+priv fn escape_client_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == '$' {
+            out.push_str("$$")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_cline(mut out: std.bytes.Bytes, line: str) {
+    out.push_str(line)
+    out.push_byte('\n')
+}
+
+priv fn emit_proxy_param_list(params: [ValidatedParam]) -> str {
+    let parts: Vec<str> = []
+    for p in params {
+        match p.kind {
+            .Receiver => {}
+            _ => parts.push("${p.name}: ${p.raw_ty}")
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn emit_proxy_method(mut out: std.bytes.Bytes, proxy_name: str, vis: str, m: ValidatedClientMethod) {
+    let esc_wire = escape_client_str(m.wire_name)
+    let params_str = emit_proxy_param_list(m.params.view_of())
+    let sep = if params_str.is_empty() { "" } else { ", " }
+    let ret_ty = match m.return_kind {
+        .Value { ty } => ty
+        _ => "()"
+    }
+    let is_invoke = m.return_kind is .Value { .. }
+    let fn_sig = if is_invoke {
+        "$vis fn $proxy_name.${m.blood_name}(p: $proxy_name$sep$params_str) -> str needs { bsignalr_server.SingleClientProxy } fails { bsignalr_server.ServerError } {"
+    } else {
+        "$vis fn $proxy_name.${m.blood_name}(p: $proxy_name$sep$params_str) needs { bsignalr_server.ClientProxy } fails { bsignalr_server.ServerError } {"
+    }
+    push_cline(mut out, "/// Proxies `${m.blood_name}` to wire target `\"$esc_wire\"`.")
+    push_cline(mut out, fn_sig)
+    let cancel_name = ""
+    for param in m.params {
+        if param.kind is .CancelToken { .. } {
+            cancel_name = param.name.clone()
+        }
+    }
+    if m.has_cancel {
+        push_cline(mut out, "    if $cancel_name.is_cancelled() {")
+        push_cline(mut out, "        fail bsignalr_server.ServerError.Cancelled")
+        push_cline(mut out, "    }")
+    }
+    push_cline(mut out, "    let __args: Vec<bsignalr_server.EncodedArg> = []")
+    for param in m.params {
+        if param.kind is .WireArg { .. } {
+            push_cline(mut out, "    __args.push(bsignalr_server.EncodedArg.from_json(${param.name}))")
+        }
+    }
+    if is_invoke {
+        let esc_ret = escape_client_str(ret_ty)
+        push_cline(mut out, "    let .Some(single) = p.single_proxy else {")
+        push_cline(mut out, "        fail bsignalr_server.ServerError.InvalidOperation { message: \"Cannot invoke a client method expecting a return value on a multi-client proxy.\" }")
+        push_cline(mut out, "    }")
+        push_cline(mut out, "    bsignalr_server.SingleClientProxy.start_invoke(single.connection_id, \"$esc_wire\", __args.view_of(), bsignalr_server.ReturnTypeDescriptor.of(\"$esc_ret\"))?")
+    } else {
+        push_cline(mut out, "    bsignalr_server.ClientProxy.send_core(p.proxy.target.duplicate(), \"$esc_wire\", __args.view_of())?")
+    }
+    push_cline(mut out, "}")
+    push_cline(mut out, "")
+}
+
+priv fn emit_client_dispatcher(mut out: std.bytes.Bytes, client: ValidatedClient, vis: str) {
+    let disp_name = "${client.name}Dispatcher"
+    push_cline(mut out, "/// Strongly-typed client-side callback dispatcher for `${client.name}`.")
+    push_cline(mut out, "$vis layer $disp_name: bsignalr_client.ClientHandler needs { ${client.name} } {")
+    push_cline(mut out, "    fn on_invoke(target: str, args: [bsignalr_protocol.Payload]) -> Option<bsignalr_protocol.Payload> fails { bsignalr_protocol.ProtocolError } {")
+    for m in client.methods {
+        let esc_wire = escape_client_str(m.wire_name)
+        push_cline(mut out, "        if bsignalr_protocol.eq_ignore_case(target, \"$esc_wire\") {")
+        push_cline(mut out, "            if args.len() != ${m.wire_arg_count} {")
+        push_cline(mut out, "                fail bsignalr_protocol.protocol_err(\"Client callback '$esc_wire' expects ${m.wire_arg_count} argument(s), received $${args.len()}.\")")
+        push_cline(mut out, "            }")
+        let call_args: Vec<str> = []
+        for p in m.params {
+            match p.kind {
+                .Receiver => {}
+                .CancelToken { .. } => {
+                    call_args.push("bsignalr_server.CancellationToken.none()")
+                }
+                .WireArg { wire_index, ty, is_str_slice, is_bytes } => {
+                    let decode_ty = if is_str_slice {
+                        "str"
+                    } else if is_bytes {
+                        "Vec<u8>"
+                    } else {
+                        ty
+                    }
+                    push_cline(mut out, "            if args.len() <= $wire_index {")
+                    push_cline(mut out, "                fail bsignalr_protocol.protocol_err(\"Missing argument $wire_index for client callback '$esc_wire'.\")")
+                    push_cline(mut out, "            }")
+                    push_cline(mut out, "            let __raw_${p.name} = args[$wire_index]")
+                    push_cline(mut out, "            let __arg_${p.name}: $decode_ty = __raw_${p.name}.decode_json<$decode_ty>()?")
+                    call_args.push("__arg_${p.name}")
+                }
+                _ => {}
+            }
+        }
+        let joined_args = std.text.join(call_args, ", ")
+        let call_expr = if m.is_fallible {
+            "${client.name}.${m.blood_name}($joined_args)?"
+        } else {
+            "${client.name}.${m.blood_name}($joined_args)"
+        }
+        match m.return_kind {
+            .Value { .. } => {
+                push_cline(mut out, "            let __res = $call_expr")
+                push_cline(mut out, "            return .Some(bsignalr_protocol.Payload.from_json(__res))")
+            }
+            _ => {
+                push_cline(mut out, "            let _ = $call_expr")
+                push_cline(mut out, "            return .None")
+            }
+        }
+        push_cline(mut out, "        }")
+    }
+    push_cline(mut out, "        .None")
+    push_cline(mut out, "    }")
+    push_cline(mut out, "}")
+}
+
+/// Emits deterministic proxy and `ClientHandler` dispatcher code for one validated `@hub_client`.
+pub fn emit_client_code(client: ValidatedClient) -> str {
+    let out = std.bytes.Bytes.new()
+    let vis = if client.is_pub { "pub" } else { "priv" }
+    let proxy_name = "${client.name}Proxy"
+    push_cline(mut out, "/// Strongly-typed server->client proxy generated for `${client.name}`.")
+    push_cline(mut out, "$vis struct $proxy_name {")
+    push_cline(mut out, "    $vis proxy: bsignalr_server.ClientProxyHandle")
+    push_cline(mut out, "    $vis single_proxy: Option<bsignalr_server.SingleClientProxyHandle>")
+    push_cline(mut out, "}")
+    push_cline(mut out, "")
+    push_cline(mut out, "/// Wraps a multi-client or single-client proxy handle.")
+    push_cline(mut out, "$vis fn $proxy_name.from_client_proxy(move proxy: bsignalr_server.ClientProxyHandle) -> $proxy_name {")
+    push_cline(mut out, "    $proxy_name { proxy: proxy, single_proxy: .None }")
+    push_cline(mut out, "}")
+    push_cline(mut out, "")
+    push_cline(mut out, "/// Wraps a single-client proxy handle supporting client-result `invoke`.")
+    push_cline(mut out, "$vis fn $proxy_name.from_single_client_proxy(move single: bsignalr_server.SingleClientProxyHandle) -> $proxy_name {")
+    push_cline(mut out, "    let __as_client = single.as_client_proxy()")
+    push_cline(mut out, "    $proxy_name { proxy: __as_client, single_proxy: .Some(single) }")
+    push_cline(mut out, "}")
+    push_cline(mut out, "")
+    for m in client.methods {
+        emit_proxy_method(mut out, proxy_name, vis, m)
+    }
+    emit_client_dispatcher(mut out, client, vis)
+    out.to_str() ?? ""
+}

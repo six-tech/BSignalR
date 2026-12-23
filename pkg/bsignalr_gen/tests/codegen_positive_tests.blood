@@ -1,0 +1,353 @@
+namespace bsignalr_gen.tests
+
+// Positive codegen tests covering `blood --json map --sig --docs` and `--all`
+// ingestion, doc-tag parsing, hub descriptor emission, typed client proxy +
+// `ClientHandler` dispatcher emission, determinism, CLI flags, and `--check` drift.
+
+test "merges blood json map sig-docs object and all array schemas" {
+    let sig_docs_json = r#"{"modules":[],"deps":[],"cycles":[],"hotspots":[],"smells":[],"outline":[],"sigs":[{"name":"bsignalr_protocol.protocol_name","file":"pkg/bsignalr_protocol/src/types.blood","module":"pkg/bsignalr_protocol/src","kind":"fn","visibility":"pub","sig":"pub fn protocol_name(kind: HubProtocolKind) -> str","doc":"Returns the wire protocol name used in SignalR handshake messages.","exprs":4,"cc":2,"callers":0,"callees":0,"wrapper":false}],"skipped":0}"#
+    let all_json = r#"[{"name":"bsignalr_protocol.protocol_name","kind":"fn","file":"pkg/bsignalr_protocol/src/types.blood","sig":"pub fn protocol_name(kind: HubProtocolKind) -> str","doc":"Returns the wire protocol name used in SignalR handshake messages."},{"name":"bsignalr_protocol.helper","kind":"fn","file":"pkg/bsignalr_protocol/src/types.blood","sig":"priv fn helper() -> bool"}]"#
+    let merged = bsignalr_gen.merge_map_symbols(sig_docs_json, all_json) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert merged.len() == 2
+    assert merged[0].name == "bsignalr_protocol.protocol_name"
+    assert merged[0].module == "pkg/bsignalr_protocol/src"
+    assert merged[0].visibility == "pub"
+    assert merged[0].doc.contains("wire protocol name")
+    assert merged[1].name == "bsignalr_protocol.helper"
+    assert merged[1].visibility == "priv"
+    assert merged[1].kind == "fn"
+}
+
+test "parses all supported SignalR doc tags and ignores ordinary prose" {
+    let t_plain = bsignalr_gen.parse_tag_line("Ordinary documentation line.", "a.blood:1") catch {
+        _ => { assert false; return }
+    }
+    assert t_plain.is_none()
+
+    let .Some(t_hub) = (bsignalr_gen.parse_tag_line("@hub", "a.blood:2") catch {
+        _ => { assert false; return }
+    }) else { assert false; return }
+    assert t_hub.name == "hub"
+    assert !t_hub.has_parens
+
+    let .Some(t_hub_named) = (bsignalr_gen.parse_tag_line("@hub(\"Chat\")", "a.blood:3") catch {
+        _ => { assert false; return }
+    }) else { assert false; return }
+    assert t_hub_named.name == "hub"
+    assert t_hub_named.has_parens
+    assert t_hub_named.args.len() == 1
+
+    let .Some(t_method) = (bsignalr_gen.parse_tag_line("@hub_method(\"CustomEcho\")", "a.blood:4") catch {
+        _ => { assert false; return }
+    }) else { assert false; return }
+    assert t_method.name == "hub_method"
+    assert t_method.args[0].is_positional
+
+    let .Some(t_auth) = (bsignalr_gen.parse_tag_line("@authorize", "a.blood:5") catch {
+        _ => { assert false; return }
+    }) else { assert false; return }
+    assert t_auth.name == "authorize"
+    assert t_auth.args.is_empty()
+
+    let .Some(t_auth_pol) = (bsignalr_gen.parse_tag_line("@authorize(\"AdminOnly\")", "a.blood:6") catch {
+        _ => { assert false; return }
+    }) else { assert false; return }
+    assert t_auth_pol.name == "authorize"
+    assert t_auth_pol.args.len() == 1
+
+    let .Some(t_anon) = (bsignalr_gen.parse_tag_line("@allow_anonymous", "a.blood:7") catch {
+        _ => { assert false; return }
+    }) else { assert false; return }
+    assert t_anon.name == "allow_anonymous"
+
+    let .Some(t_client) = (bsignalr_gen.parse_tag_line("@hub_client(\"IChatClient\")", "a.blood:8") catch {
+        _ => { assert false; return }
+    }) else { assert false; return }
+    assert t_client.name == "hub_client"
+    assert t_client.args.len() == 1
+}
+
+test "emits deterministic hub descriptor code for idiomatic Blood hub methods" {
+    let src = """
+namespace demo.chat
+
+/// @hub("ChatHub")
+pub struct ChatHub {
+    pub prefix: str
+}
+
+/// @hub_method("CustomEcho")
+pub fn ChatHub.echo(
+    me: ChatHub,
+    ctx: bsignalr_server.HubCallerContext,
+    msg: str,
+) -> str {
+    "$${me.prefix}:$$msg"
+}
+
+/// @authorize
+/// @authorize("Elevated")
+pub fn ChatHub.secret(me: ChatHub, cancel: std.sync.CancelToken) -> str fails { bsignalr_server.ServerError } {
+    "top-secret"
+}
+
+/// @allow_anonymous
+pub fn ChatHub.count_stream(
+    me: ChatHub,
+    n: i32,
+) -> bsignalr_server.ServerStream fails { bsignalr_server.ServerError } {
+    bsignalr_server.ServerStream.empty()
+}
+
+pub fn ChatHub.upload_sum(me: ChatHub, items: bsignalr_server.ClientStreamReceiver<i32>) -> i32 {
+    0
+}
+
+pub fn ChatHub.static_helper() -> i32 {
+    42
+}
+
+priv fn ChatHub.private_helper(me: ChatHub) -> i32 {
+    7
+}
+"""
+    let s1 = bsignalr_gen.scan_source("demo/chat.blood", src) catch {
+        _ => { assert false; return }
+    }
+    let o1 = bsignalr_gen.generate_from_scanned(s1) catch {
+        _ => { assert false; return }
+    }
+    let s2 = bsignalr_gen.scan_source("demo/chat.blood", src) catch {
+        _ => { assert false; return }
+    }
+    let o2 = bsignalr_gen.generate_from_scanned(s2) catch {
+        _ => { assert false; return }
+    }
+    assert o1.hub_count == 1
+    assert o1.client_count == 0
+    assert o1.blood_code == o2.blood_code
+    assert o1.blood_code.contains("namespace demo.chat")
+    assert o1.blood_code.contains("pub fn ChatHub.discovered_hub_methods() -> Vec<str>")
+    assert o1.blood_code.contains("[\"CustomEcho\", \"secret\", \"count_stream\", \"upload_sum\"]")
+    assert o1.blood_code.contains("AuthorizationMetadata.DefaultAuthorize")
+    assert o1.blood_code.contains("AuthorizationMetadata.NamedPolicy { name: \"Elevated\" }")
+    assert o1.blood_code.contains("AuthorizationMetadata.AllowAnonymous")
+    assert o1.blood_code.contains("HubMethodDescriptor.server_stream(\"count_stream\"")
+    assert o1.blood_code.contains("with_upload_streams(1)")
+    assert o1.blood_code.contains("let __arg_ctx = __ctx.context.duplicate()")
+    assert o1.blood_code.contains("let __arg_cancel = __ctx.context.connection_aborted()")
+    assert o1.blood_code.contains("let .Some(__hub_json) = __ctx.services.get_raw(\"ChatHub\")")
+    assert o1.blood_code.contains("bsignalr_server.EncodedArg.decode<str>(__raw_msg)")
+    assert o1.blood_code.contains("builder.descriptor(desc_echo)?")
+    assert o1.blood_code.contains("if __args.len() != 1")
+    assert !o1.blood_code.contains("static_helper")
+    assert !o1.blood_code.contains("private_helper")
+}
+
+test "emits empty hub descriptor when hub has no public instance methods" {
+    let src = """
+namespace demo.empty
+
+/// @hub
+pub struct EmptyHub {}
+"""
+    let scanned = bsignalr_gen.scan_source("demo/empty.blood", src) catch {
+        _ => { assert false; return }
+    }
+    let out = bsignalr_gen.generate_from_scanned(scanned) catch {
+        _ => { assert false; return }
+    }
+    assert out.hub_count == 1
+    assert out.blood_code.contains("pub fn EmptyHub.discovered_hub_methods() -> Vec<str> {\n    []\n}")
+    assert out.blood_code.contains("pub fn EmptyHub.build_hub_descriptor(")
+}
+
+test "emits typed client proxy and ClientHandler dispatcher for service contract" {
+    let src = """
+namespace demo.client
+
+/// @hub_client
+pub service ChatClient {
+    fn notify(msg: str)
+    /// @hub_method("ReceiveMessage")
+    fn receive_message(user: str, count: i32, cancel: std.sync.CancelToken)
+    fn get_value(a: i32, b: str) -> i32 fails { bsignalr_server.ServerError }
+    fn prompt_with_cancel(prompt: str, cancel: std.sync.CancelToken) -> str
+}
+"""
+    let scanned = bsignalr_gen.scan_source("demo/client.blood", src) catch {
+        _ => { assert false; return }
+    }
+    let out = bsignalr_gen.generate_from_scanned(scanned) catch {
+        _ => { assert false; return }
+    }
+    assert out.hub_count == 0
+    assert out.client_count == 1
+    assert out.blood_code.contains("pub struct ChatClientProxy")
+    assert out.blood_code.contains("pub fn ChatClientProxy.from_client_proxy(")
+    assert out.blood_code.contains("pub fn ChatClientProxy.from_single_client_proxy(")
+    assert out.blood_code.contains("bsignalr_server.ClientProxy.send_core(p.proxy.target.duplicate(), \"notify\"")
+    assert out.blood_code.contains("if cancel.is_cancelled()")
+    assert out.blood_code.contains("bsignalr_server.ClientProxy.send_core(p.proxy.target.duplicate(), \"ReceiveMessage\"")
+    assert out.blood_code.contains("bsignalr_server.SingleClientProxy.start_invoke(single.connection_id, \"get_value\"")
+    assert out.blood_code.contains("bsignalr_server.SingleClientProxy.start_invoke(single.connection_id, \"prompt_with_cancel\"")
+    assert out.blood_code.contains("Cannot invoke a client method expecting a return value on a multi-client proxy.")
+    assert out.blood_code.contains("pub layer ChatClientDispatcher: bsignalr_client.ClientHandler needs { ChatClient }")
+    assert out.blood_code.contains("eq_ignore_case(target, \"ReceiveMessage\")")
+    assert out.blood_code.contains("Payload.from_json(__res)")
+}
+
+test "scans Rust-shaped impl hub and trait hub_client fixtures" {
+    let src = """
+namespace demo.rusty
+
+/// @hub
+impl SampleHub {
+    /// @hub_method("Ping")
+    pub fn ping(&self) -> i32 { 1 }
+    pub fn void_method(&self) {}
+    pub fn static_fn() {}
+    fn priv_fn(&self) {}
+}
+
+/// @hub_client
+pub trait SampleClient {
+    fn hello(&self, a: &str, b: i32) -> BoxFuture<'_, Result<(), ServerError>>;
+    /// @hub_method("Ask")
+    fn ask(&self, q: &str) -> BoxFuture<'_, Result<i32, ServerError>>;
+}
+"""
+    let scanned = bsignalr_gen.scan_source("demo/rusty.blood", src) catch {
+        _ => { assert false; return }
+    }
+    let out = bsignalr_gen.generate_from_scanned(scanned) catch {
+        _ => { assert false; return }
+    }
+    assert out.hub_count == 1
+    assert out.client_count == 1
+    assert out.blood_code.contains("[\"Ping\", \"void_method\"]")
+    assert !out.blood_code.contains("static_fn")
+    assert !out.blood_code.contains("priv_fn")
+    assert out.blood_code.contains("bsignalr_server.ClientProxy.send_core(p.proxy.target.duplicate(), \"hello\"")
+    assert out.blood_code.contains("bsignalr_server.SingleClientProxy.start_invoke(single.connection_id, \"Ask\"")
+}
+
+test "scan_with_map consumes blood map-only docs and enriches visibility" {
+    let sig_docs_json = r#"{"modules":[],"deps":[],"cycles":[],"hotspots":[],"smells":[],"outline":[],"sigs":[{"name":"demo.EchoHub","file":"demo/echo.blood","module":"demo","kind":"struct","visibility":"pub","sig":"pub struct EchoHub","doc":"Echo hub.\n@hub","exprs":0,"cc":1,"callers":0,"callees":0,"wrapper":false},{"name":"demo.EchoHub.echo","file":"demo/echo.blood","module":"demo","kind":"fn","visibility":"pub","sig":"pub fn EchoHub.echo(me: EchoHub, msg: str) -> str","doc":"Echoes text.\n@hub_method(\"Echo\")","exprs":1,"cc":1,"callers":0,"callees":0,"wrapper":false}],"skipped":0}"#
+    let scanned = bsignalr_gen.scan_with_map(sig_docs_json, "", []) catch {
+        _ => { assert false; return }
+    }
+    let out = bsignalr_gen.generate_from_scanned(scanned) catch {
+        _ => { assert false; return }
+    }
+    assert out.hub_count == 1
+    assert out.blood_code.contains("[\"Echo\"]")
+}
+
+test "parse_cli_args supports help, input, out, and check flags" {
+    let c_help = bsignalr_gen.parse_cli_args([]) catch { _ => { assert false; return } }
+    assert c_help is .Help
+
+    let c_help2 = bsignalr_gen.parse_cli_args(["--help"]) catch { _ => { assert false; return } }
+    assert c_help2 is .Help
+
+    let c_gen = bsignalr_gen.parse_cli_args(["--input", "pkg/demo", "--out", "pkg/demo/hub_gen.blood", "--check"]) catch {
+        _ => { assert false; return }
+    }
+    match c_gen {
+        .Generate { input_path, out_file, check_only } => {
+            assert input_path == "pkg/demo"
+            assert out_file == .Some("pkg/demo/hub_gen.blood")
+            assert check_only
+        }
+        .Help => assert false
+    }
+
+    let missing_in: Option<bsignalr_gen.CliCommand> = try { Option.Some(bsignalr_gen.parse_cli_args(["--out", "a.blood"])?) } catch { bsignalr_gen.CliError { .. } => Option.None }
+    assert missing_in.is_none()
+
+    let check_no_out: Option<bsignalr_gen.CliCommand> = try { Option.Some(bsignalr_gen.parse_cli_args(["--input", "src", "--check"])?) } catch { bsignalr_gen.CliError { .. } => Option.None }
+    assert check_no_out.is_none()
+
+    let unknown: Option<bsignalr_gen.CliCommand> = try { Option.Some(bsignalr_gen.parse_cli_args(["--bogus"])?) } catch { bsignalr_gen.CliError { .. } => Option.None }
+    assert unknown.is_none()
+
+    let dup_in: Option<bsignalr_gen.CliCommand> = try { Option.Some(bsignalr_gen.parse_cli_args(["--input", "a", "--input", "b"])?) } catch { bsignalr_gen.CliError { .. } => Option.None }
+    assert dup_in.is_none()
+}
+
+test "write_or_check writes deterministic file, passes check, and detects drift" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("bsignalr_gen_check_") catch {
+            _ => { assert false; return }
+        }
+        let out_path = std.path.join(dir.path(), "sample_gen.blood")
+        let expected = "// Generated by bsignalr_gen v1.2.0\n"
+
+        // Missing file fails `--check`
+        let missing_err = try {
+            bsignalr_gen.write_or_check(out_path, expected, true)?
+            ""
+        } catch {
+            bsignalr_gen.CliError { message } => message
+        }
+        assert missing_err.contains("missing generated file")
+
+        // Write mode persists expected bytes
+        bsignalr_gen.write_or_check(out_path, expected, false) catch {
+            _ => { assert false; return }
+        }
+
+        // Exact match passes `--check`
+        bsignalr_gen.write_or_check(out_path, expected, true) catch {
+            _ => { assert false; return }
+        }
+
+        // Drifted bytes fail `--check`
+        let drift_err = try {
+            bsignalr_gen.write_or_check(out_path, "// drifted\n", true)?
+            ""
+        } catch {
+            bsignalr_gen.CliError { message } => message
+        }
+        assert drift_err.contains("out of date")
+        dir.close() catch { std.sys.IoError { .. } => assert false }
+    }
+}
+
+test "live blood json map sig-docs output parses cleanly" {
+    provide { std.sys.SystemProcess } {
+        let cmd = std.sys.command("blood")
+        cmd.args.push("--json")
+        cmd.args.push("map")
+        cmd.args.push("--sig")
+        cmd.args.push("--docs")
+        cmd.args.push("pkg/bsignalr_protocol")
+        let output = std.sys.run_bytes(cmd, 0) catch {
+            _ => { assert false; return }
+        }
+        match output.status {
+            .Code { code: 0 } => {
+                let text = std.text.from_utf8_lossy(output.stdout.view_of())
+                let syms = bsignalr_gen.scan_map_json(text) catch {
+                    _ => { assert false; return }
+                }
+                assert syms.len() > 20
+                let found = for sym in syms {
+                    if sym.name == "bsignalr_protocol.protocol_name" {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                assert found
+            }
+            _ => assert false
+        }
+    }
+}

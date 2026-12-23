@@ -1,0 +1,415 @@
+namespace bsignalr_gen.tests
+
+// Negative validation tests proving every upstream `dxn-signalr-macros`
+// compile-fail rule and annotation syntax guard returns the exact
+// `CodegenDiagnostic` variant and `rule_id()`.
+
+priv fn expect_rule(src: str, expected_rule: str) {
+    let diag: Option<bsignalr_gen.CodegenDiagnostic> = try {
+        let scanned = bsignalr_gen.scan_source("neg.blood", src)?
+        let _ = bsignalr_gen.generate_from_scanned(scanned)?
+        Option.None
+    } catch {
+        e => Option.Some(e)
+    }
+    let .Some(d) = diag else {
+        assert false
+        return
+    }
+    assert d.rule_id() == expected_rule
+}
+
+test "rejects generic hub block and generic hub method" {
+    expect_rule(
+        """
+/// @hub
+pub struct GenericHub<T> {
+    pub value: T
+}
+""",
+        "generic_hub_block",
+    )
+
+    expect_rule(
+        """
+/// @hub
+impl<T> GenericImpl<T> {
+    pub fn echo(&self) -> i32 { 1 }
+}
+""",
+        "generic_hub_block",
+    )
+
+    expect_rule(
+        """
+/// @hub
+pub struct MyHub {}
+
+pub fn MyHub.echo<T>(me: MyHub, x: T) -> T { x }
+""",
+        "generic_hub_method",
+    )
+}
+
+test "rejects case-insensitive duplicate wire method names on hubs" {
+    expect_rule(
+        """
+/// @hub
+pub struct DupHub {}
+
+pub fn DupHub.Echo(me: DupHub, s: str) -> str { s }
+pub fn DupHub.echo(me: DupHub, s: str) -> str { s }
+""",
+        "duplicate_wire_method",
+    )
+
+    expect_rule(
+        """
+/// @hub
+pub struct RenamedDupHub {}
+
+/// @hub_method("Ping")
+pub fn RenamedDupHub.first(me: RenamedDupHub) {}
+pub fn RenamedDupHub.ping(me: RenamedDupHub) {}
+""",
+        "duplicate_wire_method",
+    )
+}
+
+test "rejects generic hub_client and duplicate client wire methods" {
+    expect_rule(
+        """
+/// @hub_client
+pub service BadClient<T> {
+    fn notify(msg: str)
+}
+""",
+        "generic_client_block",
+    )
+
+    expect_rule(
+        """
+/// @hub_client
+pub service BadMethodClient {
+    fn send<T>(value: T)
+}
+""",
+        "generic_client_method",
+    )
+
+    expect_rule(
+        """
+/// @hub_client
+pub service DupClient {
+    /// @hub_method("Notify")
+    fn notify_one(msg: str)
+    fn notify(msg: str)
+}
+""",
+        "duplicate_client_wire_method",
+    )
+}
+
+test "rejects malformed hub, hub_method, authorize, allow_anonymous, and hub_client tags" {
+    expect_rule(
+        """
+/// @hub("")
+pub struct EmptyHubName {}
+""",
+        "invalid_hub_attr",
+    )
+
+    expect_rule(
+        """
+/// @hub("a", "b")
+pub struct TwoHubArgs {}
+""",
+        "invalid_hub_attr",
+    )
+
+    expect_rule(
+        """
+/// @hub
+pub service HubOnService {}
+""",
+        "invalid_hub_attr",
+    )
+
+    expect_rule(
+        """
+/// @hub
+pub struct BadMethodAttrHub {}
+
+/// @hub_method
+pub fn BadMethodAttrHub.ping(me: BadMethodAttrHub) {}
+""",
+        "invalid_hub_method_attr",
+    )
+
+    expect_rule(
+        """
+/// @hub
+pub struct EmptyMethodAttrHub {}
+
+/// @hub_method("")
+pub fn EmptyMethodAttrHub.ping(me: EmptyMethodAttrHub) {}
+""",
+        "invalid_hub_method_attr",
+    )
+
+    expect_rule(
+        """
+/// @hub
+pub struct DupMethodAttrHub {}
+
+/// @hub_method("A")
+/// @hub_method("B")
+pub fn DupMethodAttrHub.ping(me: DupMethodAttrHub) {}
+""",
+        "invalid_hub_method_attr",
+    )
+
+    expect_rule(
+        """
+/// @hub
+pub struct BadAuthHub {}
+
+/// @authorize("")
+pub fn BadAuthHub.secret(me: BadAuthHub) {}
+""",
+        "invalid_authorize_attr",
+    )
+
+    expect_rule(
+        """
+/// @hub
+pub struct MultiAuthHub {}
+
+/// @authorize("A", "B")
+pub fn MultiAuthHub.secret(me: MultiAuthHub) {}
+""",
+        "invalid_authorize_attr",
+    )
+
+    expect_rule(
+        """
+/// @hub
+pub struct BadAnonHub {}
+
+/// @allow_anonymous("extra")
+pub fn BadAnonHub.open(me: BadAnonHub) {}
+""",
+        "invalid_allow_anonymous_attr",
+    )
+
+    expect_rule(
+        """
+/// @hub_client("")
+pub service EmptyClientName {}
+""",
+        "invalid_hub_client_attr",
+    )
+
+    expect_rule(
+        """
+/// @hub_client
+pub struct ClientOnStruct {}
+""",
+        "invalid_hub_client_attr",
+    )
+}
+
+test "rejects malformed tag syntax and orphaned method annotations" {
+    expect_rule(
+        """
+/// @hub_method("unclosed
+pub struct S {}
+""",
+        "invalid_tag_syntax",
+    )
+
+    expect_rule(
+        """
+/// @hub trailing
+pub struct S {}
+""",
+        "invalid_tag_syntax",
+    )
+
+    expect_rule(
+        """
+/// @hub_method("Orphan")
+pub fn free_fn() {}
+""",
+        "invalid_tag_syntax",
+    )
+
+    let bad_json: Option<bsignalr_gen.CodegenDiagnostic> = try {
+        let _ = bsignalr_gen.scan_map_json("{not valid json")?
+        Option.None
+    } catch {
+        e => Option.Some(e)
+    }
+    let .Some(d) = bad_json else {
+        assert false
+        return
+    }
+    assert d.rule_id() == "invalid_tag_syntax"
+}
+
+test "rejects hub attributes on static or private methods" {
+    expect_rule(
+        """
+/// @hub
+pub struct StaticTagHub {}
+
+/// @hub_method("StaticPing")
+pub fn StaticTagHub.ping() {}
+""",
+        "non_instance_method_tag",
+    )
+
+    expect_rule(
+        """
+/// @hub
+pub struct PrivTagHub {}
+
+/// @authorize
+priv fn PrivTagHub.secret(me: PrivTagHub) {}
+""",
+        "non_instance_method_tag",
+    )
+}
+
+test "rejects invalid special parameters, client auth tags, and duplicate CancelToken" {
+    expect_rule(
+        """
+/// @hub_client
+pub service AuthClient {
+    /// @authorize
+    fn notify(msg: str)
+}
+""",
+        "client_method_auth_tag",
+    )
+
+    expect_rule(
+        """
+/// @hub_client
+pub service CtxClient {
+    fn notify(ctx: bsignalr_server.HubCallerContext)
+}
+""",
+        "invalid_special_param",
+    )
+
+    expect_rule(
+        """
+/// @hub_client
+pub service StreamParamClient {
+    fn upload(rx: bsignalr_server.ClientStreamReceiver<i32>)
+}
+""",
+        "invalid_special_param",
+    )
+
+    expect_rule(
+        """
+/// @hub
+pub struct BadStreamParamHub {}
+
+pub fn BadStreamParamHub.upload(me: BadStreamParamHub, rx: bsignalr_server.ClientStreamReceiver<>) {}
+""",
+        "invalid_special_param",
+    )
+
+    expect_rule(
+        """
+/// @hub
+pub struct TwoStreamArgsHub {}
+
+pub fn TwoStreamArgsHub.upload(me: TwoStreamArgsHub, rx: bsignalr_server.ClientStreamReceiver<i32, str>) {}
+""",
+        "invalid_special_param",
+    )
+
+    expect_rule(
+        """
+/// @hub
+pub struct DupCancelHub {}
+
+pub fn DupCancelHub.run(me: DupCancelHub, a: std.sync.CancelToken, b: std.sync.CancelToken) {}
+""",
+        "duplicate_cancel_token",
+    )
+}
+
+test "rejects invalid return types and duplicate container annotations" {
+    expect_rule(
+        """
+/// @hub_client
+pub service StreamReturnClient {
+    fn watch() -> bsignalr_server.ServerStream
+}
+""",
+        "invalid_return_type",
+    )
+
+    expect_rule(
+        """
+/// @hub
+pub struct NestedStreamHub {}
+
+pub fn NestedStreamHub.watch(me: NestedStreamHub) -> ServerStream<ServerStream<i32>> {}
+""",
+        "invalid_return_type",
+    )
+
+    expect_rule(
+        """
+/// @hub
+pub struct OptStreamHub {}
+
+pub fn OptStreamHub.watch(me: OptStreamHub) -> Option<ServerStream<i32>> {}
+""",
+        "invalid_return_type",
+    )
+
+    expect_rule(
+        """
+/// @hub
+pub struct EmptyStreamArgHub {}
+
+pub fn EmptyStreamArgHub.watch(me: EmptyStreamArgHub) -> ServerStream<> {}
+""",
+        "invalid_return_type",
+    )
+
+    expect_rule(
+        """
+/// @hub
+pub struct NestedResultHub {}
+
+pub fn NestedResultHub.run(me: NestedResultHub) -> Result<Result<i32, ServerError>, ServerError> {}
+""",
+        "invalid_return_type",
+    )
+
+    expect_rule(
+        """
+/// @hub
+/// @hub("Other")
+pub struct DoubleHub {}
+""",
+        "duplicate_container_tag",
+    )
+
+    expect_rule(
+        """
+/// @hub_client
+/// @hub_client("Other")
+pub service DoubleClient {}
+""",
+        "duplicate_container_tag",
+    )
+}

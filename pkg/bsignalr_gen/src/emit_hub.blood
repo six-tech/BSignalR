@@ -1,0 +1,250 @@
+namespace bsignalr_gen
+
+// Deterministic Blood emitter for `@hub` descriptors (`discovered_hub_methods`
+// and `build_hub_descriptor`), targeting `bsignalr_server`'s exact public
+// hand-writable API (`HubBuilder`, `HubMethodDescriptor`, `HubMethodContext`,
+// `EncodedArg`, `AuthorizationMetadata`, `ClientStreamReceiver`) with zero
+// `unsafe`, zero `let mut`, and zero stored capturing closures.
+
+priv fn escape_blood_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == '$' {
+            out.push_str("$$")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn emit_auth_list(auth: [AuthMeta]) -> str {
+    if auth.len() == 0 {
+        return "[]"
+    }
+    let parts: Vec<str> = []
+    for a in auth {
+        match a {
+            .DefaultAuthorize => parts.push("bsignalr_server.AuthorizationMetadata.DefaultAuthorize")
+            .NamedPolicy { policy } => {
+                let esc = escape_blood_str(policy)
+                parts.push("bsignalr_server.AuthorizationMetadata.NamedPolicy { name: \"$esc\" }")
+            }
+            .AllowAnonymous => parts.push("bsignalr_server.AuthorizationMetadata.AllowAnonymous")
+        }
+    }
+    let joined = std.text.join(parts, ", ")
+    "[$joined]"
+}
+
+priv fn push_line(mut out: std.bytes.Bytes, line: str) {
+    out.push_str(line)
+    out.push_byte('\n')
+}
+
+priv fn emit_hub_arg_decode(mut out: std.bytes.Bytes, wire_name: str, p: ValidatedParam) {
+    let esc_wire = escape_blood_str(wire_name)
+    match p.kind {
+        .Receiver => {}
+        .CancelToken { .. } => {
+            push_line(mut out, "    let __arg_${p.name} = __ctx.context.connection_aborted()")
+        }
+        .HubCallerContext { .. } => {
+            push_line(mut out, "    let __arg_${p.name} = __ctx.context.duplicate()")
+        }
+        .HubMethodContext { .. } => {
+            push_line(mut out, "    let __arg_${p.name} = __ctx")
+        }
+        .HubCallerClients => {
+            push_line(mut out, "    let __arg_${p.name} = __ctx.clients")
+        }
+        .GroupManager => {
+            push_line(mut out, "    let __arg_${p.name} = __ctx.groups")
+        }
+        .ClientStreamReceiver { stream_index, .. } => {
+            push_line(mut out, "    if __streams.len() <= $stream_index {")
+            push_line(mut out, "        return .Err(bsignalr_server.ServerError.InvalidArguments { message: \"Missing upload stream parameter $stream_index for hub method '$esc_wire'.\" })")
+            push_line(mut out, "    }")
+            push_line(mut out, "    let __arg_${p.name} = std.mem.replace(mut __streams[$stream_index], bsignalr_server.ClientStreamReceiver.new(\"\"))")
+        }
+        .WireArg { wire_index, ty, is_str_slice, is_bytes } => {
+            let decode_ty = if is_str_slice {
+                "str"
+            } else if is_bytes {
+                "Vec<u8>"
+            } else {
+                ty
+            }
+            push_line(mut out, "    if __args.len() <= $wire_index {")
+            push_line(mut out, "        return .Err(bsignalr_server.ServerError.InvalidArguments { message: \"Missing argument $wire_index for hub method '$esc_wire'.\" })")
+            push_line(mut out, "    }")
+            push_line(mut out, "    let __raw_${p.name} = __args[$wire_index]")
+            push_line(mut out, "    let __res_${p.name}: Result<$decode_ty, bsignalr_server.ServerError> = try { Result.Ok(bsignalr_server.EncodedArg.decode<$decode_ty>(__raw_${p.name})?) } catch { e => Result.Err(e) }")
+            push_line(mut out, "    let __arg_${p.name}: $decode_ty = match __res_${p.name} {")
+            push_line(mut out, "        .Ok(v) => v")
+            push_line(mut out, "        .Err(e) => return .Err(e)")
+            push_line(mut out, "    }")
+        }
+    }
+}
+
+priv fn emit_hub_call_args(params: [ValidatedParam]) -> str {
+    let args: Vec<str> = []
+    for p in params {
+        match p.kind {
+            .Receiver => args.push("__hub")
+            _ => args.push("__arg_${p.name}")
+        }
+    }
+    std.text.join(args, ", ")
+}
+
+priv fn emit_hub_dispatch_fn(mut out: std.bytes.Bytes, hub: ValidatedHub, m: ValidatedHubMethod) {
+    let esc_wire = escape_blood_str(m.wire_name)
+    let esc_hub = escape_blood_str(hub.name)
+    let vis = if hub.is_pub { "pub" } else { "priv" }
+    let fn_id = "dispatch_${hub.name}_${m.blood_name}"
+    push_line(mut out, "$vis fn $fn_id(")
+    push_line(mut out, "    mut __ctx: bsignalr_server.HubMethodContext,")
+    push_line(mut out, "    __args: [bsignalr_server.EncodedArg],")
+    push_line(mut out, "    mut __streams: Vec<bsignalr_server.ClientStreamReceiver>,")
+    match m.return_kind {
+        .ServerStream { .. } => {
+            push_line(mut out, ") -> Result<Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>>, bsignalr_server.ServerError> {")
+        }
+        _ => {
+            push_line(mut out, ") -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {")
+        }
+    }
+    push_line(mut out, "    if __args.len() != ${m.wire_arg_count} {")
+    push_line(mut out, "        return .Err(bsignalr_server.ServerError.InvalidArguments { message: \"Hub method '$esc_wire' expects ${m.wire_arg_count} argument(s), received $${__args.len()}.\" })")
+    push_line(mut out, "    }")
+    if hub.has_fields {
+        push_line(mut out, "    let .Some(__hub_json) = __ctx.services.get_raw(\"$esc_hub\") else {")
+        push_line(mut out, "        return .Err(bsignalr_server.ServerError.InvalidOperation { message: \"Hub '$esc_hub' state not registered in ServiceProvider.\" })")
+        push_line(mut out, "    }")
+        push_line(mut out, "    let __hub_res: Result<${hub.name}, bsignalr_server.ServerError> = try { Result.Ok(std.json.decode<${hub.name}>(__hub_json)?) } catch { e => Result.Err(bsignalr_server.ServerError.Internal { message: e.format() }) }")
+        push_line(mut out, "    let __hub: ${hub.name} = match __hub_res {")
+        push_line(mut out, "        .Ok(h) => h")
+        push_line(mut out, "        .Err(e) => return .Err(e)")
+        push_line(mut out, "    }")
+    } else {
+        push_line(mut out, "    let __hub = ${hub.name} {}")
+    }
+    for p in m.params {
+        emit_hub_arg_decode(mut out, m.wire_name, p)
+    }
+    let call_args = emit_hub_call_args(m.params.view_of())
+    let call_expr = "__hub.${m.blood_name}($call_args)"
+    match m.return_kind {
+        .Unit => {
+            if m.is_fallible {
+                push_line(mut out, "    try { $call_expr?; Result.Ok(Option.None) } catch { e => Result.Err(e) }")
+            } else {
+                push_line(mut out, "    let _ = $call_expr")
+                push_line(mut out, "    .Ok(.None)")
+            }
+        }
+        .Value { .. } => {
+            if m.is_fallible {
+                push_line(mut out, "    try { let __val = $call_expr?; Result.Ok(Option.Some(bsignalr_server.EncodedArg.from_json(__val))) } catch { e => Result.Err(e) }")
+            } else {
+                push_line(mut out, "    let __val = $call_expr")
+                push_line(mut out, "    .Ok(.Some(bsignalr_server.EncodedArg.from_json(__val)))")
+            }
+        }
+        .ServerStream { .. } => {
+            if m.is_fallible {
+                push_line(mut out, "    try { Result.Ok($call_expr?) } catch { e => Result.Err(e) }")
+            } else {
+                push_line(mut out, "    .Ok($call_expr)")
+            }
+        }
+    }
+    push_line(mut out, "}")
+    push_line(mut out, "")
+}
+
+/// Emits deterministic Blood descriptor and dispatch code for one validated `@hub`.
+pub fn emit_hub_code(hub: ValidatedHub) -> str {
+    let out = std.bytes.Bytes.new()
+    let vis = if hub.is_pub { "pub" } else { "priv" }
+    let esc_hub = escape_blood_str(hub.wire_hub_name)
+    push_line(mut out, "/// Wire method names discovered on `${hub.name}` by `bsignalr_gen`.")
+    push_line(mut out, "$vis fn ${hub.name}.discovered_hub_methods() -> Vec<str> {")
+    if hub.methods.is_empty() {
+        push_line(mut out, "    []")
+    } else {
+        let names: Vec<str> = []
+        for m in hub.methods {
+            let esc = escape_blood_str(m.wire_name)
+            names.push("\"$esc\"")
+        }
+        let joined = std.text.join(names, ", ")
+        push_line(mut out, "    [$joined]")
+    }
+    push_line(mut out, "}")
+    push_line(mut out, "")
+    for m in hub.methods {
+        emit_hub_dispatch_fn(mut out, hub, m)
+    }
+    push_line(mut out, "/// Builds a `bsignalr_server.HubDescriptor` registering every discovered method on `${hub.name}`.")
+    push_line(mut out, "$vis fn ${hub.name}.build_hub_descriptor(hub_name: str) -> bsignalr_server.HubDescriptor fails { bsignalr_server.ServerError } {")
+    push_line(mut out, "    let name = if hub_name.is_empty() { \"$esc_hub\" } else { hub_name }")
+    push_line(mut out, "    let builder = bsignalr_server.HubBuilder.new(name)")
+    for m in hub.methods {
+        let esc_wire = escape_blood_str(m.wire_name)
+        let auth_expr = emit_auth_list(m.auth.view_of())
+        let ctor = match m.return_kind {
+            .ServerStream { .. } => "bsignalr_server.HubMethodDescriptor.server_stream"
+            _ => "bsignalr_server.HubMethodDescriptor.unary"
+        }
+        push_line(mut out, "    let desc_${m.blood_name} = $ctor(\"$esc_wire\", $auth_expr, dispatch_${hub.name}_${m.blood_name})")
+        if m.upload_stream_count > 0 {
+            push_line(mut out, "    let desc_${m.blood_name}_s = desc_${m.blood_name}.with_upload_streams(${m.upload_stream_count})")
+            push_line(mut out, "    builder.descriptor(desc_${m.blood_name}_s)?")
+        } else {
+            push_line(mut out, "    builder.descriptor(desc_${m.blood_name})?")
+        }
+    }
+    push_line(mut out, "    builder.build()")
+    push_line(mut out, "}")
+    out.to_str() ?? ""
+}
+
+/// Emits the complete generated `*_gen.blood` file combining all validated hubs and clients.
+pub fn emit_generated_blood(namespace_name: str, bundle: ValidatedBundle) -> str {
+    let out = std.bytes.Bytes.new()
+    push_line(mut out, "// Generated by bsignalr_gen v1.2.0 — do not edit manually.")
+    if !namespace_name.is_empty() {
+        push_line(mut out, "namespace $namespace_name")
+        push_line(mut out, "")
+    }
+    for i in 0u64..bundle.hubs.len() {
+        if i > 0 {
+            push_line(mut out, "")
+        }
+        out.push_str(emit_hub_code(bundle.hubs[i]))
+    }
+    if !bundle.hubs.is_empty() && !bundle.clients.is_empty() {
+        push_line(mut out, "")
+    }
+    for i in 0u64..bundle.clients.len() {
+        if i > 0 {
+            push_line(mut out, "")
+        }
+        out.push_str(emit_client_code(bundle.clients[i]))
+    }
+    out.to_str() ?? ""
+}

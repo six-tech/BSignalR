@@ -1,0 +1,1240 @@
+namespace bsignalr_gen
+
+// Scanner ingesting `blood --json map --sig --docs` and optional `--all` JSON
+// outputs, enriched with targeted source-level doc-tag parsing for `/// @hub`,
+// `/// @hub_method`, `/// @authorize`, `/// @allow_anonymous`, and `/// @hub_client`.
+
+/// One symbol reported by `blood --json map --sig --docs` or `blood --json map --all`.
+@derive(Eq, Show)
+pub struct MapSymbol {
+    pub name: str
+    pub kind: str
+    pub file: str
+    pub module: str
+    pub sig: str
+    pub doc: str
+    pub visibility: str
+}
+
+/// Combined scan result from `blood --json map` metadata and source doc tags.
+@derive(Eq)
+pub struct ScannedSource {
+    pub symbols: Vec<MapSymbol>
+    pub containers: Vec<ContainerSpec>
+    pub methods: Vec<MethodSpec>
+}
+
+/// Creates an empty `ScannedSource`.
+pub fn ScannedSource.new() -> ScannedSource {
+    ScannedSource { symbols: [], containers: [], methods: [] }
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_known_tag(name: str) -> bool {
+    name == "hub"
+        || name == "hub_method"
+        || name == "authorize"
+        || name == "allow_anonymous"
+        || name == "hub_client"
+}
+
+priv fn json_str_field(obj: view std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn parse_map_entry(entry: view std.json.Value) -> Option<MapSymbol> {
+    let name = json_str_field(entry, "name")
+    if name.is_empty() {
+        return .None
+    }
+    .Some(MapSymbol {
+        name: name,
+        kind: json_str_field(entry, "kind"),
+        file: json_str_field(entry, "file"),
+        module: json_str_field(entry, "module"),
+        sig: json_str_field(entry, "sig"),
+        doc: json_str_field(entry, "doc"),
+        visibility: json_str_field(entry, "visibility"),
+    })
+}
+
+/// Parses JSON emitted by either `blood --json map --sig --docs` (object with `sigs[]`)
+/// or `blood --json map --all` (top-level JSON array).
+pub fn scan_map_json(json_text: str) -> Vec<MapSymbol> fails { CodegenDiagnostic } {
+    let trimmed = json_text.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let root = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => fail .InvalidTagSyntax {
+            location: "blood --json map",
+            message: "invalid JSON output",
+        }
+    }
+    let out: Vec<MapSymbol> = []
+    match root {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let .Some(item) = root.at_view(i) else { continue }
+                match parse_map_entry(item) {
+                    .Some(sym) => out.push(move sym)
+                    .None => {}
+                }
+            }
+        }
+        .Object { .. } => {
+            let .Some(sigs) = root.get_view("sigs") else {
+                return []
+            }
+            match sigs {
+                .List { items } => {
+                    for i in 0u64..items.len() {
+                        let .Some(item) = sigs.at_view(i) else { continue }
+                        match parse_map_entry(item) {
+                            .Some(sym) => out.push(move sym)
+                            .None => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    move out
+}
+
+/// Merges `blood --json map --sig --docs` and `blood --json map --all` outputs,
+/// keeping `priv` items from `--all` and preserving `visibility`/`module`/`doc` from `--sig --docs`.
+pub fn merge_map_symbols(sig_docs_json: str, all_json: str) -> Vec<MapSymbol> fails { CodegenDiagnostic } {
+    let primary = scan_map_json(sig_docs_json)?
+    let all = scan_map_json(all_json)?
+    let merged: Vec<MapSymbol> = []
+    let index: Map<str, u64> = Map.new()
+    for sym in primary {
+        let key = "${sym.file}::${sym.name}"
+        let idx = merged.len()
+        index.insert(key, idx)
+        merged.push(MapSymbol {
+            name: sym.name.clone(),
+            kind: sym.kind.clone(),
+            file: sym.file.clone(),
+            module: sym.module.clone(),
+            sig: sym.sig.clone(),
+            doc: sym.doc.clone(),
+            visibility: sym.visibility.clone(),
+        })
+    }
+    for sym in all {
+        let key = "${sym.file}::${sym.name}"
+        match index.get_cloned(key) {
+            .Some(idx) => {
+                let .Some(cur) = merged.get_view(idx) else { continue }
+                let vis = if !cur.visibility.is_empty() {
+                    cur.visibility.clone()
+                } else if sym.sig.starts_with("priv ") {
+                    "priv"
+                } else if sym.sig.starts_with("pub ") {
+                    "pub"
+                } else {
+                    ""
+                }
+                let updated = MapSymbol {
+                    name: cur.name.clone(),
+                    kind: if cur.kind.is_empty() { sym.kind.clone() } else { cur.kind.clone() },
+                    file: cur.file.clone(),
+                    module: if cur.module.is_empty() { sym.module.clone() } else { cur.module.clone() },
+                    sig: if cur.sig.is_empty() { sym.sig.clone() } else { cur.sig.clone() },
+                    doc: if cur.doc.is_empty() { sym.doc.clone() } else { cur.doc.clone() },
+                    visibility: vis,
+                }
+                merged.set(idx, move updated) catch { std.NotFound { .. } => assert false }
+            }
+            .None => {
+                let vis = if !sym.visibility.is_empty() {
+                    sym.visibility.clone()
+                } else if sym.sig.starts_with("priv ") {
+                    "priv"
+                } else if sym.sig.starts_with("pub ") {
+                    "pub"
+                } else {
+                    ""
+                }
+                let next = MapSymbol {
+                    name: sym.name.clone(),
+                    kind: sym.kind.clone(),
+                    file: sym.file.clone(),
+                    module: sym.module.clone(),
+                    sig: sym.sig.clone(),
+                    doc: sym.doc.clone(),
+                    visibility: vis,
+                }
+                let idx = merged.len()
+                index.insert(key, idx)
+                merged.push(move next)
+            }
+        }
+    }
+    move merged
+}
+
+priv fn parse_quoted_str(src: str, start: u64, location: str) -> (str, u64) fails { CodegenDiagnostic } {
+    let n = src.len()
+    if start >= n || src.byte(start) != '"' {
+        fail .InvalidTagSyntax {
+            location: location.clone(),
+            message: "expected string literal",
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let i = start + 1
+    while i < n {
+        let b = src.byte(i)
+        if b == '"' {
+            return (std.text.from_utf8_lossy(out.view_of()), i + 1)
+        }
+        if b == '\\' {
+            if i + 1 >= n {
+                fail .InvalidTagSyntax {
+                    location: location.clone(),
+                    message: "unterminated escape in tag string",
+                }
+            }
+            let esc = src.byte(i + 1)
+            if esc == 'n' {
+                out.push_byte('\n')
+            } else if esc == 'r' {
+                out.push_byte('\r')
+            } else if esc == 't' {
+                out.push_byte('\t')
+            } else if esc == '"' || esc == '\\' {
+                out.push_byte(esc)
+            } else {
+                fail .InvalidTagSyntax {
+                    location: location.clone(),
+                    message: "unsupported escape sequence in tag string",
+                }
+            }
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    fail .InvalidTagSyntax {
+        location: location.clone(),
+        message: "unterminated string literal in tag",
+    }
+}
+
+priv fn skip_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && is_ws(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+/// Parses a single doc line if it begins with a recognized SignalR `@tag`.
+/// Supports `@hub`, `@hub("Name")`, `@hub_method("Wire")`, `@authorize`,
+/// `@authorize("Policy")`, `@allow_anonymous`, `@hub_client`, and `@hub_client("Name")`.
+/// Returns `.None` for ordinary doc prose.
+pub fn parse_tag_line(raw_line: str, location: str) -> Option<Tag> fails { CodegenDiagnostic } {
+    let line = raw_line.trim()
+    if !line.starts_with("@") {
+        return .None
+    }
+    let n = line.len()
+    let i: u64 = 1
+    while i < n {
+        let b = line.byte(i)
+        if (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+        {
+            i += 1
+        } else {
+            break
+        }
+    }
+    let name: str = line[1..i].clone()
+    if !is_known_tag(name) {
+        return .None
+    }
+    i = skip_ws(line, i)
+    if i >= n {
+        return .Some(Tag { name: name, has_parens: false, args: [] })
+    }
+    if line.byte(i) != '(' {
+        fail .InvalidTagSyntax {
+            location: location.clone(),
+            message: "unexpected trailing text after `@$name`",
+        }
+    }
+    i += 1
+    let args: Vec<TagArg> = []
+    loop {
+        i = skip_ws(line, i)
+        if i >= n {
+            fail .InvalidTagSyntax {
+                location: location.clone(),
+                message: "unclosed `(` in `@$name` tag",
+            }
+        }
+        if line.byte(i) == ')' {
+            i += 1
+            break
+        }
+        if line.byte(i) == '"' {
+            let (sval, next_i) = parse_quoted_str(line, i, location)?
+            i = next_i
+            args.push(TagArg { key: "", is_positional: true, value: .Str { value: sval } })
+        } else {
+            let key_start = i
+            while i < n {
+                let b = line.byte(i)
+                if (b >= 'a' && b <= 'z')
+                    || (b >= 'A' && b <= 'Z')
+                    || (b >= '0' && b <= '9')
+                    || b == '_'
+                    || b == '#'
+                {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            if i == key_start {
+                fail .InvalidTagSyntax {
+                    location: location.clone(),
+                    message: "expected string literal or attribute name in `@$name` tag",
+                }
+            }
+            let key = line[key_start..i].trim()
+            i = skip_ws(line, i)
+            let value: TagArgValue = .Flag
+            if i < n && (line.byte(i) == ':' || line.byte(i) == '=') {
+                i = skip_ws(line, i + 1)
+                let (sval, next_i) = parse_quoted_str(line, i, location)?
+                i = next_i
+                value = .Str { value: sval }
+            }
+            args.push(TagArg { key: key, is_positional: false, value: move value })
+        }
+        i = skip_ws(line, i)
+        if i >= n {
+            fail .InvalidTagSyntax {
+                location: location.clone(),
+                message: "unclosed `(` in `@$name` tag",
+            }
+        }
+        if line.byte(i) == ',' {
+            i += 1
+        } else if line.byte(i) == ')' {
+            i += 1
+            break
+        } else {
+            fail .InvalidTagSyntax {
+                location: location.clone(),
+                message: "expected `,` or `)` in `@$name` tag",
+            }
+        }
+    }
+    i = skip_ws(line, i)
+    if i < n {
+        fail .InvalidTagSyntax {
+            location: location.clone(),
+            message: "unexpected trailing text after `@$name(...)`",
+        }
+    }
+    .Some(Tag { name: name, has_parens: true, args: move args })
+}
+
+priv fn split_doc_and_tags(raw_docs: [str], location: str) -> (Vec<str>, Vec<Tag>) fails { CodegenDiagnostic } {
+    let docs: Vec<str> = []
+    let tags: Vec<Tag> = []
+    for line in raw_docs {
+        match parse_tag_line(line, location)? {
+            .Some(tag) => tags.push(move tag)
+            .None => docs.push(line.clone())
+        }
+    }
+    (move docs, move tags)
+}
+
+priv fn strip_doc_prefix(trimmed: str) -> str {
+    let body = trimmed[3..].clone()
+    std.text.strip_prefix(body, " ") catch {
+        std.NotFound { .. } => body.clone()
+    }
+}
+
+priv fn read_ident(s: str, start: u64) -> (str, u64) {
+    let n = s.len()
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '#'
+        {
+            i += 1
+        } else {
+            break
+        }
+    }
+    (s[start..i].clone(), i)
+}
+
+priv fn split_top_level_commas_scan(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let angle: i64 = 0
+    let paren: i64 = 0
+    let bracket: i64 = 0
+    let start: u64 = 0
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == '<' {
+            angle += 1
+        } else if b == '>' && angle > 0 {
+            angle -= 1
+        } else if b == '(' {
+            paren += 1
+        } else if b == ')' && paren > 0 {
+            paren -= 1
+        } else if b == '[' {
+            bracket += 1
+        } else if b == ']' && bracket > 0 {
+            bracket -= 1
+        } else if b == ',' && angle == 0 && paren == 0 && bracket == 0 {
+            let part = s[start..i].trim()
+            if !part.is_empty() {
+                out.push(part)
+            }
+            start = i + 1
+        }
+    }
+    let tail = s[start..n].trim()
+    if !tail.is_empty() {
+        out.push(tail)
+    }
+    move out
+}
+
+priv fn parse_type_params(s: str, start: u64) -> (Vec<str>, u64) {
+    let params: Vec<str> = []
+    let i = skip_ws(s, start)
+    if i >= s.len() || s.byte(i) != '<' {
+        return (move params, i)
+    }
+    let depth: i64 = 0
+    let body_start = i + 1
+    let end = i
+    while end < s.len() {
+        let b = s.byte(end)
+        if b == '<' {
+            depth += 1
+        } else if b == '>' {
+            depth -= 1
+            if depth == 0 {
+                break
+            }
+        }
+        end += 1
+    }
+    if end >= s.len() {
+        return (move params, i)
+    }
+    let body = s[body_start..end].trim()
+    let parts = split_top_level_commas_scan(body)
+    for part in parts {
+        let p = part.trim()
+        let (pname, _) = read_ident(p, 0)
+        if !pname.is_empty() && pname != "const" {
+            params.push(pname)
+        }
+    }
+    (move params, end + 1)
+}
+
+priv fn find_clause_pos(s: str, needle: str) -> Option<u64> {
+    try {
+        Option.Some(s.find(needle)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn extract_clause_body(after_sig: str, keyword: str) -> str {
+    let needle = " $keyword "
+    let start_opt: Option<u64> = if after_sig.starts_with("$keyword ") {
+        .Some(keyword.len() + 1)
+    } else {
+        match find_clause_pos(after_sig, needle) {
+            .Some(k) => .Some(k + needle.len())
+            .None => .None
+        }
+    }
+    match start_opt {
+        .None => ""
+        .Some(start) => {
+            let rest = after_sig[start..].trim()
+            if !rest.starts_with("{") {
+                return ""
+            }
+            let depth: i64 = 0
+            let end = rest.len()
+            for i in 0u64..rest.len() {
+                let b = rest.byte(i)
+                if b == '{' {
+                    depth += 1
+                } else if b == '}' {
+                    depth -= 1
+                    if depth == 0 {
+                        end = i
+                        break
+                    }
+                }
+            }
+            rest[1..end].trim()
+        }
+    }
+}
+
+priv struct FnParseCtx {
+    ns: str
+    impl_owner: str
+    file: str
+    is_interface: bool
+}
+
+priv fn parse_param_spec(raw_p: str, idx: u64, owner_name: str, is_interface: bool) -> ParamSpec {
+    let p = raw_p.trim()
+    if p == "self" || p == "&self" || p == "&mut self" || p == "mut self" || p == "move self" {
+        let is_ref = p.starts_with("&")
+        let is_mut = p.contains("mut ")
+        return ParamSpec {
+            name: "self",
+            ty: owner_name.clone(),
+            is_receiver: true,
+            is_ref: is_ref,
+            is_mut: is_mut,
+        }
+    }
+    match try { Option.Some(std.text.split_once(p, ":")?) } catch { std.NotFound { .. } => .None } {
+        .Some(pair) => {
+            let raw_pname = pair.before.trim()
+            let is_mut = false
+            let clean_pname = raw_pname
+            if clean_pname.starts_with("mut ") {
+                is_mut = true
+                clean_pname = clean_pname[4..].trim()
+            } else if clean_pname.starts_with("move ") {
+                clean_pname = clean_pname[5..].trim()
+            }
+            let raw_pty = pair.after.trim()
+            let (_, ty_ref, ty_mut) = strip_type_qualifiers(raw_pty)
+            let is_recv = !is_interface
+                && idx == 0
+                && (clean_pname == "self" || (!owner_name.is_empty() && last_type_segment(raw_pty) == owner_name))
+            ParamSpec {
+                name: clean_pname,
+                ty: raw_pty,
+                is_receiver: is_recv,
+                is_ref: ty_ref,
+                is_mut: is_mut || ty_mut,
+            }
+        }
+        .None => ParamSpec {
+            name: p,
+            ty: "unknown",
+            is_receiver: false,
+            is_ref: false,
+            is_mut: false,
+        }
+    }
+}
+
+priv fn parse_fn_header(
+    header: str,
+    ctx: FnParseCtx,
+    raw_docs: [str],
+) -> Option<MethodSpec> fails { CodegenDiagnostic } {
+    let cur = header.trim()
+    let is_pub = ctx.is_interface
+    let is_async = false
+    if cur.starts_with("pub ") {
+        is_pub = true
+        cur = cur[4..].trim()
+    } else if cur.starts_with("priv ") {
+        is_pub = false
+        cur = cur[5..].trim()
+    }
+    if cur.starts_with("async ") {
+        is_async = true
+        cur = cur[6..].trim()
+    }
+    if !cur.starts_with("fn ") {
+        return .None
+    }
+    cur = cur[3..].trim()
+    let (first_ident, after_first) = read_ident(cur, 0)
+    if first_ident.is_empty() {
+        return .None
+    }
+    let owner_name = ctx.impl_owner.clone()
+    let fn_name = first_ident
+    let pos = skip_ws(cur, after_first)
+    if pos < cur.len() && cur.byte(pos) == '.' {
+        owner_name = fn_name
+        let (method_name, after_method) = read_ident(cur, pos + 1)
+        fn_name = method_name
+        pos = skip_ws(cur, after_method)
+    }
+    let (type_params, after_tp) = parse_type_params(cur, pos)
+    pos = skip_ws(cur, after_tp)
+    if pos >= cur.len() || cur.byte(pos) != '(' {
+        return .None
+    }
+    let depth: i64 = 0
+    let p_end = pos
+    while p_end < cur.len() {
+        let b = cur.byte(p_end)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 {
+                break
+            }
+        }
+        p_end += 1
+    }
+    if p_end >= cur.len() {
+        return .None
+    }
+    let params_body = cur[pos + 1..p_end].trim()
+    let params: Vec<ParamSpec> = []
+    if !params_body.is_empty() {
+        let parts = split_top_level_commas_scan(params_body)
+        for idx in 0u64..parts.len() {
+            params.push(parse_param_spec(parts[idx], idx, owner_name, ctx.is_interface))
+        }
+    }
+    let after_params = cur[p_end + 1..].trim()
+    let needs_ty = extract_clause_body(after_params, "needs")
+    let fails_ty = extract_clause_body(after_params, "fails")
+    let return_ty = "()"
+    if after_params.starts_with("->") {
+        let ret_part = after_params[2..].trim()
+        let end = ret_part.len()
+        let r_angle: i64 = 0
+        let r_paren: i64 = 0
+        let r_bracket: i64 = 0
+        for i in 0u64..ret_part.len() {
+            let b = ret_part.byte(i)
+            if b == '<' {
+                r_angle += 1
+            } else if b == '>' && r_angle > 0 {
+                r_angle -= 1
+            } else if b == '(' {
+                r_paren += 1
+            } else if b == ')' && r_paren > 0 {
+                r_paren -= 1
+            } else if b == '[' {
+                r_bracket += 1
+            } else if b == ']' && r_bracket > 0 {
+                r_bracket -= 1
+            } else if r_angle == 0 && r_paren == 0 && r_bracket == 0 {
+                if b == '{' || b == ';' {
+                    end = i
+                    break
+                }
+            }
+        }
+        let c_cut = ret_part[0..end].trim()
+        match find_clause_pos(c_cut, " needs ") {
+            .Some(k) => c_cut = c_cut[0..k].trim()
+            .None => {
+                if c_cut.ends_with(" needs") {
+                    c_cut = c_cut[0..c_cut.len() - 6].trim()
+                }
+            }
+        }
+        match find_clause_pos(c_cut, " fails ") {
+            .Some(k) => c_cut = c_cut[0..k].trim()
+            .None => {
+                if c_cut.ends_with(" fails") {
+                    c_cut = c_cut[0..c_cut.len() - 6].trim()
+                }
+            }
+        }
+        match find_clause_pos(c_cut, " where ") {
+            .Some(k) => c_cut = c_cut[0..k].trim()
+            .None => {
+                if c_cut.ends_with(" where") {
+                    c_cut = c_cut[0..c_cut.len() - 6].trim()
+                }
+            }
+        }
+        if !c_cut.is_empty() {
+            return_ty = c_cut
+        }
+    }
+    let loc = if owner_name.is_empty() { "${ctx.file}:$fn_name" } else { "${ctx.file}:$owner_name.$fn_name" }
+    let (docs, tags) = split_doc_and_tags(raw_docs, loc)?
+    .Some(MethodSpec {
+        name: fn_name,
+        owner_name: owner_name,
+        namespace_name: ctx.ns.clone(),
+        file: ctx.file.clone(),
+        is_pub: is_pub,
+        is_async: is_async,
+        is_interface_method: ctx.is_interface,
+        type_params: move type_params,
+        params: move params,
+        return_ty: return_ty,
+        fails_ty: fails_ty,
+        needs_ty: needs_ty,
+        docs: move docs,
+        raw_tags: move tags,
+    })
+}
+
+priv fn brace_delta(line: str) -> i64 {
+    let delta: i64 = 0
+    let in_str = false
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if !in_str && b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            break
+        }
+        if b == '"' && (i == 0 || line.byte(i - 1) != '\\') {
+            in_str = !in_str
+        } else if !in_str {
+            if b == '{' {
+                delta += 1
+            } else if b == '}' {
+                delta -= 1
+            }
+        }
+        i += 1
+    }
+    delta
+}
+
+priv fn paren_delta(line: str) -> i64 {
+    let delta: i64 = 0
+    let in_str = false
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if !in_str && b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            break
+        }
+        if b == '"' && (i == 0 || line.byte(i - 1) != '\\') {
+            in_str = !in_str
+        } else if !in_str {
+            if b == '(' {
+                delta += 1
+            } else if b == ')' {
+                delta -= 1
+            }
+        }
+        i += 1
+    }
+    delta
+}
+
+priv fn looks_like_fn_start(trimmed: str) -> bool {
+    let cur = trimmed.clone()
+    if cur.starts_with("pub ") {
+        cur = cur[4..].trim()
+    } else if cur.starts_with("priv ") {
+        cur = cur[5..].trim()
+    }
+    if cur.starts_with("async ") {
+        cur = cur[6..].trim()
+    }
+    cur.starts_with("fn ")
+}
+
+priv fn merge_container_tags(
+    mut containers: Vec<ContainerSpec>,
+    ns: str,
+    name: str,
+    file: str,
+    kind: ContainerKind,
+    is_pub: bool,
+    has_fields: bool,
+    move type_params: Vec<str>,
+    move docs: Vec<str>,
+    move tags: Vec<Tag>,
+) {
+    let has_signalr_tag = has_tag(tags.view_of(), "hub") || has_tag(tags.view_of(), "hub_client")
+    if !has_signalr_tag {
+        return
+    }
+    let idx: Option<u64> = .None
+    for i in 0u64..containers.len() {
+        let c = containers[i]
+        if c.name == name && (c.namespace_name == ns || c.namespace_name.is_empty() || ns.is_empty()) {
+            idx = .Some(i)
+            break
+        }
+    }
+    match idx {
+        .Some(i) => {
+            let existing = containers[i]
+            let merged_docs: Vec<str> = []
+            for d in existing.docs {
+                merged_docs.push(d.clone())
+            }
+            for d in docs {
+                merged_docs.push(d.clone())
+            }
+            let merged_tags: Vec<Tag> = []
+            for t in existing.raw_tags {
+                merged_tags.push(t.duplicate())
+            }
+            for t in tags {
+                merged_tags.push(t.duplicate())
+            }
+            let merged_tp: Vec<str> = []
+            for tp in existing.type_params {
+                merged_tp.push(tp.clone())
+            }
+            for tp in type_params {
+                merged_tp.push(tp.clone())
+            }
+            let updated = ContainerSpec {
+                name: existing.name.clone(),
+                namespace_name: existing.namespace_name.clone(),
+                file: existing.file.clone(),
+                kind: existing.kind,
+                type_params: move merged_tp,
+                is_pub: existing.is_pub || is_pub,
+                has_fields: existing.has_fields || has_fields,
+                docs: move merged_docs,
+                raw_tags: move merged_tags,
+            }
+            containers.set(i, move updated) catch { std.NotFound { .. } => assert false }
+        }
+        .None => {
+            containers.push(ContainerSpec {
+                name: name.clone(),
+                namespace_name: ns.clone(),
+                file: file.clone(),
+                kind: kind,
+                type_params: move type_params,
+                is_pub: is_pub,
+                has_fields: has_fields,
+                docs: move docs,
+                raw_tags: move tags,
+            })
+        }
+    }
+}
+
+priv fn strip_vis(trimmed: str) -> (str, bool) {
+    if trimmed.starts_with("pub ") {
+        (trimmed[4..].trim(), true)
+    } else if trimmed.starts_with("priv ") {
+        (trimmed[5..].trim(), false)
+    } else {
+        (trimmed.clone(), false)
+    }
+}
+
+/// Scans a single Blood (or Rust-shaped `impl`/`trait`) source file for annotated
+/// `@hub` and `@hub_client` containers and methods (including multi-line signatures).
+pub fn scan_source_into(
+    file: str,
+    source: str,
+    mut containers: Vec<ContainerSpec>,
+    mut methods: Vec<MethodSpec>,
+) fails { CodegenDiagnostic } {
+    let lines = source.lines()
+    let ns = ""
+    let doc_buf: Vec<str> = []
+    let brace_depth: i64 = 0
+    let in_block = false
+    let block_depth: i64 = 0
+    let block_owner = ""
+    let block_is_iface = false
+    let in_struct = false
+    let struct_depth: i64 = 0
+    let struct_name_open = ""
+    let struct_ns_open = ""
+    let pending_fn = ""
+    let pending_fn_parens: i64 = 0
+    let pending_docs: Vec<str> = []
+    let pending_ctx = FnParseCtx { ns: "", impl_owner: "", file: file.clone(), is_interface: false }
+    for line in lines {
+        let trimmed = line.trim()
+        if pending_fn_parens > 0 {
+            let joined = "$pending_fn $trimmed"
+            pending_fn = joined
+            pending_fn_parens += paren_delta(trimmed)
+            if pending_fn_parens <= 0 {
+                pending_fn_parens = 0
+                match parse_fn_header(pending_fn, pending_ctx, pending_docs.view_of())? {
+                    .Some(ms) => methods.push(move ms)
+                    .None => {}
+                }
+                pending_fn = ""
+                pending_docs.clear()
+                brace_depth += brace_delta(trimmed)
+                if in_block && brace_depth < block_depth {
+                    in_block = false
+                    block_owner = ""
+                    block_is_iface = false
+                }
+            }
+            continue
+        }
+        if trimmed.is_empty() {
+            doc_buf.clear()
+            continue
+        }
+        if trimmed.starts_with("///") {
+            doc_buf.push(strip_doc_prefix(trimmed))
+            continue
+        }
+        if trimmed.starts_with("//") {
+            continue
+        }
+        if brace_depth == 0 && trimmed.starts_with("namespace ") {
+            let ns_rest = trimmed[10..].trim()
+            let ns_clean = std.text.strip_suffix(ns_rest, ";") catch {
+                std.NotFound { .. } => ns_rest
+            }
+            ns = ns_clean.trim()
+            doc_buf.clear()
+            continue
+        }
+        if in_struct && brace_depth == struct_depth {
+            if trimmed.starts_with("}") {
+                in_struct = false
+                struct_name_open = ""
+                struct_ns_open = ""
+                doc_buf.clear()
+                brace_depth += brace_delta(trimmed)
+                continue
+            }
+            if trimmed.contains(":") {
+                for ci in 0u64..containers.len() {
+                    let c = containers[ci]
+                    if c.name == struct_name_open && c.namespace_name == struct_ns_open && !c.has_fields {
+                        let dup_tp: Vec<str> = []
+                        for tp in c.type_params {
+                            dup_tp.push(tp.clone())
+                        }
+                        let dup_docs: Vec<str> = []
+                        for d in c.docs {
+                            dup_docs.push(d.clone())
+                        }
+                        let dup_tags: Vec<Tag> = []
+                        for t in c.raw_tags {
+                            dup_tags.push(t.duplicate())
+                        }
+                        let updated = ContainerSpec {
+                            name: c.name.clone(),
+                            namespace_name: c.namespace_name.clone(),
+                            file: c.file.clone(),
+                            kind: c.kind,
+                            type_params: move dup_tp,
+                            is_pub: c.is_pub,
+                            has_fields: true,
+                            docs: move dup_docs,
+                            raw_tags: move dup_tags,
+                        }
+                        containers.set(ci, move updated) catch { std.NotFound { .. } => assert false }
+                        break
+                    }
+                }
+            }
+            doc_buf.clear()
+            brace_depth += brace_delta(trimmed)
+            if brace_depth < struct_depth {
+                in_struct = false
+                struct_name_open = ""
+                struct_ns_open = ""
+            }
+            continue
+        }
+        if in_block && brace_depth == block_depth && trimmed.starts_with("}") {
+            in_block = false
+            block_owner = ""
+            block_is_iface = false
+            doc_buf.clear()
+            brace_depth += brace_delta(trimmed)
+            continue
+        }
+        if brace_depth == 0 {
+            let (decl, is_pub) = strip_vis(trimmed)
+            if decl.starts_with("linear ") {
+                decl = decl[7..].trim()
+            }
+            if decl.starts_with("struct ") {
+                let rest = decl[7..].trim()
+                let (sname, after_name) = read_ident(rest, 0)
+                let (type_params, _) = parse_type_params(rest, after_name)
+                let (docs, tags) = split_doc_and_tags(doc_buf.view_of(), "$file:$sname")?
+                let inline_fields = false
+                match try { Option.Some(rest.find("{")?) } catch { std.NotFound { .. } => .None } {
+                    .Some(open_i) => {
+                        match try { Option.Some(rest.find("}")?) } catch { std.NotFound { .. } => .None } {
+                            .Some(close_i) => {
+                                if close_i > open_i + 1 && !rest[open_i + 1..close_i].trim().is_empty() {
+                                    inline_fields = true
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                let is_sig_hub = has_tag(tags.view_of(), "hub")
+                merge_container_tags(mut containers, ns, sname, file, .Struct, is_pub, inline_fields, move type_params, move docs, move tags)
+                let delta = brace_delta(trimmed)
+                if is_sig_hub && delta > 0 {
+                    in_struct = true
+                    struct_depth = brace_depth + delta
+                    struct_name_open = sname
+                    struct_ns_open = ns.clone()
+                }
+                doc_buf.clear()
+                brace_depth += delta
+                continue
+            }
+            if decl.starts_with("service ") {
+                let rest = decl[8..].trim()
+                let (sname, after_name) = read_ident(rest, 0)
+                let (type_params, _) = parse_type_params(rest, after_name)
+                let (docs, tags) = split_doc_and_tags(doc_buf.view_of(), "$file:$sname")?
+                merge_container_tags(mut containers, ns, sname, file, .Service, is_pub, false, move type_params, move docs, move tags)
+                let delta = brace_delta(trimmed)
+                if delta > 0 {
+                    in_block = true
+                    block_depth = brace_depth + delta
+                    block_owner = sname
+                    block_is_iface = true
+                }
+                doc_buf.clear()
+                brace_depth += delta
+                continue
+            }
+            if decl.starts_with("trait ") {
+                let rest = decl[6..].trim()
+                let (tname, after_name) = read_ident(rest, 0)
+                let (type_params, _) = parse_type_params(rest, after_name)
+                let (docs, tags) = split_doc_and_tags(doc_buf.view_of(), "$file:$tname")?
+                merge_container_tags(mut containers, ns, tname, file, .Trait, is_pub, false, move type_params, move docs, move tags)
+                let delta = brace_delta(trimmed)
+                if delta > 0 {
+                    in_block = true
+                    block_depth = brace_depth + delta
+                    block_owner = tname
+                    block_is_iface = true
+                }
+                doc_buf.clear()
+                brace_depth += delta
+                continue
+            }
+            if decl.starts_with("impl ") || decl.starts_with("impl<") {
+                let rest = decl[4..].trim()
+                let (impl_tp, after_tp) = parse_type_params(rest, 0)
+                let (owner, _) = read_ident(rest, skip_ws(rest, after_tp))
+                let (docs, tags) = split_doc_and_tags(doc_buf.view_of(), "$file:impl $owner")?
+                merge_container_tags(mut containers, ns, owner, file, .Impl, true, false, move impl_tp, move docs, move tags)
+                let delta = brace_delta(trimmed)
+                if delta > 0 {
+                    in_block = true
+                    block_depth = brace_depth + delta
+                    block_owner = owner
+                    block_is_iface = false
+                }
+                doc_buf.clear()
+                brace_depth += delta
+                continue
+            }
+        }
+        if (brace_depth == 0 || (in_block && brace_depth == block_depth)) && looks_like_fn_start(trimmed) {
+            let fn_ctx = FnParseCtx {
+                ns: ns.clone(),
+                impl_owner: if in_block { block_owner.clone() } else { "" },
+                file: file.clone(),
+                is_interface: in_block && block_is_iface,
+            }
+            let pd = paren_delta(trimmed)
+            if pd > 0 {
+                pending_fn = trimmed.clone()
+                pending_fn_parens = pd
+                pending_ctx = fn_ctx
+                pending_docs.clear()
+                for d in doc_buf {
+                    pending_docs.push(d.clone())
+                }
+                doc_buf.clear()
+                continue
+            }
+            match parse_fn_header(trimmed, fn_ctx, doc_buf.view_of())? {
+                .Some(ms) => {
+                    methods.push(move ms)
+                    doc_buf.clear()
+                    brace_depth += brace_delta(trimmed)
+                    continue
+                }
+                .None => {}
+            }
+        }
+        if trimmed.starts_with("@") || trimmed.starts_with("#[") {
+            brace_depth += brace_delta(trimmed)
+            continue
+        }
+        doc_buf.clear()
+        brace_depth += brace_delta(trimmed)
+        if in_block && brace_depth < block_depth {
+            in_block = false
+            block_owner = ""
+            block_is_iface = false
+        }
+    }
+}
+
+/// Scans a single source string into a `ScannedSource`.
+pub fn scan_source(file: str, source: str) -> ScannedSource fails { CodegenDiagnostic } {
+    let result = ScannedSource.new()
+    scan_source_into(file, source, mut result.containers, mut result.methods)?
+    move result
+}
+
+priv fn split_doc_lines_from_map(doc: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.is_empty() {
+        return move out
+    }
+    for line in doc.lines() {
+        out.push(line.trim())
+    }
+    move out
+}
+
+priv fn scan_map_only_symbols(symbols: [MapSymbol], mut containers: Vec<ContainerSpec>, mut methods: Vec<MethodSpec>) fails { CodegenDiagnostic } {
+    for sym in symbols {
+        if sym.doc.is_empty() {
+            continue
+        }
+        let doc_lines = split_doc_lines_from_map(sym.doc)
+        let (docs, tags) = split_doc_and_tags(doc_lines.view_of(), "${sym.file}:${sym.name}")?
+        if tags.is_empty() {
+            continue
+        }
+        let ns = match try { Option.Some(std.text.rsplit_once(sym.name, ".")?) } catch { std.NotFound { .. } => .None } {
+            .Some(pair) => pair.before.clone()
+            .None => ""
+        }
+        let short_name = match try { Option.Some(std.text.rsplit_once(sym.name, ".")?) } catch { std.NotFound { .. } => .None } {
+            .Some(pair) => pair.after.clone()
+            .None => sym.name.clone()
+        }
+        if sym.kind == "struct" || sym.kind == "service" {
+            let kind: ContainerKind = if sym.kind == "service" { .Service } else { .Struct }
+            let is_pub = sym.visibility == "pub"
+            merge_container_tags(mut containers, ns, short_name, sym.file, kind, is_pub, false, [], move docs, move tags)
+        } else if sym.kind == "fn" {
+            let ctx = FnParseCtx { ns: "", impl_owner: "", file: sym.file.clone(), is_interface: false }
+            match parse_fn_header(sym.sig, ctx, doc_lines.view_of())? {
+                .Some(ms) => methods.push(move ms)
+                .None => {}
+            }
+        }
+    }
+}
+
+/// Combines `blood --json map --sig --docs` and optional `--all` outputs with
+/// source files to produce a full `ScannedSource`.
+pub fn scan_with_map(
+    map_sig_docs_json: str,
+    map_all_json: str,
+    sources: [(str, str)],
+) -> ScannedSource fails { CodegenDiagnostic } {
+    let symbols = merge_map_symbols(map_sig_docs_json, map_all_json)?
+    let containers: Vec<ContainerSpec> = []
+    let methods: Vec<MethodSpec> = []
+    if sources.len() == 0 {
+        scan_map_only_symbols(symbols.view_of(), mut containers, mut methods)?
+    } else {
+        for pair in sources {
+            let (file, content) = pair
+            let one = scan_source(file, content)?
+            std.Vec.append_move(mut containers, move one.containers)
+            std.Vec.append_move(mut methods, move one.methods)
+        }
+    }
+    // Enrich visibility from `blood --json map` metadata when present.
+    for i in 0u64..methods.len() {
+        let m = methods[i]
+        let suffix = if m.owner_name.is_empty() { m.name.clone() } else { "${m.owner_name}.${m.name}" }
+        let matched_pub = for sym in symbols {
+            if sym.name.ends_with(suffix) && (sym.file.is_empty() || m.file.is_empty() || sym.file == m.file) {
+                break sym.visibility == "pub"
+            }
+        } else {
+            false
+        }
+        if matched_pub && !m.is_pub {
+            let dup_m_params: Vec<ParamSpec> = []
+            for p in m.params {
+                dup_m_params.push(p.duplicate())
+            }
+            let dup_m_tp: Vec<str> = []
+            for tp in m.type_params {
+                dup_m_tp.push(tp.clone())
+            }
+            let dup_m_docs: Vec<str> = []
+            for d in m.docs {
+                dup_m_docs.push(d.clone())
+            }
+            let dup_m_tags: Vec<Tag> = []
+            for t in m.raw_tags {
+                dup_m_tags.push(t.duplicate())
+            }
+            let updated = MethodSpec {
+                name: m.name.clone(),
+                owner_name: m.owner_name.clone(),
+                namespace_name: m.namespace_name.clone(),
+                file: m.file.clone(),
+                is_pub: true,
+                is_async: m.is_async,
+                is_interface_method: m.is_interface_method,
+                type_params: move dup_m_tp,
+                params: move dup_m_params,
+                return_ty: m.return_ty.clone(),
+                fails_ty: m.fails_ty.clone(),
+                needs_ty: m.needs_ty.clone(),
+                docs: move dup_m_docs,
+                raw_tags: move dup_m_tags,
+            }
+            methods.set(i, move updated) catch { std.NotFound { .. } => assert false }
+        }
+    }
+    ScannedSource { symbols: move symbols, containers: move containers, methods: move methods }
+}

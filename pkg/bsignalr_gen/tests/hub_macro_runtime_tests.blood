@@ -1,0 +1,405 @@
+namespace bsignalr_gen.tests
+
+// Port of upstream `crates/dxn-signalr-server/tests/hub_macro_runtime.rs`.
+// Exercises the exact generated `discovered_hub_methods` / `build_hub_descriptor`
+// pattern produced by `bsignalr_gen` against `bsignalr_server.HubConnectionHandler`,
+// including renamed case-insensitive dispatch, `HubException` visibility, internal
+// error masking, authorization denial, server-to-client streaming, and lifecycle hooks.
+
+@derive(std.Json, Eq, Show)
+priv struct MacroTestHub {
+    pub tag: str
+}
+
+priv fn MacroTestHub.echo(h: MacroTestHub, ctx: bsignalr_server.HubCallerContext, msg: str) -> str {
+    let _ = h
+    "${ctx.connection_id()}:$msg"
+}
+
+priv fn MacroTestHub.fail_hub(h: MacroTestHub) fails { bsignalr_server.ServerError } {
+    let _ = h
+    fail bsignalr_server.hub_exception_err("safe hub error")
+}
+
+priv fn MacroTestHub.fail_internal(h: MacroTestHub) fails { bsignalr_server.ServerError } {
+    let _ = h
+    fail bsignalr_server.ServerError.Internal { message: "secret stack trace" }
+}
+
+priv fn MacroTestHub.secret(h: MacroTestHub) -> str {
+    let _ = h
+    "top-secret"
+}
+
+priv fn MacroTestHub.count_stream(
+    h: MacroTestHub,
+    n: i32,
+) -> Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>> {
+    let _ = h
+    let out: Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>> = []
+    let i: i32 = 0
+    while i < n {
+        out.push(.Ok(bsignalr_server.EncodedArg.from_json(i)))
+        i += 1
+    }
+    out
+}
+
+priv fn MacroTestHub.upload_sum(
+    h: MacroTestHub,
+    mut rx: bsignalr_server.ClientStreamReceiver,
+) -> i64 {
+    let _ = h
+    let total: i64 = 0
+    let entries = rx.drain_all()
+    for i in 0u64..entries.len() {
+        if entries[i] is .Item { payload } {
+            let v = payload.decode_json<i64>() ?? 0
+            total += v
+        }
+    }
+    total
+}
+
+// --- Dispatch functions matching exact `bsignalr_gen` emitted output ---
+
+priv fn dispatch_MacroTestHub_echo(
+    mut __ctx: bsignalr_server.HubMethodContext,
+    __args: [bsignalr_server.EncodedArg],
+    mut __streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = __streams
+    if __args.len() != 1 {
+        return .Err(bsignalr_server.ServerError.InvalidArguments { message: "Hub method 'CustomEcho' expects 1 argument(s), received ${__args.len()}." })
+    }
+    let .Some(__hub_json) = __ctx.services.get_raw("MacroTestHub") else {
+        return .Err(bsignalr_server.ServerError.InvalidOperation { message: "Hub 'MacroTestHub' state not registered in ServiceProvider." })
+    }
+    let __hub_res: Result<MacroTestHub, bsignalr_server.ServerError> = try { Result.Ok(std.json.decode<MacroTestHub>(__hub_json)?) } catch { e => Result.Err(bsignalr_server.ServerError.Internal { message: e.format() }) }
+    let __hub: MacroTestHub = match __hub_res {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let __arg_ctx = __ctx.context.duplicate()
+    if __args.len() <= 0 {
+        return .Err(bsignalr_server.ServerError.InvalidArguments { message: "Missing argument 0 for hub method 'CustomEcho'." })
+    }
+    let __raw_msg = __args[0]
+    let __res_msg: Result<str, bsignalr_server.ServerError> = try { Result.Ok(bsignalr_server.EncodedArg.decode<str>(__raw_msg)?) } catch { e => Result.Err(e) }
+    let __arg_msg: str = match __res_msg {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let __val = __hub.echo(__arg_ctx, __arg_msg)
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(__val)))
+}
+
+priv fn dispatch_MacroTestHub_fail_hub(
+    mut __ctx: bsignalr_server.HubMethodContext,
+    __args: [bsignalr_server.EncodedArg],
+    mut __streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = __streams
+    if __args.len() != 0 {
+        return .Err(bsignalr_server.ServerError.InvalidArguments { message: "Hub method 'fail_hub' expects 0 argument(s), received ${__args.len()}." })
+    }
+    let .Some(__hub_json) = __ctx.services.get_raw("MacroTestHub") else {
+        return .Err(bsignalr_server.ServerError.InvalidOperation { message: "Hub 'MacroTestHub' state not registered in ServiceProvider." })
+    }
+    let __hub_res: Result<MacroTestHub, bsignalr_server.ServerError> = try { Result.Ok(std.json.decode<MacroTestHub>(__hub_json)?) } catch { e => Result.Err(bsignalr_server.ServerError.Internal { message: e.format() }) }
+    let __hub: MacroTestHub = match __hub_res {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    try { __hub.fail_hub()?; Result.Ok(Option.None) } catch { e => Result.Err(e) }
+}
+
+priv fn dispatch_MacroTestHub_fail_internal(
+    mut __ctx: bsignalr_server.HubMethodContext,
+    __args: [bsignalr_server.EncodedArg],
+    mut __streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = __streams
+    if __args.len() != 0 {
+        return .Err(bsignalr_server.ServerError.InvalidArguments { message: "Hub method 'fail_internal' expects 0 argument(s), received ${__args.len()}." })
+    }
+    let .Some(__hub_json) = __ctx.services.get_raw("MacroTestHub") else {
+        return .Err(bsignalr_server.ServerError.InvalidOperation { message: "Hub 'MacroTestHub' state not registered in ServiceProvider." })
+    }
+    let __hub_res: Result<MacroTestHub, bsignalr_server.ServerError> = try { Result.Ok(std.json.decode<MacroTestHub>(__hub_json)?) } catch { e => Result.Err(bsignalr_server.ServerError.Internal { message: e.format() }) }
+    let __hub: MacroTestHub = match __hub_res {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    try { __hub.fail_internal()?; Result.Ok(Option.None) } catch { e => Result.Err(e) }
+}
+
+priv fn dispatch_MacroTestHub_secret(
+    mut __ctx: bsignalr_server.HubMethodContext,
+    __args: [bsignalr_server.EncodedArg],
+    mut __streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = __streams
+    if __args.len() != 0 {
+        return .Err(bsignalr_server.ServerError.InvalidArguments { message: "Hub method 'secret' expects 0 argument(s), received ${__args.len()}." })
+    }
+    let .Some(__hub_json) = __ctx.services.get_raw("MacroTestHub") else {
+        return .Err(bsignalr_server.ServerError.InvalidOperation { message: "Hub 'MacroTestHub' state not registered in ServiceProvider." })
+    }
+    let __hub_res: Result<MacroTestHub, bsignalr_server.ServerError> = try { Result.Ok(std.json.decode<MacroTestHub>(__hub_json)?) } catch { e => Result.Err(bsignalr_server.ServerError.Internal { message: e.format() }) }
+    let __hub: MacroTestHub = match __hub_res {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let __val = __hub.secret()
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(__val)))
+}
+
+priv fn dispatch_MacroTestHub_count_stream(
+    mut __ctx: bsignalr_server.HubMethodContext,
+    __args: [bsignalr_server.EncodedArg],
+    mut __streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>>, bsignalr_server.ServerError> {
+    let _ = __streams
+    if __args.len() != 1 {
+        return .Err(bsignalr_server.ServerError.InvalidArguments { message: "Hub method 'count_stream' expects 1 argument(s), received ${__args.len()}." })
+    }
+    let .Some(__hub_json) = __ctx.services.get_raw("MacroTestHub") else {
+        return .Err(bsignalr_server.ServerError.InvalidOperation { message: "Hub 'MacroTestHub' state not registered in ServiceProvider." })
+    }
+    let __hub_res: Result<MacroTestHub, bsignalr_server.ServerError> = try { Result.Ok(std.json.decode<MacroTestHub>(__hub_json)?) } catch { e => Result.Err(bsignalr_server.ServerError.Internal { message: e.format() }) }
+    let __hub: MacroTestHub = match __hub_res {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    if __args.len() <= 0 {
+        return .Err(bsignalr_server.ServerError.InvalidArguments { message: "Missing argument 0 for hub method 'count_stream'." })
+    }
+    let __raw_n = __args[0]
+    let __res_n: Result<i32, bsignalr_server.ServerError> = try { Result.Ok(bsignalr_server.EncodedArg.decode<i32>(__raw_n)?) } catch { e => Result.Err(e) }
+    let __arg_n: i32 = match __res_n {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(__hub.count_stream(__arg_n))
+}
+
+priv fn dispatch_MacroTestHub_upload_sum(
+    mut __ctx: bsignalr_server.HubMethodContext,
+    __args: [bsignalr_server.EncodedArg],
+    mut __streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if __args.len() != 0 {
+        return .Err(bsignalr_server.ServerError.InvalidArguments { message: "Hub method 'upload_sum' expects 0 argument(s), received ${__args.len()}." })
+    }
+    let .Some(__hub_json) = __ctx.services.get_raw("MacroTestHub") else {
+        return .Err(bsignalr_server.ServerError.InvalidOperation { message: "Hub 'MacroTestHub' state not registered in ServiceProvider." })
+    }
+    let __hub_res: Result<MacroTestHub, bsignalr_server.ServerError> = try { Result.Ok(std.json.decode<MacroTestHub>(__hub_json)?) } catch { e => Result.Err(bsignalr_server.ServerError.Internal { message: e.format() }) }
+    let __hub: MacroTestHub = match __hub_res {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    if __streams.len() <= 0 {
+        return .Err(bsignalr_server.ServerError.InvalidArguments { message: "Missing upload stream parameter 0 for hub method 'upload_sum'." })
+    }
+    let __arg_rx = std.mem.replace(mut __streams[0], bsignalr_server.ClientStreamReceiver.new(""))
+    let __val = __hub.upload_sum(mut __arg_rx)
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(__val)))
+}
+
+priv fn MacroTestHub.discovered_hub_methods() -> Vec<str> {
+    ["CustomEcho", "fail_hub", "fail_internal", "secret", "count_stream", "upload_sum"]
+}
+
+priv fn MacroTestHub.build_hub_descriptor(hub_name: str) -> bsignalr_server.HubDescriptor fails { bsignalr_server.ServerError } {
+    let name = if hub_name.is_empty() { "MacroTestHub" } else { hub_name }
+    let builder = bsignalr_server.HubBuilder.new(name)
+    let desc_echo = bsignalr_server.HubMethodDescriptor.unary("CustomEcho", [], dispatch_MacroTestHub_echo)
+    builder.descriptor(desc_echo)?
+    let desc_fail_hub = bsignalr_server.HubMethodDescriptor.unary("fail_hub", [], dispatch_MacroTestHub_fail_hub)
+    builder.descriptor(desc_fail_hub)?
+    let desc_fail_internal = bsignalr_server.HubMethodDescriptor.unary("fail_internal", [], dispatch_MacroTestHub_fail_internal)
+    builder.descriptor(desc_fail_internal)?
+    let desc_secret = bsignalr_server.HubMethodDescriptor.unary("secret", [bsignalr_server.AuthorizationMetadata.DefaultAuthorize], dispatch_MacroTestHub_secret)
+    builder.descriptor(desc_secret)?
+    let desc_count_stream = bsignalr_server.HubMethodDescriptor.server_stream("count_stream", [], dispatch_MacroTestHub_count_stream)
+    builder.descriptor(desc_count_stream)?
+    let desc_upload_sum = bsignalr_server.HubMethodDescriptor.unary("upload_sum", [], dispatch_MacroTestHub_upload_sum)
+    let desc_upload_sum_s = desc_upload_sum.with_upload_streams(1)
+    builder.descriptor(desc_upload_sum_s)?
+    builder.build()
+}
+
+priv fn macro_on_connected(mut ctx: bsignalr_server.HubMethodContext) -> Result<(), bsignalr_server.ServerError> {
+    ctx.send_to(.Single { connection_id: ctx.context.connection_id() }, "lifecycle", [bsignalr_server.EncodedArg.from_str("connected")])
+    .Ok(())
+}
+
+priv fn macro_on_disconnected(
+    mut ctx: bsignalr_server.HubMethodContext,
+    error: Option<bsignalr_server.ServerError>,
+) -> Result<(), bsignalr_server.ServerError> {
+    let _ = error
+    ctx.send_to(.Single { connection_id: ctx.context.connection_id() }, "lifecycle", [bsignalr_server.EncodedArg.from_str("disconnected")])
+    .Ok(())
+}
+
+test "full handler end to end with hub codegen streaming and auth" {
+    let descriptor = MacroTestHub.build_hub_descriptor("MacroTestHub") catch {
+        _ => { assert false; return }
+    }
+    assert MacroTestHub.discovered_hub_methods().len() == 6
+    assert descriptor.method_count() == 6
+
+    let services = bsignalr_server.ServiceProvider.new()
+    services.register("MacroTestHub", std.json.encode(MacroTestHub { tag: "macro" }))
+
+    let hub_options = bsignalr_server.HubOptions.new()
+    let dispatcher = bsignalr_server.DefaultHubDispatcher.new(move descriptor, hub_options, services)
+    dispatcher.set_lifecycle_hooks(.Some(macro_on_connected), .Some(macro_on_disconnected), .None)
+    let handler = bsignalr_server.HubConnectionHandler.new(move dispatcher)
+
+    let conn = bsignalr_server.TransportConnectionContext {
+        connection_id: "conn-42"
+        user: bsignalr_server.ClaimsPrincipal.anonymous()
+        features: bsignalr_server.FeatureCollection.new()
+        transfer_format: .Text
+        use_stateful_reconnect: false
+    }
+    let inbound: Vec<bsignalr_server.RawFrame> = [
+        bsignalr_server.RawFrame.text("{\"protocol\":\"json\",\"version\":1}\u{001e}"),
+        // Case-insensitive renamed method
+        bsignalr_server.RawFrame.text("{\"type\":1,\"invocationId\":\"1\",\"target\":\"customecho\",\"arguments\":[\"hello\"]}\u{001e}"),
+        // HubException visible even with detailed errors disabled
+        bsignalr_server.RawFrame.text("{\"type\":1,\"invocationId\":\"2\",\"target\":\"fail_hub\",\"arguments\":[]}\u{001e}"),
+        // Internal error masked when detailed errors disabled
+        bsignalr_server.RawFrame.text("{\"type\":1,\"invocationId\":\"3\",\"target\":\"fail_internal\",\"arguments\":[]}\u{001e}"),
+        // Unauthorized method on anonymous user
+        bsignalr_server.RawFrame.text("{\"type\":1,\"invocationId\":\"4\",\"target\":\"secret\",\"arguments\":[]}\u{001e}"),
+        // Server-to-client stream
+        bsignalr_server.RawFrame.text("{\"type\":4,\"invocationId\":\"5\",\"target\":\"count_stream\",\"arguments\":[2]}\u{001e}"),
+        // Graceful close
+        bsignalr_server.RawFrame.text("{\"type\":7}\u{001e}"),
+    ]
+
+    let outbound = provide {
+        bsignalr_server.UserIdProvider.Default,
+        bsignalr_server.HubProtocolResolver.Default,
+        bsignalr_server.AuthorizationPolicyProvider.Default,
+        bsignalr_server.HubAuthorizationService.Default,
+    } {
+        handler.drive_frames(conn, inbound.view_of(), 100) catch {
+            _ => { assert false; return }
+        }
+    }
+
+    let texts: Vec<str> = []
+    for i in 0u64..outbound.len() {
+        texts.push(outbound[i].as_text() ?? "")
+    }
+    assert texts[0] == "{}\u{001e}"
+    let saw_connected = false
+    let saw_disconnected = false
+    let saw_echo = false
+    let saw_hub_err = false
+    let saw_internal_masked = false
+    let saw_unauth = false
+    let saw_item0 = false
+    let saw_item1 = false
+    let saw_stream_done = false
+    let saw_close = false
+    for i in 0u64..texts.len() {
+        let t = texts[i]
+        if t.contains("\"target\":\"lifecycle\"") && t.contains("\"connected\"") { saw_connected = true }
+        if t.contains("\"target\":\"lifecycle\"") && t.contains("\"disconnected\"") { saw_disconnected = true }
+        if t.contains("\"invocationId\":\"1\"") && t.contains("\"conn-42:hello\"") { saw_echo = true }
+        if t.contains("\"invocationId\":\"2\"") && t.contains("safe hub error") { saw_hub_err = true }
+        if t.contains("\"invocationId\":\"3\"") && t.contains("\"error\":") && !t.contains("secret stack trace") { saw_internal_masked = true }
+        if t.contains("\"invocationId\":\"4\"") && t.contains("\"error\":") { saw_unauth = true }
+        if t.contains("\"type\":2") && t.contains("\"item\":0") { saw_item0 = true }
+        if t.contains("\"type\":2") && t.contains("\"item\":1") { saw_item1 = true }
+        if t.contains("\"type\":3") && t.contains("\"invocationId\":\"5\"") { saw_stream_done = true }
+        if t.contains("\"type\":7") { saw_close = true }
+    }
+    assert saw_connected
+    assert saw_disconnected
+    assert saw_echo
+    assert saw_hub_err
+    assert saw_internal_masked
+    assert saw_unauth
+    assert saw_item0
+    assert saw_item1
+    assert saw_stream_done
+    assert saw_close
+}
+
+test "generated upload stream descriptor extracts ClientStreamReceiver" {
+    let descriptor = MacroTestHub.build_hub_descriptor("MacroTestHub") catch {
+        _ => { assert false; return }
+    }
+    let .Some(desc) = descriptor.get_method("upload_sum") else {
+        assert false
+        return
+    }
+    assert desc.stream_parameter_count == 1
+    let services = bsignalr_server.ServiceProvider.new()
+    services.register("MacroTestHub", std.json.encode(MacroTestHub { tag: "up" }))
+    let conn = bsignalr_server.HubConnectionContext.new("conn-up", bsignalr_server.HubConnectionContextOptions.default())
+    let ctx = bsignalr_server.HubMethodContext.new(conn, services)
+    let rx = bsignalr_server.ClientStreamReceiver.from_entries(
+        "s1",
+        [
+            .Item { payload: bsignalr_server.json_payload(10i64) },
+            .Item { payload: bsignalr_server.json_payload(32i64) },
+        ],
+        true,
+    )
+    let streams: Vec<bsignalr_server.ClientStreamReceiver> = [move rx]
+    let res = desc.invoke_unary(mut ctx, [], mut streams) catch {
+        _ => { assert false; return }
+    }
+    let .Some(arg) = res else { assert false; return }
+    let sum = arg.decode<i64>() catch { _ => { assert false; return } }
+    assert sum == 42
+}
+
+test "emitted hub codegen for MacroTestHub matches real bsignalr_server API" {
+    let src = """
+namespace demo.macro
+
+/// @hub
+pub struct MacroTestHub {
+    pub tag: str
+}
+
+/// @hub_method("CustomEcho")
+pub fn MacroTestHub.echo(h: MacroTestHub, ctx: bsignalr_server.HubCallerContext, msg: str) -> str {
+    "ok"
+}
+
+pub fn MacroTestHub.fail_hub(h: MacroTestHub) fails { bsignalr_server.ServerError } {}
+
+/// @authorize
+pub fn MacroTestHub.secret(h: MacroTestHub) -> str { "s" }
+
+pub fn MacroTestHub.count_stream(h: MacroTestHub, n: i32) -> bsignalr_server.ServerStream {
+    []
+}
+
+pub fn MacroTestHub.upload_sum(h: MacroTestHub, rx: bsignalr_server.ClientStreamReceiver<i64>) -> i64 { 0 }
+"""
+    let scanned = bsignalr_gen.scan_source("demo/macro.blood", src) catch {
+        _ => { assert false; return }
+    }
+    let out = bsignalr_gen.generate_from_scanned(scanned) catch {
+        _ => { assert false; return }
+    }
+    assert out.hub_count == 1
+    assert out.blood_code.contains("pub fn MacroTestHub.discovered_hub_methods() -> Vec<str>")
+    assert out.blood_code.contains("[\"CustomEcho\", \"fail_hub\", \"secret\", \"count_stream\", \"upload_sum\"]")
+    assert out.blood_code.contains("bsignalr_server.AuthorizationMetadata.DefaultAuthorize")
+    assert out.blood_code.contains("bsignalr_server.HubMethodDescriptor.server_stream(\"count_stream\"")
+    assert out.blood_code.contains("with_upload_streams(1)")
+    assert out.blood_code.contains("std.mem.replace(mut __streams[0], bsignalr_server.ClientStreamReceiver.new(\"\"))")
+}

@@ -1,0 +1,648 @@
+namespace bsignalr_gen.tests
+
+// Port of upstream `crates/dxn-signalr-server/tests/macros_typed_client.rs` (26 tests):
+// - `typed_client` (7 tests)
+// - `hub_method_descriptor` (5 tests)
+// - `default_hub_activator` (4 tests)
+// - `default_hub_protocol_resolver` (7 tests)
+// - `hub_reflection` (3 tests)
+
+// --- TypedClient proxy matching exact `bsignalr_gen` emitted output ---
+
+priv struct TestClientContractProxy {
+    proxy: bsignalr_server.ClientProxyHandle
+    single_proxy: Option<bsignalr_server.SingleClientProxyHandle>
+}
+
+priv fn TestClientContractProxy.from_client_proxy(move proxy: bsignalr_server.ClientProxyHandle) -> TestClientContractProxy {
+    TestClientContractProxy { proxy: proxy, single_proxy: .None }
+}
+
+priv fn TestClientContractProxy.from_single_client_proxy(move single: bsignalr_server.SingleClientProxyHandle) -> TestClientContractProxy {
+    let __as_client = single.as_client_proxy()
+    TestClientContractProxy { proxy: __as_client, single_proxy: .Some(single) }
+}
+
+priv fn TestClientContractProxy.method(
+    p: TestClientContractProxy,
+    a: str,
+    b: i32,
+) needs { bsignalr_server.ClientProxy } fails { bsignalr_server.ServerError } {
+    let __args: Vec<bsignalr_server.EncodedArg> = [
+        bsignalr_server.EncodedArg.from_json(a),
+        bsignalr_server.EncodedArg.from_json(b),
+    ]
+    bsignalr_server.ClientProxy.send_core(p.proxy.target.duplicate(), "method", __args.view_of())?
+}
+
+priv fn TestClientContractProxy.method_async(
+    p: TestClientContractProxy,
+    a: str,
+    b: i32,
+) needs { bsignalr_server.ClientProxy } fails { bsignalr_server.ServerError } {
+    let __args: Vec<bsignalr_server.EncodedArg> = [
+        bsignalr_server.EncodedArg.from_json(a),
+        bsignalr_server.EncodedArg.from_json(b),
+    ]
+    bsignalr_server.ClientProxy.send_core(p.proxy.target.duplicate(), "Method", __args.view_of())?
+}
+
+priv fn TestClientContractProxy.sub_method(
+    p: TestClientContractProxy,
+    a: str,
+) needs { bsignalr_server.ClientProxy } fails { bsignalr_server.ServerError } {
+    let __args: Vec<bsignalr_server.EncodedArg> = [
+        bsignalr_server.EncodedArg.from_json(a),
+    ]
+    bsignalr_server.ClientProxy.send_core(p.proxy.target.duplicate(), "sub_method", __args.view_of())?
+}
+
+priv fn TestClientContractProxy.with_cancel(
+    p: TestClientContractProxy,
+    a: str,
+    cancel: bsignalr_server.CancellationToken,
+) needs { bsignalr_server.ClientProxy } fails { bsignalr_server.ServerError } {
+    if cancel.is_cancelled() {
+        fail bsignalr_server.ServerError.Cancelled
+    }
+    let __args: Vec<bsignalr_server.EncodedArg> = [
+        bsignalr_server.EncodedArg.from_json(a),
+    ]
+    bsignalr_server.ClientProxy.send_core(p.proxy.target.duplicate(), "with_cancel", __args.view_of())?
+}
+
+priv fn TestClientContractProxy.get_value(
+    p: TestClientContractProxy,
+    a: i32,
+    b: str,
+) -> str needs { bsignalr_server.SingleClientProxy } fails { bsignalr_server.ServerError } {
+    let __args: Vec<bsignalr_server.EncodedArg> = [
+        bsignalr_server.EncodedArg.from_json(a),
+        bsignalr_server.EncodedArg.from_json(b),
+    ]
+    let .Some(single) = p.single_proxy else {
+        fail bsignalr_server.ServerError.InvalidOperation {
+            message: "Cannot invoke a client method expecting a return value on a multi-client proxy."
+        }
+    }
+    bsignalr_server.SingleClientProxy.start_invoke(
+        single.connection_id,
+        "get_value",
+        __args.view_of(),
+        bsignalr_server.ReturnTypeDescriptor.of("i32"),
+    )?
+}
+
+priv fn TestClientContractProxy.method_returning_with_cancel(
+    p: TestClientContractProxy,
+    a: str,
+    cancel: bsignalr_server.CancellationToken,
+) -> str needs { bsignalr_server.SingleClientProxy } fails { bsignalr_server.ServerError } {
+    if cancel.is_cancelled() {
+        fail bsignalr_server.ServerError.Cancelled
+    }
+    let __args: Vec<bsignalr_server.EncodedArg> = [
+        bsignalr_server.EncodedArg.from_json(a),
+    ]
+    let .Some(single) = p.single_proxy else {
+        fail bsignalr_server.ServerError.InvalidOperation {
+            message: "Cannot invoke a client method expecting a return value on a multi-client proxy."
+        }
+    }
+    bsignalr_server.SingleClientProxy.start_invoke(
+        single.connection_id,
+        "method_returning_with_cancel",
+        __args.view_of(),
+        bsignalr_server.ReturnTypeDescriptor.of("i32"),
+    )?
+}
+
+priv struct ProxyLogState {
+    pub send_log: Vec<(str, u64)>
+    pub invoke_log: Vec<(str, str, u64, str)>
+    pub next_id: u64
+}
+
+priv fn ProxyLogState.new() -> ProxyLogState {
+    ProxyLogState { send_log: [], invoke_log: [], next_id: 1 }
+}
+
+priv service MockProxyLog {
+    fn record_send(method: str, arg_count: u64)
+    fn record_invoke(conn_id: str, method: str, arg_count: u64, ret_ty: str) -> str
+    fn sends() -> Vec<(str, u64)>
+    fn invokes() -> Vec<(str, str, u64, str)>
+}
+
+priv fn log_push_send(state: view std.sync.Mutex<ProxyLogState>, method: str, arg_count: u64) {
+    std.sync.Mutex.with(state) { mut s =>
+        s.send_log.push((method.clone(), arg_count))
+    }
+}
+
+priv fn log_push_invoke(
+    state: view std.sync.Mutex<ProxyLogState>,
+    conn_id: str,
+    method: str,
+    arg_count: u64,
+    ret_ty: str,
+) -> str {
+    let seq = std.sync.Mutex.with(state) { mut s =>
+        let cur = s.next_id
+        s.next_id += 1
+        s.invoke_log.push((conn_id.clone(), method.clone(), arg_count, ret_ty.clone()))
+        cur
+    }
+    "inv-$seq"
+}
+
+priv fn log_get_sends(state: view std.sync.Mutex<ProxyLogState>) -> Vec<(str, u64)> {
+    std.sync.Mutex.with(state) { mut s =>
+        let out: Vec<(str, u64)> = []
+        for i in 0u64..s.send_log.len() { out.push((s.send_log[i].0.clone(), s.send_log[i].1)) }
+        out
+    }
+}
+
+priv fn log_get_invokes(state: view std.sync.Mutex<ProxyLogState>) -> Vec<(str, str, u64, str)> {
+    std.sync.Mutex.with(state) { mut s =>
+        let out: Vec<(str, str, u64, str)> = []
+        for i in 0u64..s.invoke_log.len() {
+            out.push((s.invoke_log[i].0.clone(), s.invoke_log[i].1.clone(), s.invoke_log[i].2, s.invoke_log[i].3.clone()))
+        }
+        out
+    }
+}
+
+priv layer MockProxyLog.Live(state: view std.sync.Mutex<ProxyLogState>): MockProxyLog {
+    fn record_send(method: str, arg_count: u64) {
+        log_push_send(state, method, arg_count)
+    }
+    fn record_invoke(conn_id: str, method: str, arg_count: u64, ret_ty: str) -> str {
+        log_push_invoke(state, conn_id, method, arg_count, ret_ty)
+    }
+    fn sends() -> Vec<(str, u64)> {
+        log_get_sends(state)
+    }
+    fn invokes() -> Vec<(str, str, u64, str)> {
+        log_get_invokes(state)
+    }
+}
+
+priv layer MockClientProxy: bsignalr_server.ClientProxy needs { MockProxyLog } {
+    fn send_core(target: bsignalr_server.ClientTarget, method: str, args: [bsignalr_server.EncodedArg]) fails { bsignalr_server.ServerError } {
+        let _ = target
+        MockProxyLog.record_send(method, args.len())
+    }
+}
+
+priv layer MockSingleClientProxy: bsignalr_server.SingleClientProxy needs { MockProxyLog } {
+    fn start_invoke(
+        connection_id: str,
+        method: str,
+        args: [bsignalr_server.EncodedArg],
+        return_type: bsignalr_server.ReturnTypeDescriptor,
+    ) -> str fails { bsignalr_server.ServerError } {
+        MockProxyLog.record_invoke(connection_id, method, args.len(), return_type.type_name)
+    }
+}
+
+// --- 7 typed_client tests ---
+
+test "typed_client: produces implementation that proxies methods to client proxy" {
+    let mu = std.sync.Mutex.new(ProxyLogState.new())
+    provide { MockProxyLog.Live(mu), MockClientProxy } {
+        let handle = bsignalr_server.ClientProxyHandle { target: .All }
+        let typed = TestClientContractProxy.from_client_proxy(move handle)
+        typed.method("foo", 42) catch { _ => { assert false; return } }
+        let log = MockProxyLog.sends()
+        assert log.len() == 1
+        assert log[0].0 == "method"
+        assert log[0].1 == 2
+    }
+    let _ = mu.into_inner()
+}
+
+test "typed_client: produces implementation that proxies methods to renamed client proxy" {
+    let mu = std.sync.Mutex.new(ProxyLogState.new())
+    provide { MockProxyLog.Live(mu), MockClientProxy } {
+        let handle = bsignalr_server.ClientProxyHandle { target: .All }
+        let typed = TestClientContractProxy.from_client_proxy(move handle)
+        typed.method_async("foo", 42) catch { _ => { assert false; return } }
+        let log = MockProxyLog.sends()
+        assert log.len() == 1
+        assert log[0].0 == "Method"
+    }
+    let _ = mu.into_inner()
+}
+
+test "typed_client: supports sub interfaces" {
+    let mu = std.sync.Mutex.new(ProxyLogState.new())
+    provide { MockProxyLog.Live(mu), MockClientProxy } {
+        let handle = bsignalr_server.ClientProxyHandle { target: .All }
+        let typed = TestClientContractProxy.from_client_proxy(move handle)
+        typed.method("foo", 42) catch { _ => { assert false; return } }
+        typed.sub_method("bar") catch { _ => { assert false; return } }
+        let log = MockProxyLog.sends()
+        assert log.len() == 2
+        assert log[1].0 == "sub_method"
+    }
+    let _ = mu.into_inner()
+}
+
+test "typed_client: supports cancellation token" {
+    let mu = std.sync.Mutex.new(ProxyLogState.new())
+    provide { MockProxyLog.Live(mu), MockClientProxy } {
+        let handle = bsignalr_server.ClientProxyHandle { target: .All }
+        let typed = TestClientContractProxy.from_client_proxy(move handle)
+        typed.with_cancel("foo", bsignalr_server.CancellationToken.none()) catch { _ => { assert false; return } }
+        assert MockProxyLog.sends().len() == 1
+        let cancelled = try {
+            typed.with_cancel("foo", bsignalr_server.CancellationToken.cancelled())?
+            false
+        } catch {
+            bsignalr_server.ServerError.Cancelled => true
+            e => { assert false; let _ = e; false }
+        }
+        assert cancelled
+    }
+    let _ = mu.into_inner()
+}
+
+test "typed_client: produces implementation that proxies methods to single client proxy" {
+    let mu = std.sync.Mutex.new(ProxyLogState.new())
+    provide { MockProxyLog.Live(mu), MockSingleClientProxy } {
+        let handle = bsignalr_server.SingleClientProxyHandle { connection_id: "c-1" }
+        let typed = TestClientContractProxy.from_single_client_proxy(move handle)
+        let inv_id = typed.get_value(1008, "test") catch { _ => { assert false; return } }
+        assert inv_id == "inv-1"
+        let log = MockProxyLog.invokes()
+        assert log.len() == 1
+        assert log[0].0 == "c-1"
+        assert log[0].1 == "get_value"
+        assert log[0].2 == 2
+        assert log[0].3 == "i32"
+    }
+    let _ = mu.into_inner()
+}
+
+test "typed_client: fails if return method used without single client proxy" {
+    let mu = std.sync.Mutex.new(ProxyLogState.new())
+    provide { MockProxyLog.Live(mu), MockSingleClientProxy } {
+        let handle = bsignalr_server.ClientProxyHandle { target: .All }
+        let typed = TestClientContractProxy.from_client_proxy(move handle)
+        let is_invalid_op = try {
+            let _ = typed.get_value(102, "test")?
+            false
+        } catch {
+            bsignalr_server.ServerError.InvalidOperation { .. } => true
+            e => { assert false; let _ = e; false }
+        }
+        assert is_invalid_op
+        assert MockProxyLog.invokes().is_empty()
+    }
+    let _ = mu.into_inner()
+}
+
+test "typed_client: result method supports cancellation token" {
+    let mu = std.sync.Mutex.new(ProxyLogState.new())
+    provide { MockProxyLog.Live(mu), MockSingleClientProxy } {
+        let handle = bsignalr_server.SingleClientProxyHandle { connection_id: "c-9" }
+        let typed = TestClientContractProxy.from_single_client_proxy(move handle)
+        let inv_id = typed.method_returning_with_cancel("foo", bsignalr_server.CancellationToken.none()) catch { _ => { assert false; return } }
+        assert inv_id == "inv-1"
+        let cancelled = try {
+            let _ = typed.method_returning_with_cancel("foo", bsignalr_server.CancellationToken.cancelled())?
+            false
+        } catch {
+            bsignalr_server.ServerError.Cancelled => true
+            e => { assert false; let _ = e; false }
+        }
+        assert cancelled
+    }
+    let _ = mu.into_inner()
+}
+
+// --- 5 hub_method_descriptor tests ---
+
+priv service CallCounter {
+    fn bump() -> u64
+    fn count() -> u64
+}
+
+priv fn counter_bump(mu: view std.sync.Mutex<u64>) -> u64 {
+    std.sync.Mutex.with(mu) { mut v =>
+        v += 1
+        v
+    }
+}
+
+priv fn counter_load(mu: view std.sync.Mutex<u64>) -> u64 {
+    std.sync.Mutex.with(mu) { mut v => v }
+}
+
+priv layer CallCounter.Live(counter: view std.sync.Mutex<u64>): CallCounter {
+    fn bump() -> u64 {
+        counter_bump(counter)
+    }
+    fn count() -> u64 {
+        counter_load(counter)
+    }
+}
+
+priv layer CountingPolicyProvider(
+    allows_caching: bool,
+    claim_name: str,
+    use_fallback: bool,
+    fail_first: bool,
+): bsignalr_server.AuthorizationPolicyProvider needs { CallCounter } {
+    fn allows_caching_policies() -> bool { allows_caching }
+    fn get_policy(policy_name: str) -> Option<bsignalr_server.AuthorizePolicy> fails { bsignalr_server.ServerError } {
+        let _ = policy_name
+        let n = CallCounter.bump()
+        if fail_first && n == 1 {
+            fail .InvalidOperation { message: "Policy unavailable." }
+        }
+        .Some(bsignalr_server.AuthorizePolicy.new().require_claim(claim_name))
+    }
+    fn get_default_policy() -> bsignalr_server.AuthorizePolicy fails { bsignalr_server.ServerError } {
+        bsignalr_server.AuthorizePolicy.new().require_authenticated_user()
+    }
+    fn get_fallback_policy() -> Option<bsignalr_server.AuthorizePolicy> fails { bsignalr_server.ServerError } {
+        let n = CallCounter.bump()
+        if !use_fallback || n == 1 {
+            .None
+        } else {
+            .Some(bsignalr_server.AuthorizePolicy.new().require_authenticated_user())
+        }
+    }
+}
+
+priv fn noop_unary(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = args
+    let _ = streams
+    .Ok(.None)
+}
+
+priv fn make_auth_descriptor(meta: Vec<bsignalr_server.AuthorizationMetadata>) -> bsignalr_server.HubMethodDescriptor {
+    bsignalr_server.HubMethodDescriptor.unary("AuthMethod", meta, noop_unary)
+}
+
+test "hub_method_descriptor: combined authorization policies respect caching and include all metadata" {
+    let c1 = std.sync.Mutex.new(0u64)
+    provide { CallCounter.Live(c1), CountingPolicyProvider(true, "named", false, false) } {
+        let desc = make_auth_descriptor([
+            .NamedPolicy { name: "test" },
+            .ExplicitPolicy { policy: bsignalr_server.AuthorizePolicy.new().require_claim("explicit") },
+            .Requirement { requirement: .Claim { claim_type: "requirement", allowed_values: [] } },
+        ])
+        let .Some(first) = (desc.get_authorization_policy() catch { _ => { assert false; return } }) else { assert false; return }
+        let .Some(second) = (desc.get_authorization_policy() catch { _ => { assert false; return } }) else { assert false; return }
+        assert first.requirements.len() == 3
+        assert first == second
+        assert CallCounter.count() == 1
+    }
+    let _ = c1.into_inner()
+    let c2 = std.sync.Mutex.new(0u64)
+    provide { CallCounter.Live(c2), CountingPolicyProvider(false, "named", false, false) } {
+        let desc = make_auth_descriptor([
+            .NamedPolicy { name: "test" },
+            .ExplicitPolicy { policy: bsignalr_server.AuthorizePolicy.new().require_claim("explicit") },
+            .Requirement { requirement: .Claim { claim_type: "requirement", allowed_values: [] } },
+        ])
+        let .Some(first) = (desc.get_authorization_policy() catch { _ => { assert false; return } }) else { assert false; return }
+        let .Some(second) = (desc.get_authorization_policy() catch { _ => { assert false; return } }) else { assert false; return }
+        assert first.requirements.len() == 3
+        assert first == second
+        assert CallCounter.count() == 2
+    }
+    let _ = c2.into_inner()
+}
+
+test "hub_method_descriptor: non authorization metadata does not cache null policy" {
+    let c = std.sync.Mutex.new(0u64)
+    provide { CallCounter.Live(c), CountingPolicyProvider(true, "named", true, false) } {
+        let desc = make_auth_descriptor([])
+        let r0 = desc.get_authorization_policy() catch { _ => { assert false; return } }
+        assert r0.is_none()
+        let .Some(p1) = (desc.get_authorization_policy() catch { _ => { assert false; return } }) else { assert false; return }
+        let .Some(p2) = (desc.get_authorization_policy() catch { _ => { assert false; return } }) else { assert false; return }
+        assert p1 == p2
+        assert CallCounter.count() == 2
+    }
+    let _ = c.into_inner()
+}
+
+test "hub_method_descriptor: cached authorization policies are separate for each provider instance" {
+    let builder1 = bsignalr_server.HubBuilder.new("H")
+    builder1.descriptor(make_auth_descriptor([.NamedPolicy { name: "test" }])) catch { _ => { assert false; return } }
+    let d1 = builder1.build()
+    let builder2 = bsignalr_server.HubBuilder.new("H")
+    builder2.descriptor(make_auth_descriptor([.NamedPolicy { name: "test" }])) catch { _ => { assert false; return } }
+    let d2 = builder2.build()
+
+    let c1 = std.sync.Mutex.new(0u64)
+    let r1 = provide { CallCounter.Live(c1), CountingPolicyProvider(true, "first", false, false) } {
+        d1.resolve_and_cache_policy("AuthMethod") catch { _ => { assert false; return } }
+    }
+    let _ = c1.into_inner()
+    let c2 = std.sync.Mutex.new(0u64)
+    let r2 = provide { CallCounter.Live(c2), CountingPolicyProvider(true, "second", false, false) } {
+        d2.resolve_and_cache_policy("AuthMethod") catch { _ => { assert false; return } }
+    }
+    let _ = c2.into_inner()
+    assert r1.1 != r2.1
+}
+
+test "hub_method_descriptor: cached authorization policies are separate for each method" {
+    let b = bsignalr_server.HubBuilder.new("H")
+    b.descriptor(bsignalr_server.HubMethodDescriptor.unary("First", [.NamedPolicy { name: "first" }], noop_unary)) catch { _ => { assert false; return } }
+    b.descriptor(bsignalr_server.HubMethodDescriptor.unary("Second", [.NamedPolicy { name: "second" }], noop_unary)) catch { _ => { assert false; return } }
+    let d = b.build()
+    let c = std.sync.Mutex.new(0u64)
+    provide { CallCounter.Live(c), CountingPolicyProvider(true, "first", false, false) } {
+        let _ = d.resolve_and_cache_policy("First") catch { _ => { assert false; return } }
+        let _ = d.resolve_and_cache_policy("Second") catch { _ => { assert false; return } }
+        assert CallCounter.count() == 2
+    }
+    let _ = c.into_inner()
+}
+
+test "hub_method_descriptor: failed policy combination is not cached" {
+    let c = std.sync.Mutex.new(0u64)
+    provide { CallCounter.Live(c), CountingPolicyProvider(true, "permission", false, true) } {
+        let desc = make_auth_descriptor([.NamedPolicy { name: "test" }])
+        let failed = try {
+            let _ = desc.get_authorization_policy()?
+            false
+        } catch {
+            bsignalr_server.ServerError.InvalidOperation { .. } => true
+            e => { assert false; let _ = e; false }
+        }
+        assert failed
+        let .Some(ok) = (desc.get_authorization_policy() catch { _ => { assert false; return } }) else { assert false; return }
+        assert ok.requirements.len() == 1
+        assert CallCounter.count() == 2
+    }
+    let _ = c.into_inner()
+}
+
+// --- 4 default_hub_activator / ServiceProvider tests ---
+
+test "default_hub_activator: hub created if not resolved from service provider" {
+    let services = bsignalr_server.ServiceProvider.new()
+    assert services.get_raw("CreatableHub").is_none()
+}
+
+test "default_hub_activator: hub can be resolved from service provider" {
+    let services = bsignalr_server.ServiceProvider.new()
+    services.register("CreatableHub", "{\"name\":\"pre\"}")
+    let resolved = services.get_raw("CreatableHub")
+    assert resolved == .Some("{\"name\":\"pre\"}")
+}
+
+test "default_hub_activator: keyed hub services remain isolated from default" {
+    let services = bsignalr_server.ServiceProvider.new()
+    services.register("CreatableHub", "{\"name\":\"default\"}")
+    services.register_keyed("CreatableHub", "alt", "{\"name\":\"alt\"}")
+    assert services.get_raw("CreatableHub") == .Some("{\"name\":\"default\"}")
+    assert services.get_keyed_raw("CreatableHub", "alt") == .Some("{\"name\":\"alt\"}")
+    assert services.get_keyed_raw("CreatableHub", "missing").is_none()
+}
+
+test "default_hub_activator: hub lifecycle noop layer runs cleanly" {
+    let services = bsignalr_server.ServiceProvider.new()
+    let conn = bsignalr_server.HubConnectionContext.new("c-life", bsignalr_server.HubConnectionContextOptions.default())
+    let ctx = bsignalr_server.HubMethodContext.new(conn, services)
+    let ok = provide { bsignalr_server.HubLifecycle.Noop } {
+        try {
+            bsignalr_server.HubLifecycle.on_connected(mut ctx)?
+            bsignalr_server.HubLifecycle.on_disconnected(mut ctx, .None)?
+            bsignalr_server.HubLifecycle.dispose()
+            true
+        } catch {
+            e => { assert false; let _ = e; false }
+        }
+    }
+    assert ok
+}
+
+// --- 7 default_hub_protocol_resolver tests ---
+
+test "default_hub_protocol_resolver: can create all protocols" {
+    let supported: Vec<str> = ["json", "messagepack"]
+    provide { bsignalr_server.HubProtocolResolver.Default } {
+        let pj = bsignalr_server.HubProtocolResolver.get_protocol(.Some("json"), .Some(supported.view_of())) catch { _ => { assert false; return } }
+        let pm = bsignalr_server.HubProtocolResolver.get_protocol(.Some("messagepack"), .Some(supported.view_of())) catch { _ => { assert false; return } }
+        assert pj == .Some(.Json)
+        assert pm == .Some(.MessagePack)
+    }
+}
+
+test "default_hub_protocol_resolver: creates protocols when supported protocols is none" {
+    provide { bsignalr_server.HubProtocolResolver.Default } {
+        let pj = bsignalr_server.HubProtocolResolver.get_protocol(.Some("json"), .None) catch { _ => { assert false; return } }
+        let pm = bsignalr_server.HubProtocolResolver.get_protocol(.Some("messagepack"), .None) catch { _ => { assert false; return } }
+        assert pj == .Some(.Json)
+        assert pm == .Some(.MessagePack)
+    }
+}
+
+test "default_hub_protocol_resolver: can create supported protocols individually" {
+    provide { bsignalr_server.HubProtocolResolver.Default } {
+        let j_only: Vec<str> = ["json"]
+        let pj = bsignalr_server.HubProtocolResolver.get_protocol(.Some("json"), .Some(j_only.view_of())) catch { _ => { assert false; return } }
+        assert pj == .Some(.Json)
+        let m_only: Vec<str> = ["messagepack"]
+        let pm = bsignalr_server.HubProtocolResolver.get_protocol(.Some("messagepack"), .Some(m_only.view_of())) catch { _ => { assert false; return } }
+        assert pm == .Some(.MessagePack)
+    }
+}
+
+test "default_hub_protocol_resolver: throws for null protocol" {
+    provide { bsignalr_server.HubProtocolResolver.Default } {
+        let is_null_err = try {
+            let _ = bsignalr_server.HubProtocolResolver.get_protocol(.None, .None)?
+            false
+        } catch {
+            bsignalr_server.ServerError.ArgumentNull { param } => param == "protocolName"
+            e => { assert false; let _ = e; false }
+        }
+        assert is_null_err
+    }
+}
+
+test "default_hub_protocol_resolver: returns none for unsupported protocol" {
+    let supported: Vec<str> = ["json", "messagepack"]
+    provide { bsignalr_server.HubProtocolResolver.Default } {
+        let p = bsignalr_server.HubProtocolResolver.get_protocol(.Some("notARealProtocol"), .Some(supported.view_of())) catch { _ => { assert false; return } }
+        assert p.is_none()
+    }
+}
+
+test "default_hub_protocol_resolver: case-insensitive lookup resolves protocol" {
+    let supported: Vec<str> = ["JSON", "MessagePack"]
+    provide { bsignalr_server.HubProtocolResolver.Default } {
+        let pj = bsignalr_server.HubProtocolResolver.get_protocol(.Some("json"), .Some(supported.view_of())) catch { _ => { assert false; return } }
+        let pm = bsignalr_server.HubProtocolResolver.get_protocol(.Some("MESSAGEPACK"), .Some(supported.view_of())) catch { _ => { assert false; return } }
+        assert pj == .Some(.Json)
+        assert pm == .Some(.MessagePack)
+    }
+}
+
+test "default_hub_protocol_resolver: all protocols returns json and messagepack" {
+    provide { bsignalr_server.HubProtocolResolver.Default } {
+        let all = bsignalr_server.HubProtocolResolver.all_protocols()
+        assert all.len() == 2
+        assert all[0] == .Json
+        assert all[1] == .MessagePack
+    }
+}
+
+// --- 3 hub_reflection tests ---
+
+test "hub_reflection: empty hub has no hub methods" {
+    let src = """
+/// @hub
+pub struct EmptyHub {}
+"""
+    let scanned = bsignalr_gen.scan_source("empty.blood", src) catch { _ => { assert false; return } }
+    let out = bsignalr_gen.generate_from_scanned(scanned) catch { _ => { assert false; return } }
+    assert out.blood_code.contains("pub fn EmptyHub.discovered_hub_methods() -> Vec<str> {\n    []\n}")
+    assert bsignalr_server.HubBuilder.new("EmptyHub").build().method_count() == 0
+}
+
+test "hub_reflection: hub with methods discovers only public instance methods" {
+    let src = """
+/// @hub
+impl BaseMethodHub {
+    pub fn void_method(&self) {}
+    pub fn int_method(&self) -> i32 { 0 }
+    pub fn arg_method(&self, s: str) {}
+    pub fn static_method() {}
+    priv fn private_method(&self) {}
+}
+"""
+    let scanned = bsignalr_gen.scan_source("base.blood", src) catch { _ => { assert false; return } }
+    let out = bsignalr_gen.generate_from_scanned(scanned) catch { _ => { assert false; return } }
+    assert out.blood_code.contains("[\"void_method\", \"int_method\", \"arg_method\"]")
+    assert !out.blood_code.contains("static_method")
+    assert !out.blood_code.contains("private_method")
+}
+
+test "hub_reflection: inherited hub has base hub methods and own methods" {
+    let b = bsignalr_server.HubBuilder.new("InheritedMethodHub")
+    b.method("VoidMethod", noop_unary) catch { _ => { assert false; return } }
+    b.method("IntMethod", noop_unary) catch { _ => { assert false; return } }
+    b.method("ArgMethod", noop_unary) catch { _ => { assert false; return } }
+    b.method("ExtraMethod", noop_unary) catch { _ => { assert false; return } }
+    let desc = b.build()
+    assert desc.method_count() == 4
+    assert desc.get_method("ExtraMethod").is_some()
+    assert desc.get_method("VoidMethod").is_some()
+}

@@ -1,12 +1,269 @@
 namespace bsignalr_gen
 
+// Two-stage Blood SignalR codegen CLI:
+//   bsignalr_gen --input <path> [--out <file>] [--check]
+
+priv const USAGE: str = "usage: bsignalr_gen --input <path> [--out <file>] [--check]\n"
+
 /// Returns the tool version matching the BSignalR workspace.
 pub fn tool_version() -> str {
     "1.2.0"
 }
 
-/// CLI entry point for `bsignalr_gen` (stub in Wave 0).
-pub fn main() -> u8 {
-    let _ = bsignalr_protocol.protocol_name(.Json)
-    0
+/// Parsed CLI command for `bsignalr_gen`.
+@derive(Eq, Show)
+pub enum CliCommand {
+    /// Prints CLI usage and exits `0`.
+    Help
+    /// Scans `--input`, validates rules, emits `*_gen.blood`, and writes or checks `--out`.
+    Generate {
+        input_path: str
+        out_file: Option<str>
+        check_only: bool
+    }
+}
+
+/// Deterministic outputs produced by one codegen pass.
+@derive(Eq, Show)
+pub struct GeneratedOutputs {
+    pub blood_code: str
+    pub hub_count: u64
+    pub client_count: u64
+}
+
+/// Error produced by CLI parsing, process invocation, or file I/O.
+@derive(Eq, Show)
+pub struct CliError {
+    pub message: str
+}
+
+/// Formats this CLI error message.
+pub fn CliError.to_str(err: CliError) -> str {
+    err.message.clone()
+}
+
+priv fn cli_err(message: str) -> CliError {
+    CliError { message: message.clone() }
+}
+
+/// Parses command-line arguments (excluding `argv[0]`).
+pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
+    if args.len() == 0 {
+        return .Help
+    }
+    let input_path: Option<str> = .None
+    let out_file: Option<str> = .None
+    let check_only = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        } else if arg == "--check" {
+            check_only = true
+            i += 1
+        } else if arg == "--input" {
+            if i + 1 >= args.len() {
+                fail cli_err("missing value for `--input`")
+            }
+            if input_path.is_some() {
+                fail cli_err("duplicate `--input` flag")
+            }
+            input_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if arg == "--out" {
+            if i + 1 >= args.len() {
+                fail cli_err("missing value for `--out`")
+            }
+            if out_file.is_some() {
+                fail cli_err("duplicate `--out` flag")
+            }
+            out_file = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            fail cli_err("unknown argument `$arg`")
+        }
+    }
+    let .Some(target) = input_path else {
+        fail cli_err("missing required `--input <path>` argument")
+    }
+    if check_only && out_file.is_none() {
+        fail cli_err("`--check` requires `--out <file>`")
+    }
+    .Generate {
+        input_path: target,
+        out_file: move out_file,
+        check_only: check_only,
+    }
+}
+
+priv fn infer_namespace(bundle: ValidatedBundle) -> str {
+    for h in bundle.hubs {
+        if !h.namespace_name.is_empty() {
+            return h.namespace_name.clone()
+        }
+    }
+    for c in bundle.clients {
+        if !c.namespace_name.is_empty() {
+            return c.namespace_name.clone()
+        }
+    }
+    ""
+}
+
+/// Validates and emits `*_gen.blood` code from a pre-scanned source bundle.
+pub fn generate_from_scanned(scanned: ScannedSource) -> GeneratedOutputs fails { CodegenDiagnostic } {
+    let bundle = validate_bundle(scanned.containers.view_of(), scanned.methods.view_of())?
+    let ns = infer_namespace(bundle)
+    let hub_count = bundle.hubs.len()
+    let client_count = bundle.clients.len()
+    let blood_code = emit_generated_blood(ns, bundle)
+    GeneratedOutputs {
+        blood_code: blood_code,
+        hub_count: hub_count,
+        client_count: client_count,
+    }
+}
+
+priv fn collect_blood_paths(target: str, mut out: Vec<str>) needs { std.sys.Fs } fails { CliError } {
+    if target.ends_with(".blood") {
+        if !target.ends_with("_gen.blood") {
+            out.push(target.clone())
+        }
+        return
+    }
+    let entries = std.sys.Fs.list(target) catch {
+        e => fail cli_err("failed to list `$target`: ${e.path}")
+    }
+    for entry in entries {
+        let name = entry.name
+        if name == ".blood" || name == "target" || name == ".git" {
+            continue
+        }
+        let child = std.path.join(target, name)
+        match entry.kind {
+            .Dir => collect_blood_paths(child, mut out)?
+            .File => {
+                if name.ends_with(".blood") && !name.ends_with("_gen.blood") {
+                    out.push(child)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn run_blood_map_json(target: str, use_all: bool) -> str needs { std.sys.Process } fails { CliError } {
+    let cmd = std.sys.command("blood")
+    cmd.args.push("--json")
+    cmd.args.push("map")
+    cmd.args.push(target.clone())
+    if use_all {
+        cmd.args.push("--all")
+    } else {
+        cmd.args.push("--sig")
+        cmd.args.push("--docs")
+    }
+    let output = std.sys.run_bytes(cmd, 0) catch {
+        e => fail cli_err("failed to invoke `blood map`: ${e.path}")
+    }
+    match output.status {
+        .Code { code: 0 } => std.text.from_utf8_lossy(output.stdout.view_of())
+        .Code { code } => {
+            let err_text = std.text.from_utf8_lossy(output.stderr.view_of())
+            fail cli_err("`blood map` exited with status $code: $err_text")
+        }
+        _ => fail cli_err("`blood map` terminated abnormally")
+    }
+}
+
+priv fn generate_from_input(target: str) -> GeneratedOutputs needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let paths: Vec<str> = []
+    collect_blood_paths(target, mut paths)?
+    paths.sort()
+    let sources: Vec<(str, str)> = []
+    for p in paths {
+        let text = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { path, .. } => fail cli_err("failed to read `$path`")
+            std.Malformed { .. } => fail cli_err("file `$p` is not valid UTF-8")
+        }
+        sources.push((p.clone(), text))
+    }
+    // Blood `0.0.19` forbids combining `--all` with `--sig --docs`; run them separately.
+    let sig_docs_json = run_blood_map_json(target, false)?
+    let all_json = run_blood_map_json(target, true)?
+    let scanned = scan_with_map(sig_docs_json, all_json, sources.view_of()) catch {
+        err => fail cli_err("[${err.rule_id()}] ${err.to_str()}")
+    }
+    generate_from_scanned(scanned) catch {
+        err => fail cli_err("[${err.rule_id()}] ${err.to_str()}")
+    }
+}
+
+/// Writes `expected` to `path`, or in `--check` mode fails if `path` is missing or drifted.
+pub fn write_or_check(path: str, expected: str, check_only: bool) needs { std.sys.Fs } fails { CliError } {
+    if check_only {
+        let actual = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail cli_err("missing generated file `$path`")
+            std.Malformed { .. } => fail cli_err("generated file `$path` is not valid UTF-8")
+        }
+        if actual != expected {
+            fail cli_err("generated file `$path` is out of date")
+        }
+    } else {
+        std.sys.write_text(path, expected) catch {
+            std.sys.IoError { .. } => fail cli_err("failed to write `$path`")
+        }
+    }
+}
+
+/// Runs the `bsignalr_gen` CLI with explicit argument slice and returns an exit code.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cmd = parse_cli_args(args) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: ${err.message}\n$USAGE")
+            return 2
+        }
+    }
+    match cmd {
+        .Help => {
+            let bytes = std.bytes.of_str(USAGE)
+            std.sys.Stdio.write_out(bytes.view_of()) catch {
+                std.sys.IoError { .. } => return 1
+            }
+            0
+        }
+        .Generate { input_path, out_file, check_only } => {
+            let outputs = generate_from_input(input_path) catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: ${err.message}")
+                    return 1
+                }
+            }
+            match out_file {
+                .None => {
+                    let bytes = std.bytes.of_str(outputs.blood_code)
+                    std.sys.Stdio.write_out(bytes.view_of()) catch {
+                        std.sys.IoError { .. } => return 1
+                    }
+                    0
+                }
+                .Some(p) => {
+                    write_or_check(p, outputs.blood_code, check_only) catch {
+                        err => {
+                            std.sys.Stdio.eprintln("error: ${err.message}")
+                            return 1
+                        }
+                    }
+                    0
+                }
+            }
+        }
+    }
+}
+
+/// CLI entry point for `bsignalr_gen`.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    run_cli(args.view_of())
 }
