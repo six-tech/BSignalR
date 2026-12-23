@@ -329,6 +329,140 @@ pub fn InvocationContext.fail_call(mut ctx: InvocationContext, message: str) fai
     ctx.outcome = .Some(.Error { message: message.clone() })
 }
 
+priv fn mp_write_str(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    if n <= 31u64 {
+        out.push_byte((0xa0u64 | n).to_u8())
+    } else if n <= 255u64 {
+        out.push_byte(0xd9u8)
+        out.push_byte(n.to_u8())
+    } else if n <= 65_535u64 {
+        out.push_byte(0xdau8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(0xdbu8)
+        out.push_u32_be(n.to_u32())
+    }
+    out.push_str(s)
+}
+
+priv fn mp_write_uint(mut out: std.bytes.Bytes, v: u64) {
+    if v <= 127u64 {
+        out.push_byte(v.to_u8())
+    } else if v <= 255u64 {
+        out.push_byte(0xccu8)
+        out.push_byte(v.to_u8())
+    } else if v <= 65_535u64 {
+        out.push_byte(0xcdu8)
+        out.push_u16_be(v.to_u16())
+    } else if v <= 4_294_967_295u64 {
+        out.push_byte(0xceu8)
+        out.push_u32_be(v.to_u32())
+    } else {
+        out.push_byte(0xcfu8)
+        out.push_u64_be(v)
+    }
+}
+
+priv fn mp_write_int(mut out: std.bytes.Bytes, v: i64) {
+    if v >= 0i64 {
+        mp_write_uint(mut out, v.to_u64())
+    } else if v >= -32i64 {
+        out.push_byte(v.to_u8())
+    } else if v >= -128i64 {
+        out.push_byte(0xd0u8)
+        out.push_byte(v.to_u8())
+    } else if v >= -32_768i64 {
+        out.push_byte(0xd1u8)
+        out.push_u16_be(v.to_u16())
+    } else if v >= -2_147_483_648i64 {
+        out.push_byte(0xd2u8)
+        out.push_u32_be(v.to_u32())
+    } else {
+        out.push_byte(0xd3u8)
+        out.push_u64_be(v.to_u64())
+    }
+}
+
+priv fn mp_write_json_value(v: std.json.Value, mut out: std.bytes.Bytes) fails { bsignalr_protocol.ProtocolError } {
+    match v {
+        std.json.Value.Null => out.push_byte(0xc0u8)
+        std.json.Value.Bool { value } => out.push_byte(if value { 0xc3u8 } else { 0xc2u8 })
+        std.json.Value.Number { value } => {
+            let txt = value.text
+            let has_frac = txt.contains(".") || txt.contains("e") || txt.contains("E")
+            if !has_frac {
+                if txt.starts_with("-") {
+                    let parsed_i: Option<i64> = try { .Some(std.num.parse_i64(txt)?) } catch {
+                        std.Malformed { .. } => .None
+                        std.Overflow { .. } => .None
+                    }
+                    if parsed_i is .Some(iv) {
+                        mp_write_int(mut out, iv)
+                        return
+                    }
+                } else {
+                    let parsed_u: Option<u64> = try { .Some(std.num.parse_u64(txt)?) } catch {
+                        std.Malformed { .. } => .None
+                        std.Overflow { .. } => .None
+                    }
+                    if parsed_u is .Some(uv) {
+                        mp_write_uint(mut out, uv)
+                        return
+                    }
+                }
+            }
+            let fv = try { std.num.parse_f64(txt)? } catch {
+                std.Malformed { .. } => fail bsignalr_protocol.serialization_err("invalid JSON number '$txt' for MessagePack")
+            }
+            out.push_byte(0xcbu8)
+            out.push_u64_be(fv.to_bits())
+        }
+        std.json.Value.Str { value } => mp_write_str(mut out, value)
+        std.json.Value.List { items } => {
+            let n = items.len()
+            if n <= 15u64 {
+                out.push_byte((0x90u64 | n).to_u8())
+            } else if n <= 65_535u64 {
+                out.push_byte(0xdcu8)
+                out.push_u16_be(n.to_u16())
+            } else {
+                out.push_byte(0xddu8)
+                out.push_u32_be(n.to_u32())
+            }
+            for i in 0u64..n {
+                mp_write_json_value(items[i], mut out)?
+            }
+        }
+        std.json.Value.Object { keys, values } => {
+            let n = keys.len()
+            if n <= 15u64 {
+                out.push_byte((0x80u64 | n).to_u8())
+            } else if n <= 65_535u64 {
+                out.push_byte(0xdeu8)
+                out.push_u16_be(n.to_u16())
+            } else {
+                out.push_byte(0xdfu8)
+                out.push_u32_be(n.to_u32())
+            }
+            for i in 0u64..n {
+                mp_write_str(mut out, keys[i])
+                mp_write_json_value(values[i], mut out)?
+            }
+        }
+    }
+}
+
+/// Converts a raw JSON value string into a single raw MessagePack value byte vector.
+pub fn json_raw_to_msgpack(raw: str) -> Vec<u8> fails { bsignalr_protocol.ProtocolError } {
+    let parsed = try { std.json.Value.parse(raw)? } catch {
+        err => fail bsignalr_protocol.serialization_err("invalid JSON payload for MessagePack completion: $err")
+    }
+    let out = std.bytes.Bytes.new()
+    mp_write_json_value(parsed, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
 /// Encodes a client-result `Completion` frame for an inbound server invocation.
 pub fn encode_completion_frame(
     protocol: bsignalr_protocol.HubProtocolKind,
@@ -359,9 +493,9 @@ pub fn encode_completion_frame(
                 let bytes = match outcome {
                     .Void => bsignalr_msgpack.encode_completion_void_with_headers(invocation_id, empty_hdrs)?
                     .Value { value } => {
-                        let raw = match value.as_raw_msgpack() {
-                            .Some(r) => copy_bytes(r)
-                            .None => fail bsignalr_protocol.serialization_err("expected MessagePack completion payload")
+                        let raw = match value {
+                            .MessagePack { bytes } => copy_bytes(bytes.view_of())
+                            .Json { raw: json_text } => json_raw_to_msgpack(json_text)?
                         }
                         bsignalr_msgpack.encode_completion_raw_with_headers(invocation_id, raw.view_of(), empty_hdrs)?
                     }

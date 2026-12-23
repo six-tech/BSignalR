@@ -22,6 +22,9 @@ pub linear struct SignalRClient {
     priv lifecycle: Lifecycle
     priv connection_id: Option<str>
     priv connection_token: str
+    priv last_socket_url: str
+    priv last_http_url: str
+    priv last_auth_override: Option<AuthConfig>
     priv active_kind: Option<bsignalr_protocol.TransportKind>
     priv transport: ActiveTransport
     priv text_records: bsignalr_protocol.TextRecords
@@ -50,6 +53,9 @@ pub fn SignalRClient.new(config: ConnectionConfiguration) -> SignalRClient
         lifecycle: Lifecycle.new()
         connection_id: .None
         connection_token: ""
+        last_socket_url: ""
+        last_http_url: ""
+        last_auth_override: .None
         active_kind: .None
         transport: .None
         text_records: bsignalr_protocol.TextRecords.new(max_size)
@@ -99,6 +105,15 @@ pub fn SignalRClient.connection_id(client: SignalRClient) -> Option<str> {
     match client.connection_id {
         .Some(id) => .Some(id.clone())
         .None => .None
+    }
+}
+
+/// Negotiated connection token (`?id=` value on negotiate v1, or `connectionId` on v0).
+pub fn SignalRClient.connection_token(client: SignalRClient) -> Option<str> {
+    if client.connection_token.is_empty() {
+        .None
+    } else {
+        .Some(client.connection_token.clone())
     }
 }
 
@@ -358,6 +373,12 @@ priv fn finalize_open(
     }
     client.connection_id = if data.connection_id.is_empty() { .None } else { .Some(data.connection_id.clone()) }
     client.connection_token = data.connection_token.clone()
+    client.last_socket_url = data.socket_url.clone()
+    client.last_http_url = data.http_url.clone()
+    client.last_auth_override = match data.auth_override {
+        .Some(a) => .Some(a.duplicate())
+        .None => .None
+    }
     client.stateful_enabled = data.use_stateful_reconnect
     if data.use_stateful_reconnect {
         if data.stateful_config is .Some(sr_cfg) {
@@ -512,7 +533,9 @@ pub fn SignalRClient.start_live(mut client: SignalRClient)
     fail Error.transport_unavailable(attempts.view_of(), "could not start any negotiated transport")
 }
 
-priv layer NoopClientTransport: ClientTransport {
+/// Public no-op `ClientTransport` layer for callers driving `SignalRClient.start_live()`
+/// (which owns its live `WsSession`/`SseSession`/`LpSession` transport directly).
+pub layer NoopClientTransport: ClientTransport {
     fn open(_req: TransportOpenRequest) -> u64 fails { Error } {
         fail Error.invalid_state("NoopClientTransport does not open sessions")
     }
@@ -557,7 +580,9 @@ priv fn process_inbound_message(
                     should_process = try { buf.should_process(mt)? } catch {
                         err => fail from_protocol_error(err)
                     }
-                    ack_due = buf.acknowledgement_due()
+                    ack_due = try { buf.take_acknowledgement(ws_now_ms())? } catch {
+                        err => fail from_protocol_error(err)
+                    }
                 }
             }
         }
@@ -942,6 +967,141 @@ pub fn SignalRClient.resume(mut client: SignalRClient)
     }
 }
 
+/// Drops the active physical transport without sending a hub `Close` frame, keeping
+/// `connection_token`, `last_socket_url`, and `StatefulMessageBuffer` intact so `resume_live()`
+/// can reconnect seamlessly on the same stateful logical connection.
+pub fn SignalRClient.drop_transport(mut client: SignalRClient)
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let old = std.mem.replace(mut client.transport, .None)
+    close_active_transport(move old)
+    client.active_kind = .None
+    if client.stateful_enabled {
+        if client.stateful_buffer is .Some(buf) {
+            try { buf.disconnected()? } catch {
+                err => fail from_protocol_error(err)
+            }
+        }
+    }
+    let _ = client.lifecycle.connection_lost()
+}
+
+/// Resumes a stateful live WebSocket connection using the existing `connection_token` and
+/// `last_socket_url` (NO `/negotiate`, NO re-handshake): marks the buffer disconnected if still
+/// attached, opens a fresh `WsSession`, sends the client `Sequence` frame plus any retained
+/// unacknowledged frames, and emits `HubEvent.Reconnected`.
+pub fn SignalRClient.resume_live(mut client: SignalRClient)
+    needs { AccessTokenProvider, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    if !client.stateful_enabled || client.connection_token.is_empty() || client.last_socket_url.is_empty() {
+        fail Error.invalid_state("resume_live() requires an active stateful reconnect session")
+    }
+    let gen = if client.lifecycle.current_status() is .Connected {
+        let old = std.mem.replace(mut client.transport, .None)
+        provide { NoopClientTransport } { close_active_transport(move old) }
+        client.active_kind = .None
+        if client.stateful_buffer is .Some(buf) {
+            try { buf.disconnected()? } catch {
+                err => fail from_protocol_error(err)
+            }
+        }
+        client.lifecycle.begin_reconnect()?
+    } else {
+        let outcome = client.lifecycle.resume()?
+        match outcome {
+            .AlreadyActive => return
+            .Started { generation } => generation
+        }
+    }
+    emit_event(mut client, .Reconnecting { error: .None })
+    let auth_hdr: Option<str> = match client.last_auth_override {
+        .Some(ra) => try { ra.resolve_header()? } catch {
+            err => {
+                let _ = client.lifecycle.fail_attempt(gen)
+                fail err
+            }
+        }
+        .None => try { client.config.auth.resolve_header()? } catch {
+            err => {
+                let _ = client.lifecycle.fail_attempt(gen)
+                fail err
+            }
+        }
+    }
+    let defaults: Vec<(str, str)> = [("User-Agent", user_agent())]
+    let headers = compose_headers(defaults.view_of(), client.config.headers.view_of(), auth_hdr)
+    let req = TransportOpenRequest {
+        kind: .WebSockets
+        url: client.last_socket_url.clone()
+        http_url: client.last_http_url.clone()
+        protocol: client.config.protocol
+        headers
+        connect_timeout_ms: client.config.liveness.connect_timeout_ms
+        long_polling_timeout_ms: client.config.liveness.long_polling_timeout_ms
+        max_message_size: client.config.maximum_message_size
+        allow_insecure: client.config.security.allow_insecure
+        allow_private_ips: client.config.security.allow_private_ips
+    }
+    let session = try { WsSession.open(req, client.config.liveness)? } catch {
+        err => {
+            let _ = client.lifecycle.fail_attempt(gen)
+            fail err
+        }
+    }
+    provide { NoopClientTransport } {
+        put_back_transport(mut client.transport, .LiveWs { session: move session })
+    }
+    client.active_kind = .Some(.WebSockets)
+    client.text_records.clear()
+    client.binary_records.clear()
+    client.pending_frames.clear()
+    if client.stateful_buffer is .Some(buf) {
+        let snap = try { buf.begin_resend()? } catch {
+            err => {
+                let _ = client.lifecycle.fail_attempt(gen)
+                fail from_protocol_error(err)
+            }
+        }
+        let seq_frame = encode_sequence_frame(client.config.protocol, snap.starting_sequence_id)?
+        provide { NoopClientTransport } {
+            try {
+                send_raw_frame(mut client.transport, transport_frame_from_serialized(seq_frame)?)?
+                for i in 0u64..snap.frames.len() {
+                    let tf = transport_frame_from_serialized(snap.frames[i].payload.duplicate())?
+                    send_raw_frame(mut client.transport, tf)?
+                }
+            } catch {
+                err => {
+                    let _ = try { buf.finish_resend(false)?; true } catch {
+                        bsignalr_protocol.ProtocolError.Canceled { .. } => false
+                        bsignalr_protocol.ProtocolError.Protocol { .. } => false
+                        bsignalr_protocol.ProtocolError.Serialization { .. } => false
+                        bsignalr_protocol.ProtocolError.Handshake { .. } => false
+                        bsignalr_protocol.ProtocolError.Incomplete => false
+                        bsignalr_protocol.ProtocolError.Negotiate { .. } => false
+                        bsignalr_protocol.ProtocolError.Configuration { .. } => false
+                        bsignalr_protocol.ProtocolError.Hub { .. } => false
+                        bsignalr_protocol.ProtocolError.StaleTransport { .. } => false
+                    }
+                    let _ = client.lifecycle.fail_attempt(gen)
+                    fail err
+                }
+            }
+        }
+        try { buf.finish_resend(true)? } catch {
+            err => fail from_protocol_error(err)
+        }
+    }
+    if !client.lifecycle.complete(gen) {
+        let old = std.mem.replace(mut client.transport, .None)
+        provide { NoopClientTransport } { close_active_transport(move old) }
+        client.active_kind = .None
+        fail client.lifecycle.superseded_error()
+    }
+    let cid = client.connection_id() ?? ""
+    emit_event(mut client, .Reconnected { connection_id: cid })
+}
+
 /// Gracefully closes the connection, sending a hub `Close` frame when connected.
 pub fn SignalRClient.disconnect(mut client: SignalRClient)
     needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
@@ -978,6 +1138,9 @@ pub fn SignalRClient.close(move client: SignalRClient)
         lifecycle: _,
         connection_id: _,
         connection_token: _,
+        last_socket_url: _,
+        last_http_url: _,
+        last_auth_override: _,
         active_kind: _,
         transport,
         text_records: _,

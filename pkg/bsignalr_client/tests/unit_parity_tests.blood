@@ -183,3 +183,93 @@ test "direct_connection enforces skip_negotiation WebSockets-only rule and prese
     assert data.selection.candidates.len() == 1u64
     assert data.selection.candidates[0] is .WebSockets
 }
+
+test "encode_invocation_frame emits type 1 for fire-and-forget and upload while stream emits type 4" {
+    let empty_hdrs: Map<str, str> = Map.new()
+    let ff_json = encode_invocation_frame(.Json, "Notify", .None, [], [], empty_hdrs)?.as_text()?
+    assert ff_json.contains("\"type\":1")
+    assert !ff_json.contains("\"type\":4")
+    assert !ff_json.contains("invocationId")
+
+    let up_json = encode_invocation_frame(.Json, "Upload", .None, [], ["s-1"], empty_hdrs)?.as_text()?
+    assert up_json.contains("\"type\":1")
+    assert up_json.contains("\"streamIds\":[\"s-1\"]")
+
+    let ss_json = encode_stream_invocation_frame(.Json, "Count", "s-2", [], empty_hdrs)?.as_text()?
+    assert ss_json.contains("\"type\":4")
+    assert ss_json.contains("\"invocationId\":\"s-2\"")
+
+    let ff_mp = encode_invocation_frame(.MessagePack, "Notify", .None, [], [], empty_hdrs)?
+    let mp_buf = std.bytes.Bytes.new()
+    mp_buf.push_bytes(ff_mp.bytes_view())
+    let mp_msgs = bsignalr_msgpack.decode_frames(mut mp_buf)?
+    assert mp_msgs.len() == 1u64
+    assert mp_msgs[0].message_type() is .Invocation
+}
+
+test "encode_completion_frame converts Payload.Json to MessagePack cleanly" {
+    let frame = encode_completion_frame(
+        .MessagePack,
+        "srv-7",
+        .Value { value: bsignalr_protocol.Payload.json("{\"ok\":true,\"n\":42,\"items\":[1,-5]}") },
+    )?
+    assert frame is bsignalr_protocol.SerializedFrame.Binary { .. }
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(frame.bytes_view())
+    let msgs = bsignalr_msgpack.decode_frames(mut buf)?
+    assert msgs.len() == 1u64
+    assert msgs[0].message_type() is .Completion
+}
+
+test "NoopClientTransport is exported and SignalRClient.connection_token returns negotiated token" {
+    let open_err: Option<Error> = provide { NoopClientTransport } {
+        try {
+            let _ = ClientTransport.open(TransportOpenRequest {
+                kind: .WebSockets
+                url: "ws://127.0.0.1:5000/hub"
+                http_url: "http://127.0.0.1:5000/hub"
+                protocol: .Json
+                headers: []
+                connect_timeout_ms: 1_000u64
+                long_polling_timeout_ms: 1_000u64
+                max_message_size: .None
+                allow_insecure: true
+                allow_private_ips: true
+            })?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+    }
+    assert open_err is .Some(Error { kind: .InvalidState, .. })
+
+    let cfg = ConnectionConfiguration.new("127.0.0.1", "hub")
+    cfg.unsecure()
+    let client = provide { std.sys.Random.Live } {
+        SignalRClient.new(cfg)?
+    }
+    assert client.connection_token() is .None
+    provide { NoopClientTransport, std.sys.Host, http.DnsLookup } {
+        SignalRClient.close(move client)
+    }
+}
+
+test "stateful buffer tracks Ack, Sequence reset, and drops replayed duplicates" {
+    let buf = bsignalr_protocol.StatefulMessageBuffer.new(4_096u64)?
+    let f1 = bsignalr_protocol.SerializedFrame.text("{\"type\":1,\"target\":\"A\",\"arguments\":[]}\x1e")
+    let tr1 = buf.track(.Invocation, f1)?
+    assert tr1 is bsignalr_protocol.TrackResult.Buffered { sequence_id: 1u64 }
+    assert buf.should_process(.Invocation)?
+    let ack1 = buf.take_acknowledgement(10u64)?
+    assert ack1 == .Some(1u64)
+
+    buf.disconnected()?
+    buf.receive_control(.Sequence, 1u64)?
+    assert !buf.should_process(.Invocation)?
+    assert buf.should_process(.Invocation)?
+    let snap = buf.begin_resend()?
+    assert snap.starting_sequence_id == 1u64
+    assert snap.frames.len() == 1u64
+    buf.finish_resend(true)?
+}
+

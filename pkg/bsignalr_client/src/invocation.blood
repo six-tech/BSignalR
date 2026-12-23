@@ -311,13 +311,9 @@ pub fn encode_invocation_frame(
     headers: Map<str, str>,
 ) -> bsignalr_protocol.SerializedFrame fails { Error } {
     try {
-        let inv = match invocation_id {
-            .Some(id) => {
-                let i = bsignalr_protocol.Invocation.create_single(target, protocol)
-                i.with_invocation_id(id)
-                i
-            }
-            .None => bsignalr_protocol.Invocation.create_multiple(target, protocol)
+        let inv = bsignalr_protocol.Invocation.create_single(target, protocol)
+        if invocation_id is .Some(id) {
+            inv.with_invocation_id(id)
         }
         inv.with_headers(headers)
         if !stream_ids.is_empty() {
