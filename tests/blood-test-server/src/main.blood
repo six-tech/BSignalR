@@ -1,0 +1,66 @@
+/// CLI entrypoint for `blood-test-server`. Reads `HOST` (default `127.0.0.1`) and `PORT`
+/// (fallback `--port <u16>`, default `0`).
+namespace blood_test_server
+
+priv fn parse_port_str(raw: str) -> Option<u16> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let p_opt: Option<u64> = try std.num.parse_u64(trimmed)
+    match p_opt {
+        .Some(p) if p <= 65_535u64 => .Some(p.to_u16())
+        _ => .None
+    }
+}
+
+priv fn resolve_port(args: [str]) -> u16 needs { std.sys.Env } {
+    if std.sys.Env.var("PORT") is .Some(env_port) {
+        if parse_port_str(env_port) is .Some(p) {
+            return p
+        }
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--port" && i + 1u64 < args.len() {
+            if parse_port_str(args[i + 1u64]) is .Some(p) {
+                return p
+            }
+        }
+        i += 1u64
+    }
+    0u16
+}
+
+priv fn resolve_host() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOST") {
+        .Some(h) if !h.trim().is_empty() => h.trim().clone()
+        _ => "127.0.0.1"
+    }
+}
+
+/// Entrypoint returning `0` on clean exit and `1` on fatal startup/runtime error.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host
+        std.tasks.PoolTasks
+    } {
+        let args = std.os.args()
+        let host = resolve_host()
+        let port = resolve_port(args.view_of())
+        let run_res: Result<(), str> = try {
+            run_test_server(host, port)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, path } => .Err("io error: $kind ($path)")
+            err => .Err(bsignalr_server.server_error_message(err))
+        }
+        match run_res {
+            .Ok(()) => 0u8
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("blood-test-server error: $msg")
+                1u8
+            }
+        }
+    }
+}

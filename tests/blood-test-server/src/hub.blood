@@ -1,0 +1,476 @@
+/// Shared `TestHub` contract DTOs and pure hub method handlers matching `BSignalR.TestService`.
+namespace blood_test_server
+
+/// Simple wire DTO matching JSON and MessagePack string-key contracts (`SingleEntity`).
+@derive(Eq, Show)
+pub struct TestEntity {
+    pub number: i64
+    pub text: str
+}
+
+/// Complex wire DTO with snake_case keys across JSON and MessagePack (`EchoComplex`).
+@derive(Eq, Show)
+pub struct ComplexEntity {
+    pub entity_id: i64
+    pub display_name: str
+    pub tags: Vec<str>
+    pub nested: Option<TestEntity>
+    pub optional_note: Option<str>
+}
+
+priv fn write_test_entity_fields(mut w: std.json.Writer, entity: TestEntity) {
+    w.begin_object()
+    w.field_i64("number", entity.number)
+    w.field_str("text", entity.text)
+    w.end_object()
+}
+
+/// Serializes `TestEntity` explicitly to match `{"number":...,"text":...}` exactly.
+pub fn encode_test_entity_json(entity: TestEntity) -> str {
+    let w = std.json.Writer.with_capacity(64u64)
+    write_test_entity_fields(mut w, entity)
+    w.finish()
+}
+
+/// Serializes `ComplexEntity` explicitly with JSON `null` for absent optional fields.
+pub fn encode_complex_entity_json(entity: ComplexEntity) -> str {
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.field_i64("entity_id", entity.entity_id)
+    w.field_str("display_name", entity.display_name)
+    w.key("tags")
+    w.begin_array()
+    for i in 0u64..entity.tags.len() {
+        w.str(entity.tags[i])
+    }
+    w.end_array()
+    w.key("nested")
+    match entity.nested {
+        .Some(n) => write_test_entity_fields(mut w, n)
+        .None => w.null()
+    }
+    w.key("optional_note")
+    match entity.optional_note {
+        .Some(note) => w.str(note)
+        .None => w.null()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn read_cursor_i64(c: std.json.Cursor, field: str) -> i64 fails { bsignalr_server.ServerError } {
+    let raw_bytes = try { c.raw()? } catch {
+        e => fail .InvalidArguments { message: "bad field '$field': ${e.format()}" }
+    }
+    let raw_txt = try { std.text.from_utf8_slice(raw_bytes)? } catch {
+        std.Malformed { .. } => fail .InvalidArguments { message: "non-utf8 number for '$field'" }
+    }
+    try {
+        std.num.parse_i64(raw_txt)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidArguments { message: "invalid integer for '$field'" }
+        std.Overflow { .. } => fail .InvalidArguments { message: "overflow integer for '$field'" }
+    }
+}
+
+priv fn decode_test_entity_cursor(c: std.json.Cursor) -> TestEntity fails { bsignalr_server.ServerError } {
+    let number: i64 = 0i64
+    let text: str = ""
+    let cur = c
+    loop {
+        let next = try { cur.next_field()? } catch {
+            e => fail .InvalidArguments { message: "invalid TestEntity: ${e.format()}" }
+        }
+        let .Some(f) = next else { break }
+        let key = try { std.json.key_str(f.key_raw)? } catch {
+            e => fail .InvalidArguments { message: "invalid TestEntity key: ${e.format()}" }
+        }
+        if bsignalr_server.eq_ignore_ascii_case(key, "number") {
+            number = read_cursor_i64(f.value, "number")?
+        } else if bsignalr_server.eq_ignore_ascii_case(key, "text") {
+            let k = try { f.value.kind()? } catch {
+                e => fail .InvalidArguments { message: "invalid TestEntity.text: ${e.format()}" }
+            }
+            if k is .Null {
+                text = ""
+            } else {
+                text = try { f.value.as_str()? } catch {
+                    e => fail .InvalidArguments { message: "invalid TestEntity.text: ${e.format()}" }
+                }
+            }
+        } else {
+            let _ = try { f.value.raw()? } catch {
+                e => fail .InvalidArguments { message: "skip failed: ${e.format()}" }
+            }
+        }
+    }
+    TestEntity { number, text }
+}
+
+/// Decodes a `ComplexEntity` from raw JSON text (case-insensitive field lookup).
+pub fn decode_complex_entity_json(raw: str) -> ComplexEntity fails { bsignalr_server.ServerError } {
+    let bytes = std.bytes.of_str(raw)
+    let outer = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { outer.next_doc()? } catch {
+        e => fail .InvalidArguments { message: "invalid ComplexEntity JSON: ${e.format()}" }
+    }
+    let .Some(doc) = doc_opt else {
+        fail .InvalidArguments { message: "empty ComplexEntity JSON" }
+    }
+    let entity_id: i64 = 0i64
+    let display_name: str = ""
+    let tags: Vec<str> = []
+    let nested: Option<TestEntity> = .None
+    let optional_note: Option<str> = .None
+    let cur = doc
+    loop {
+        let next = try { cur.next_field()? } catch {
+            e => fail .InvalidArguments { message: "invalid ComplexEntity: ${e.format()}" }
+        }
+        let .Some(f) = next else { break }
+        let key = try { std.json.key_str(f.key_raw)? } catch {
+            e => fail .InvalidArguments { message: "invalid ComplexEntity key: ${e.format()}" }
+        }
+        if bsignalr_server.eq_ignore_ascii_case(key, "entity_id")
+            || bsignalr_server.eq_ignore_ascii_case(key, "entityId")
+        {
+            entity_id = read_cursor_i64(f.value, "entity_id")?
+        } else if bsignalr_server.eq_ignore_ascii_case(key, "display_name")
+            || bsignalr_server.eq_ignore_ascii_case(key, "displayName")
+        {
+            let k = try { f.value.kind()? } catch {
+                e => fail .InvalidArguments { message: "invalid display_name: ${e.format()}" }
+            }
+            if k is .Null {
+                display_name = ""
+            } else {
+                display_name = try { f.value.as_str()? } catch {
+                    e => fail .InvalidArguments { message: "invalid display_name: ${e.format()}" }
+                }
+            }
+        } else if bsignalr_server.eq_ignore_ascii_case(key, "tags") {
+            let k = try { f.value.kind()? } catch {
+                e => fail .InvalidArguments { message: "invalid tags: ${e.format()}" }
+            }
+            if k is .Array {
+                let ac = f.value
+                loop {
+                    let elem_opt = try { ac.next_elem()? } catch {
+                        e => fail .InvalidArguments { message: "invalid tags element: ${e.format()}" }
+                    }
+                    let .Some(elem) = elem_opt else { break }
+                    let s = try { elem.as_str()? } catch {
+                        e => fail .InvalidArguments { message: "invalid tag string: ${e.format()}" }
+                    }
+                    tags.push(s)
+                }
+            } else if k is .Null {
+                ()
+            } else {
+                fail .InvalidArguments { message: "tags must be an array" }
+            }
+        } else if bsignalr_server.eq_ignore_ascii_case(key, "nested") {
+            let k = try { f.value.kind()? } catch {
+                e => fail .InvalidArguments { message: "invalid nested: ${e.format()}" }
+            }
+            if k is .Null {
+                nested = .None
+            } else {
+                nested = .Some(decode_test_entity_cursor(f.value)?)
+            }
+        } else if bsignalr_server.eq_ignore_ascii_case(key, "optional_note")
+            || bsignalr_server.eq_ignore_ascii_case(key, "optionalNote")
+        {
+            let k = try { f.value.kind()? } catch {
+                e => fail .InvalidArguments { message: "invalid optional_note: ${e.format()}" }
+            }
+            if k is .Null {
+                optional_note = .None
+            } else {
+                let note = try { f.value.as_str()? } catch {
+                    e => fail .InvalidArguments { message: "invalid optional_note: ${e.format()}" }
+                }
+                optional_note = .Some(note)
+            }
+        } else {
+            let _ = try { f.value.raw()? } catch {
+                e => fail .InvalidArguments { message: "skip failed: ${e.format()}" }
+            }
+        }
+    }
+    ComplexEntity { entity_id, display_name, tags, nested, optional_note }
+}
+
+priv fn to_ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn hub_echo(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.is_empty() {
+        return .Ok(.Some(.from_str("")))
+    }
+    .Ok(.Some(args[0].duplicate()))
+}
+
+priv fn hub_add(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 2u64 {
+        return .Err(.InvalidArguments { message: "Add expects 2 arguments" })
+    }
+    let left = try { bsignalr_server.EncodedArg.decode<i64>(args[0])? } catch { e => return .Err(e) }
+    let right = try { bsignalr_server.EncodedArg.decode<i64>(args[1])? } catch { e => return .Err(e) }
+    .Ok(.Some(.from_i64(left + right)))
+}
+
+priv fn hub_throw_exception(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let msg = if args.is_empty() {
+        "Hub error"
+    } else {
+        try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    }
+    .Err(bsignalr_server.hub_exception_err(msg))
+}
+
+priv fn hub_connection_identity(
+    mut ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    .Ok(.Some(.from_str(ctx.context.connection_id())))
+}
+
+priv fn hub_access_token_probe(
+    mut ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let .Some(http_ctx) = ctx.context.get_http_context() else {
+        return .Ok(.Some(.from_str("")))
+    }
+    let keys = http_ctx.headers.keys_view()
+    for i in 0u64..keys.len() {
+        if bsignalr_server.eq_ignore_ascii_case(keys[i], "authorization") {
+            if http_ctx.headers.get_view(keys[i]) is .Some(val) {
+                if val.len() >= 7u64 && bsignalr_server.eq_ignore_ascii_case(val[0u64..7u64], "Bearer ") {
+                    return .Ok(.Some(.from_str(val[7u64..val.len()].trim())))
+                }
+            }
+        }
+    }
+    let qkeys = http_ctx.query.keys_view()
+    for i in 0u64..qkeys.len() {
+        if bsignalr_server.eq_ignore_ascii_case(qkeys[i], "access_token") {
+            if http_ctx.query.get_view(qkeys[i]) is .Some(tok) {
+                return .Ok(.Some(.from_str(tok.to_owned())))
+            }
+        }
+    }
+    .Ok(.Some(.from_str("")))
+}
+
+priv fn hub_authenticated_identity(
+    mut ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let user = ctx.context.user()
+    if !user.is_authenticated() {
+        return .Ok(.Some(.from_str("")))
+    }
+    let auth_type: str = if !user.identities.is_empty() {
+        match user.identities[0].authentication_type {
+            .Some(t) => t.clone()
+            .None => match user.authentication_scheme { .Some(s) => s.clone(), .None => "" }
+        }
+    } else {
+        match user.authentication_scheme { .Some(s) => s.clone(), .None => "" }
+    }
+    let name = user.name() ?? ""
+    .Ok(.Some(.from_str("$auth_type:$name")))
+}
+
+priv fn hub_join_group(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 1u64 {
+        return .Err(.InvalidArguments { message: "JoinGroup expects 1 argument" })
+    }
+    let group = try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    ctx.add_to_group(ctx.context.connection_id(), group)
+    .Ok(.None)
+}
+
+priv fn hub_leave_group(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 1u64 {
+        return .Err(.InvalidArguments { message: "LeaveGroup expects 1 argument" })
+    }
+    let group = try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    ctx.remove_from_group(ctx.context.connection_id(), group)
+    .Ok(.None)
+}
+
+priv fn hub_send_to_group(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 2u64 {
+        return .Err(.InvalidArguments { message: "SendToGroup expects 2 arguments" })
+    }
+    let group = try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    let message = try { bsignalr_server.EncodedArg.decode<str>(args[1])? } catch { e => return .Err(e) }
+    ctx.send_to(
+        .Group { group_name: group.clone() },
+        "ReceiveGroupMessage",
+        [.from_str(group), .from_str(message)],
+    )
+    .Ok(.None)
+}
+
+priv fn hub_broadcast_all(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 1u64 {
+        return .Err(.InvalidArguments { message: "BroadcastAll expects 1 argument" })
+    }
+    let message = try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    ctx.send_to(.All, "ReceiveBroadcast", [.from_str(message)])
+    .Ok(.None)
+}
+
+priv fn hub_counter_stream(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>>, bsignalr_server.ServerError> {
+    if args.is_empty() {
+        return .Err(.InvalidArguments { message: "CounterStream expects (count, delayMs)" })
+    }
+    let count = try { bsignalr_server.EncodedArg.decode<i64>(args[0])? } catch { e => return .Err(e) }
+    let out: Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>> = []
+    let v: i64 = 1i64
+    while v <= count {
+        out.push(.Ok(.from_i64(v)))
+        v += 1i64
+    }
+    .Ok(out)
+}
+
+priv fn hub_sum_stream(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if streams.is_empty() {
+        return .Err(.InvalidArguments { message: "SumStream expects 1 upload stream" })
+    }
+    let rx = std.mem.replace(mut streams[0], bsignalr_server.ClientStreamReceiver.new(""))
+    let entries = rx.drain_all()
+    let total: i64 = 0i64
+    for i in 0u64..entries.len() {
+        match entries[i] {
+            .Item { payload } => {
+                let arg = try { bsignalr_server.EncodedArg.from_payload(payload)? } catch { e => return .Err(e) }
+                let n = try { bsignalr_server.EncodedArg.decode<i64>(arg)? } catch { e => return .Err(e) }
+                total += n
+            }
+            .Error { error } => return .Err(error.clone())
+        }
+    }
+    .Ok(.Some(.from_i64(total)))
+}
+
+priv fn hub_single_entity(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let json = encode_test_entity_json(TestEntity { number: 1i64, text: "test" })
+    .Ok(.Some(.from_raw_json(json)))
+}
+
+priv fn hub_echo_complex(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 1u64 {
+        return .Err(.InvalidArguments { message: "EchoComplex expects 1 argument" })
+    }
+    let raw = match args[0] {
+        .Json { raw: r } => r
+        .Bytes { .. } => return .Err(.InvalidArguments { message: "EchoComplex expects object argument" })
+    }
+    let input = try { decode_complex_entity_json(raw)? } catch { e => return .Err(e) }
+    let tags: Vec<str> = Vec.with_capacity(input.tags.len() + 1u64)
+    for i in 0u64..input.tags.len() {
+        tags.push(input.tags[i].clone())
+    }
+    tags.push("server")
+    let nested_out: Option<TestEntity> = match input.nested {
+        .Some(n) => .Some(TestEntity { number: n.number * 2i64, text: n.text.clone() })
+        .None => .None
+    }
+    let out = ComplexEntity {
+        entity_id: input.entity_id + 1i64
+        display_name: to_ascii_upper(input.display_name)
+        tags
+        nested: nested_out
+        optional_note: input.optional_note
+    }
+    .Ok(.Some(.from_raw_json(encode_complex_entity_json(out))))
+}
+
+/// Builds the full `TestHub` descriptor (`caps: []` pure handlers; stateful `TestControls`
+/// methods are intercepted at the server frame boundary in `state.blood`).
+pub fn build_test_hub_descriptor(
+    hub_name: str,
+    sip_key: std.crypto.SipKey,
+) -> bsignalr_server.HubDescriptor fails { bsignalr_server.ServerError } {
+    let b = bsignalr_server.HubBuilder.with_sip_key(hub_name, sip_key)
+    b.method("Echo", hub_echo)?
+    b.method("Add", hub_add)?
+    b.method("ThrowHubException", hub_throw_exception)?
+    b.method("ConnectionIdentity", hub_connection_identity)?
+    b.method("AccessTokenProbe", hub_access_token_probe)?
+    b.method("AuthenticatedIdentity", hub_authenticated_identity)?
+    b.method("JoinGroup", hub_join_group)?
+    b.method("LeaveGroup", hub_leave_group)?
+    b.method("SendToGroup", hub_send_to_group)?
+    b.method("BroadcastAll", hub_broadcast_all)?
+    b.stream_method("CounterStream", hub_counter_stream)?
+    let sum_desc = bsignalr_server.HubMethodDescriptor.unary("SumStream", [], hub_sum_stream)
+        .with_upload_streams(1u64)
+    b.descriptor(sum_desc)?
+    b.method("SingleEntity", hub_single_entity)?
+    b.method("EchoComplex", hub_echo_complex)?
+    b.build()
+}

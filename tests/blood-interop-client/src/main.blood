@@ -1,0 +1,128 @@
+/// CLI entrypoint for `blood-interop-client`:
+/// `--url <http://127.0.0.1:port> --transport <websockets|sse|longpolling> --protocol <json|messagepack> --scenario <name>`
+namespace blood_interop_client
+
+priv struct CliArgs {
+    pub url: str
+    pub transport: str
+    pub protocol: str
+    pub scenario: str
+}
+
+priv fn parse_cli_args(args: [str]) -> Result<CliArgs, str> {
+    let url: str = ""
+    let transport: str = ""
+    let protocol: str = ""
+    let scenario: str = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        let key = args[i]
+        if key == "--url" && i + 1u64 < args.len() {
+            url = args[i + 1u64].clone()
+            i += 2u64
+        } else if key == "--transport" && i + 1u64 < args.len() {
+            transport = args[i + 1u64].clone()
+            i += 2u64
+        } else if key == "--protocol" && i + 1u64 < args.len() {
+            protocol = args[i + 1u64].clone()
+            i += 2u64
+        } else if key == "--scenario" && i + 1u64 < args.len() {
+            scenario = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            return .Err("unexpected argument '$key'")
+        }
+    }
+    if url.is_empty() || transport.is_empty() || protocol.is_empty() || scenario.is_empty() {
+        return .Err("usage: --url <url> --transport <websockets|sse|longpolling> --protocol <json|messagepack> --scenario <name>")
+    }
+    .Ok(CliArgs { url, transport, protocol, scenario })
+}
+
+priv fn parse_transport(raw: str) -> Result<bsignalr_protocol.TransportKind, str> {
+    if bsignalr_protocol.eq_ignore_case(raw, "websockets") {
+        .Ok(.WebSockets)
+    } else if bsignalr_protocol.eq_ignore_case(raw, "sse") {
+        .Ok(.ServerSentEvents)
+    } else if bsignalr_protocol.eq_ignore_case(raw, "longpolling") {
+        .Ok(.LongPolling)
+    } else {
+        .Err("unsupported transport '$raw'")
+    }
+}
+
+priv fn parse_protocol(raw: str) -> Result<bsignalr_protocol.HubProtocolKind, str> {
+    if bsignalr_protocol.eq_ignore_case(raw, "json") {
+        .Ok(.Json)
+    } else if bsignalr_protocol.eq_ignore_case(raw, "messagepack") {
+        .Ok(.MessagePack)
+    } else {
+        .Err("unsupported protocol '$raw'")
+    }
+}
+
+priv fn write_json_result(ok: bool, cli: CliArgs, err_msg: Option<str>) needs { std.sys.Stdio } {
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.field_bool("ok", ok)
+    w.field_str("scenario", cli.scenario)
+    w.field_str("transport", cli.transport)
+    w.field_str("protocol", cli.protocol)
+    if err_msg is .Some(msg) {
+        w.field_str("error", bsignalr_client.redact(msg))
+    }
+    w.end_object()
+    let line = "${w.finish()}\n"
+    let raw: [u8] = line
+    let _ = try std.sys.Stdio.write_out(raw)
+}
+
+/// Entrypoint returning `0` on pass and `1` on failure.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host
+        std.tasks.PoolTasks
+        http.DnsLookup
+        bsignalr_client.NoTokenProvider
+        InteropClientHandler
+        bsignalr_client.NoopClientTransport
+    } {
+        let cli = match parse_cli_args(std.os.args().view_of()) {
+            .Ok(c) => c
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("blood-interop-client: $msg")
+                return 1u8
+            }
+        }
+        let transport = match parse_transport(cli.transport) {
+            .Ok(t) => t
+            .Err(msg) => {
+                write_json_result(false, cli, .Some(msg))
+                return 1u8
+            }
+        }
+        let protocol = match parse_protocol(cli.protocol) {
+            .Ok(p) => p
+            .Err(msg) => {
+                write_json_result(false, cli, .Some(msg))
+                return 1u8
+            }
+        }
+        let res: Result<(), str> = try {
+            run_scenario(cli.url, transport, protocol, cli.scenario)?
+            .Ok(())
+        } catch {
+            err => .Err(err.message)
+        }
+        match res {
+            .Ok(()) => {
+                write_json_result(true, cli, .None)
+                0u8
+            }
+            .Err(msg) => {
+                write_json_result(false, cli, .Some(msg))
+                1u8
+            }
+        }
+    }
+}

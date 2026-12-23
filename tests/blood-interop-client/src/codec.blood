@@ -1,0 +1,455 @@
+/// Protocol-polymorphic JSON / MessagePack argument encoders, decoders, DTO helpers, and
+/// `InteropClientHandler` (`DoubleClientResult`).
+namespace blood_interop_client
+
+/// Simple DTO matching `BSignalR.TestService.TestEntity`.
+@derive(Eq, Show)
+pub struct TestEntity {
+    pub number: i64
+    pub text: str
+}
+
+/// Complex DTO matching `BSignalR.TestService.ComplexEntity`.
+@derive(Eq, Show)
+pub struct ComplexEntity {
+    pub entity_id: i64
+    pub display_name: str
+    pub tags: Vec<str>
+    pub nested: Option<TestEntity>
+    pub optional_note: Option<str>
+}
+
+/// Encodes a string argument for JSON or MessagePack.
+pub fn arg_str(protocol: bsignalr_protocol.HubProtocolKind, value: str) -> bsignalr_protocol.Payload fails { bsignalr_client.Error } {
+    match protocol {
+        .Json => bsignalr_protocol.Payload.from_json(value)
+        .MessagePack => {
+            let raw = try { bsignalr_msgpack.encode_value(.Str(value.clone()))? } catch {
+                e => fail bsignalr_client.from_protocol_error(e)
+            }
+            bsignalr_protocol.Payload.msgpack(raw)
+        }
+    }
+}
+
+/// Encodes a signed integer argument for JSON or MessagePack.
+pub fn arg_i64(protocol: bsignalr_protocol.HubProtocolKind, value: i64) -> bsignalr_protocol.Payload fails { bsignalr_client.Error } {
+    match protocol {
+        .Json => bsignalr_protocol.Payload.from_json(value)
+        .MessagePack => {
+            let mp_val: msgpack.Value = if value >= 0i64 { .Uint(value.to_u64()) } else { .Int(value) }
+            let raw = try { bsignalr_msgpack.encode_value(mp_val)? } catch {
+                e => fail bsignalr_client.from_protocol_error(e)
+            }
+            bsignalr_protocol.Payload.msgpack(raw)
+        }
+    }
+}
+
+priv fn write_test_entity_json(mut w: std.json.Writer, e: TestEntity) {
+    w.begin_object()
+    w.field_i64("number", e.number)
+    w.field_str("text", e.text)
+    w.end_object()
+}
+
+/// Encodes a `ComplexEntity` argument for JSON or MessagePack (snake_case string keys).
+pub fn arg_complex(protocol: bsignalr_protocol.HubProtocolKind, e: ComplexEntity) -> bsignalr_protocol.Payload fails { bsignalr_client.Error } {
+    match protocol {
+        .Json => {
+            let w = std.json.Writer.with_capacity(128u64)
+            w.begin_object()
+            w.field_i64("entity_id", e.entity_id)
+            w.field_str("display_name", e.display_name)
+            w.key("tags")
+            w.begin_array()
+            for i in 0u64..e.tags.len() {
+                w.str(e.tags[i])
+            }
+            w.end_array()
+            w.key("nested")
+            match e.nested {
+                .Some(n) => write_test_entity_json(mut w, n)
+                .None => w.null()
+            }
+            w.key("optional_note")
+            match e.optional_note {
+                .Some(note) => w.str(note)
+                .None => w.null()
+            }
+            w.end_object()
+            bsignalr_protocol.Payload.json(w.finish())
+        }
+        .MessagePack => {
+            let tag_vals: Vec<msgpack.Value> = Vec.with_capacity(e.tags.len())
+            for i in 0u64..e.tags.len() {
+                tag_vals.push(.Str(e.tags[i].clone()))
+            }
+            let nested_val: msgpack.Value = match e.nested {
+                .Some(n) => .Map([
+                    msgpack.Entry { key: .Str("number"), value: if n.number >= 0i64 { .Uint(n.number.to_u64()) } else { .Int(n.number) } }
+                    msgpack.Entry { key: .Str("text"), value: .Str(n.text.clone()) }
+                ])
+                .None => .Nil
+            }
+            let note_val: msgpack.Value = match e.optional_note {
+                .Some(s) => .Str(s.clone())
+                .None => .Nil
+            }
+            let obj: msgpack.Value = .Map([
+                msgpack.Entry { key: .Str("entity_id"), value: if e.entity_id >= 0i64 { .Uint(e.entity_id.to_u64()) } else { .Int(e.entity_id) } }
+                msgpack.Entry { key: .Str("display_name"), value: .Str(e.display_name.clone()) }
+                msgpack.Entry { key: .Str("tags"), value: .Array(tag_vals) }
+                msgpack.Entry { key: .Str("nested"), value: nested_val }
+                msgpack.Entry { key: .Str("optional_note"), value: note_val }
+            ])
+            let raw = try { bsignalr_msgpack.encode_value(obj)? } catch {
+                err => fail bsignalr_client.from_protocol_error(err)
+            }
+            bsignalr_protocol.Payload.msgpack(raw)
+        }
+    }
+}
+
+/// Decodes a `Payload` into a `str`.
+pub fn decode_str(p: bsignalr_protocol.Payload) -> str fails { bsignalr_client.Error } {
+    match p {
+        .Json { .. } => {
+            try { p.decode_json<str>()? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+        }
+        .MessagePack { bytes } => {
+            let val = try { bsignalr_msgpack.decode_value(bytes.view_of())? } catch {
+                e => fail bsignalr_client.from_protocol_error(e)
+            }
+            match val {
+                .Str(s) => s
+                _ => fail bsignalr_client.Error.serialization("expected MessagePack string")
+            }
+        }
+    }
+}
+
+/// Decodes a `Payload` into an `i64`.
+pub fn decode_i64(p: bsignalr_protocol.Payload) -> i64 fails { bsignalr_client.Error } {
+    match p {
+        .Json { raw } => {
+            let trimmed = raw.trim()
+            try { std.num.parse_i64(trimmed)? } catch {
+                std.Malformed { .. } => fail bsignalr_client.Error.serialization("invalid integer '$trimmed'")
+                std.Overflow { .. } => fail bsignalr_client.Error.serialization("integer overflow '$trimmed'")
+            }
+        }
+        .MessagePack { bytes } => {
+            let val = try { bsignalr_msgpack.decode_value(bytes.view_of())? } catch {
+                e => fail bsignalr_client.from_protocol_error(e)
+            }
+            match val {
+                .Int(n) => n
+                .Uint(u) => u.to_i64()
+                _ => fail bsignalr_client.Error.serialization("expected MessagePack integer")
+            }
+        }
+    }
+}
+
+/// Decodes a nullable `Payload` (`null`/`nil` -> `.None`) into `Option<i64>`.
+pub fn decode_opt_i64(p: bsignalr_protocol.Payload) -> Option<i64> fails { bsignalr_client.Error } {
+    match p {
+        .Json { raw } => {
+            if raw.trim() == "null" { .None } else { .Some(decode_i64(p)?) }
+        }
+        .MessagePack { bytes } => {
+            let val = try { bsignalr_msgpack.decode_value(bytes.view_of())? } catch {
+                e => fail bsignalr_client.from_protocol_error(e)
+            }
+            match val {
+                .Nil => .None
+                .Int(n) => .Some(n)
+                .Uint(u) => .Some(u.to_i64())
+                _ => fail bsignalr_client.Error.serialization("expected MessagePack integer or nil")
+            }
+        }
+    }
+}
+
+/// Decodes a `Payload` into `Vec<str>`.
+pub fn decode_str_vec(p: bsignalr_protocol.Payload) -> Vec<str> fails { bsignalr_client.Error } {
+    match p {
+        .Json { .. } => {
+            try { p.decode_json<Vec<str>>()? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+        }
+        .MessagePack { bytes } => {
+            let val = try { bsignalr_msgpack.decode_value(bytes.view_of())? } catch {
+                e => fail bsignalr_client.from_protocol_error(e)
+            }
+            match val {
+                .Array(items) => {
+                    let out: Vec<str> = Vec.with_capacity(items.len())
+                    for i in 0u64..items.len() {
+                        match items[i] {
+                            .Str(s) => out.push(s.clone())
+                            _ => fail bsignalr_client.Error.serialization("expected string element in MessagePack array")
+                        }
+                    }
+                    out
+                }
+                _ => fail bsignalr_client.Error.serialization("expected MessagePack array")
+            }
+        }
+    }
+}
+
+priv fn read_cursor_i64(c: std.json.Cursor, label: str) -> i64 fails { bsignalr_client.Error } {
+    let raw_bytes = try { c.raw()? } catch {
+        e => fail bsignalr_client.Error.serialization("bad $label: ${e.format()}")
+    }
+    let txt = try { std.text.from_utf8_slice(raw_bytes)? } catch {
+        std.Malformed { .. } => fail bsignalr_client.Error.serialization("non-utf8 number for $label")
+    }
+    try { std.num.parse_i64(txt)? } catch {
+        std.Malformed { .. } => fail bsignalr_client.Error.serialization("invalid int for $label: '$txt'")
+        std.Overflow { .. } => fail bsignalr_client.Error.serialization("int overflow for $label: '$txt'")
+    }
+}
+
+priv fn decode_test_entity_cursor(c: std.json.Cursor) -> TestEntity fails { bsignalr_client.Error } {
+    let number: i64 = 0i64
+    let text: str = ""
+    let cur = c
+    loop {
+        let next = try { cur.next_field()? } catch {
+            e => fail bsignalr_client.Error.serialization("bad TestEntity: ${e.format()}")
+        }
+        let .Some(f) = next else { break }
+        let key = try { std.json.key_str(f.key_raw)? } catch {
+            e => fail bsignalr_client.Error.serialization("bad TestEntity key: ${e.format()}")
+        }
+        if bsignalr_protocol.eq_ignore_case(key, "number") {
+            number = read_cursor_i64(f.value, "number")?
+        } else if bsignalr_protocol.eq_ignore_case(key, "text") {
+            text = try { f.value.as_str()? } catch {
+                e => fail bsignalr_client.Error.serialization("bad TestEntity.text: ${e.format()}")
+            }
+        } else {
+            let _ = try { f.value.raw()? } catch {
+                e => fail bsignalr_client.Error.serialization("skip failed: ${e.format()}")
+            }
+        }
+    }
+    TestEntity { number, text }
+}
+
+priv fn mp_to_i64(v: msgpack.Value, label: str) -> i64 fails { bsignalr_client.Error } {
+    match v {
+        .Int(n) => n
+        .Uint(u) => u.to_i64()
+        _ => fail bsignalr_client.Error.serialization("expected int for $label")
+    }
+}
+
+priv fn decode_test_entity_mp(v: msgpack.Value) -> TestEntity fails { bsignalr_client.Error } {
+    let .Map(entries) = v else {
+        fail bsignalr_client.Error.serialization("expected MessagePack map for TestEntity")
+    }
+    let number: i64 = 0i64
+    let text: str = ""
+    for i in 0u64..entries.len() {
+        if entries[i].key is .Str(k) {
+            if bsignalr_protocol.eq_ignore_case(k, "number") {
+                number = mp_to_i64(entries[i].value, "number")?
+            } else if bsignalr_protocol.eq_ignore_case(k, "text") {
+                if entries[i].value is .Str(s) {
+                    text = s.clone()
+                }
+            }
+        }
+    }
+    TestEntity { number, text }
+}
+
+/// Decodes a `TestEntity` from either JSON or MessagePack.
+pub fn decode_test_entity(p: bsignalr_protocol.Payload) -> TestEntity fails { bsignalr_client.Error } {
+    match p {
+        .Json { raw } => {
+            let bytes = std.bytes.of_str(raw)
+            let outer = std.json.Cursor.new(bytes.view_of())
+            let doc_opt = try { outer.next_doc()? } catch {
+                e => fail bsignalr_client.Error.serialization("bad TestEntity JSON: ${e.format()}")
+            }
+            let .Some(doc) = doc_opt else {
+                fail bsignalr_client.Error.serialization("empty TestEntity JSON")
+            }
+            decode_test_entity_cursor(doc)?
+        }
+        .MessagePack { bytes } => {
+            let val = try { bsignalr_msgpack.decode_value(bytes.view_of())? } catch {
+                e => fail bsignalr_client.from_protocol_error(e)
+            }
+            decode_test_entity_mp(val)?
+        }
+    }
+}
+
+/// Decodes a `ComplexEntity` from either JSON or MessagePack.
+pub fn decode_complex_entity(p: bsignalr_protocol.Payload) -> ComplexEntity fails { bsignalr_client.Error } {
+    match p {
+        .Json { raw } => {
+            let bytes = std.bytes.of_str(raw)
+            let outer = std.json.Cursor.new(bytes.view_of())
+            let doc_opt = try { outer.next_doc()? } catch {
+                e => fail bsignalr_client.Error.serialization("bad ComplexEntity JSON: ${e.format()}")
+            }
+            let .Some(doc) = doc_opt else {
+                fail bsignalr_client.Error.serialization("empty ComplexEntity JSON")
+            }
+            let entity_id: i64 = 0i64
+            let display_name: str = ""
+            let tags: Vec<str> = []
+            let nested: Option<TestEntity> = .None
+            let optional_note: Option<str> = .None
+            let cur = doc
+            loop {
+                let next = try { cur.next_field()? } catch {
+                    e => fail bsignalr_client.Error.serialization("bad ComplexEntity: ${e.format()}")
+                }
+                let .Some(f) = next else { break }
+                let key = try { std.json.key_str(f.key_raw)? } catch {
+                    e => fail bsignalr_client.Error.serialization("bad ComplexEntity key: ${e.format()}")
+                }
+                if bsignalr_protocol.eq_ignore_case(key, "entity_id")
+                    || bsignalr_protocol.eq_ignore_case(key, "entityId")
+                {
+                    entity_id = read_cursor_i64(f.value, "entity_id")?
+                } else if bsignalr_protocol.eq_ignore_case(key, "display_name")
+                    || bsignalr_protocol.eq_ignore_case(key, "displayName")
+                {
+                    display_name = try { f.value.as_str()? } catch {
+                        e => fail bsignalr_client.Error.serialization("bad display_name: ${e.format()}")
+                    }
+                } else if bsignalr_protocol.eq_ignore_case(key, "tags") {
+                    let ac = f.value
+                    loop {
+                        let elem_opt = try { ac.next_elem()? } catch {
+                            e => fail bsignalr_client.Error.serialization("bad tags elem: ${e.format()}")
+                        }
+                        let .Some(elem) = elem_opt else { break }
+                        let s = try { elem.as_str()? } catch {
+                            e => fail bsignalr_client.Error.serialization("bad tag string: ${e.format()}")
+                        }
+                        tags.push(s)
+                    }
+                } else if bsignalr_protocol.eq_ignore_case(key, "nested") {
+                    let k = try { f.value.kind()? } catch {
+                        e => fail bsignalr_client.Error.serialization("bad nested: ${e.format()}")
+                    }
+                    if k is .Null {
+                        nested = .None
+                    } else {
+                        nested = .Some(decode_test_entity_cursor(f.value)?)
+                    }
+                } else if bsignalr_protocol.eq_ignore_case(key, "optional_note")
+                    || bsignalr_protocol.eq_ignore_case(key, "optionalNote")
+                {
+                    let k = try { f.value.kind()? } catch {
+                        e => fail bsignalr_client.Error.serialization("bad optional_note: ${e.format()}")
+                    }
+                    if k is .Null {
+                        optional_note = .None
+                    } else {
+                        let note = try { f.value.as_str()? } catch {
+                            e => fail bsignalr_client.Error.serialization("bad optional_note: ${e.format()}")
+                        }
+                        optional_note = .Some(note)
+                    }
+                } else {
+                    let _ = try { f.value.raw()? } catch {
+                        e => fail bsignalr_client.Error.serialization("skip failed: ${e.format()}")
+                    }
+                }
+            }
+            ComplexEntity { entity_id, display_name, tags, nested, optional_note }
+        }
+        .MessagePack { bytes } => {
+            let val = try { bsignalr_msgpack.decode_value(bytes.view_of())? } catch {
+                e => fail bsignalr_client.from_protocol_error(e)
+            }
+            let .Map(entries) = val else {
+                fail bsignalr_client.Error.serialization("expected MessagePack map for ComplexEntity")
+            }
+            let entity_id: i64 = 0i64
+            let display_name: str = ""
+            let tags: Vec<str> = []
+            let nested: Option<TestEntity> = .None
+            let optional_note: Option<str> = .None
+            for i in 0u64..entries.len() {
+                if entries[i].key is .Str(k) {
+                    if bsignalr_protocol.eq_ignore_case(k, "entity_id")
+                        || bsignalr_protocol.eq_ignore_case(k, "entityId")
+                    {
+                        entity_id = mp_to_i64(entries[i].value, "entity_id")?
+                    } else if bsignalr_protocol.eq_ignore_case(k, "display_name")
+                        || bsignalr_protocol.eq_ignore_case(k, "displayName")
+                    {
+                        if entries[i].value is .Str(s) { display_name = s.clone() }
+                    } else if bsignalr_protocol.eq_ignore_case(k, "tags") {
+                        if entries[i].value is .Array(items) {
+                            for j in 0u64..items.len() {
+                                if items[j] is .Str(s) { tags.push(s.clone()) }
+                            }
+                        }
+                    } else if bsignalr_protocol.eq_ignore_case(k, "nested") {
+                        if !(entries[i].value is .Nil) {
+                            nested = .Some(decode_test_entity_mp(entries[i].value)?)
+                        }
+                    } else if bsignalr_protocol.eq_ignore_case(k, "optional_note")
+                        || bsignalr_protocol.eq_ignore_case(k, "optionalNote")
+                    {
+                        if entries[i].value is .Str(s) {
+                            optional_note = .Some(s.clone())
+                        }
+                    }
+                }
+            }
+            ComplexEntity { entity_id, display_name, tags, nested, optional_note }
+        }
+    }
+}
+
+/// Unwraps a `CompletionOutcome.Value`, failing on `Void` or `Error`.
+pub fn expect_value(
+    outcome: bsignalr_protocol.CompletionOutcome,
+    label: str,
+) -> bsignalr_protocol.Payload fails { bsignalr_client.Error } {
+    match outcome {
+        .Value { value } => value.duplicate()
+        .Error { message } => fail bsignalr_client.Error.hub(message)
+        .Void => fail bsignalr_client.Error.serialization("$label completed without a value")
+    }
+}
+
+/// `ClientHandler` answering server->client `DoubleClientResult(int) -> int` for both JSON
+/// and MessagePack.
+pub layer InteropClientHandler: bsignalr_client.ClientHandler {
+    fn on_invoke(
+        target: str,
+        args: [bsignalr_protocol.Payload],
+    ) -> Option<bsignalr_protocol.Payload> fails { bsignalr_protocol.ProtocolError } {
+        if bsignalr_protocol.eq_ignore_case(target, "DoubleClientResult") {
+            if args.len() != 1u64 {
+                fail bsignalr_protocol.serialization_err("DoubleClientResult expects 1 argument")
+            }
+            let n: i64 = match args[0] {
+                .Json { .. } => args[0].decode_json<i64>()?
+                .MessagePack { bytes } => {
+                    match bsignalr_msgpack.decode_value(bytes.view_of())? {
+                        .Int(v) => v
+                        .Uint(u) => u.to_i64()
+                        _ => fail bsignalr_protocol.serialization_err("expected integer for DoubleClientResult")
+                    }
+                }
+            }
+            return .Some(bsignalr_protocol.Payload.from_json(n * 2i64))
+        }
+        .None
+    }
+}

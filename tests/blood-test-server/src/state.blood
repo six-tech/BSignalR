@@ -1,0 +1,561 @@
+/// Shared `TestControls` state, authentication rules, and frame interceptor for `blood-test-server`.
+namespace blood_test_server
+
+pub const AUTH_USER: str = "e2e-user"
+pub const AUTH_PASSWORD: str = "e2e-password"
+pub const AUTH_TOKEN: str = "e2e-token"
+pub const AUTH_BEARER_NAME: str = "e2e-bearer"
+
+/// Remembered authenticated user binding for a negotiated connection token.
+@derive(Eq, Show)
+pub struct BoundUser {
+    pub name: str
+    pub scheme: str
+}
+
+/// Action plan emitted when intercepting one inbound transport frame.
+pub struct InterceptPlan {
+    pub forward_frames: Vec<bsignalr_server.RawFrame>
+    pub direct_replies: Vec<bsignalr_server.RawFrame>
+    pub client_invokes: Vec<(str, i64)>
+    pub pending_check_invs: Vec<str>
+    pub force_close: bool
+}
+
+priv struct ControlsInner {
+    priv sip_key: std.crypto.SipKey
+    priv recorded_sends: std.SecureMap<str, Vec<str>>
+    priv client_results: std.SecureMap<str, i64>
+    priv client_result_errors: std.SecureMap<str, str>
+    priv pending_client_results: std.SecureMap<str, str>
+    priv token_users: std.SecureMap<str, BoundUser>
+    priv conn_protocols: std.SecureMap<str, bsignalr_protocol.HubProtocolKind>
+    priv cid_to_token: std.SecureMap<str, str>
+}
+
+/// Thread-safe test control store shared across HTTP handlers and WebSocket worker tasks.
+pub struct TestControls {
+    priv inner: std.sync.Shared<std.sync.Mutex<ControlsInner>>
+}
+
+/// Creates a new `TestControls` seeded with `sip_key`.
+pub fn TestControls.with_sip_key(sip_key: std.crypto.SipKey) -> TestControls {
+    let st = ControlsInner {
+        sip_key
+        recorded_sends: std.SecureMap.with_key(sip_key)
+        client_results: std.SecureMap.with_key(sip_key)
+        client_result_errors: std.SecureMap.with_key(sip_key)
+        pending_client_results: std.SecureMap.with_key(sip_key)
+        token_users: std.SecureMap.with_key(sip_key)
+        conn_protocols: std.SecureMap.with_key(sip_key)
+        cid_to_token: std.SecureMap.with_key(sip_key)
+    }
+    TestControls { inner: std.sync.Shared.new_mutex<ControlsInner>(move st) }
+}
+
+/// Shares another reference to the same `TestControls` store.
+pub fn TestControls.share(c: TestControls) -> TestControls {
+    TestControls { inner: std.sync.Shared.share<std.sync.Mutex<ControlsInner>>(c.inner) }
+}
+
+/// Releases one reference to `c`.
+pub fn TestControls.release(move c: TestControls) {
+    let TestControls { inner } = move c
+    std.sync.Shared.release_mutex<ControlsInner>(move inner)
+}
+
+/// Clears all recorded sends, client results, errors, pending invokes, and auth token bindings.
+pub fn TestControls.reset(c: TestControls) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| {
+        let k = st.sip_key
+        st.recorded_sends = std.SecureMap.with_key(k)
+        st.client_results = std.SecureMap.with_key(k)
+        st.client_result_errors = std.SecureMap.with_key(k)
+        st.pending_client_results = std.SecureMap.with_key(k)
+        st.token_users = std.SecureMap.with_key(k)
+    })
+}
+
+/// Records a string event for `conn_id`.
+pub fn TestControls.record(c: TestControls, conn_id: str, value: str) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| {
+        match st.recorded_sends.index_of_str_opt(conn_id.clone()) {
+            .Some(idx) => {
+                st.recorded_sends.with_value_mut(idx) { mut xs =>
+                    xs.push(value.clone())
+                }
+            }
+            .None => {
+                st.recorded_sends.insert(conn_id.clone(), [value.clone()])
+            }
+        }
+    })
+}
+
+/// Returns a snapshot of recorded sends for `conn_id`.
+pub fn TestControls.recorded(c: TestControls, conn_id: str) -> Vec<str> {
+    std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| -> Vec<str> {
+        let out: Vec<str> = []
+        if st.recorded_sends.get_view_str(conn_id) is .Some(xs) {
+            for i in 0u64..xs.len() {
+                out.push(xs[i].clone())
+            }
+        }
+        out
+    })
+}
+
+/// Stores a resolved client-result integer for `conn_id`.
+pub fn TestControls.record_client_result(c: TestControls, conn_id: str, value: i64) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| {
+        st.client_results.insert(conn_id.clone(), value)
+    })
+}
+
+/// Reads the resolved client-result integer for `conn_id`, if present.
+pub fn TestControls.client_result(c: TestControls, conn_id: str) -> Option<i64> {
+    std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| -> Option<i64> {
+        st.client_results.get_cloned_str(conn_id)
+    })
+}
+
+/// Stores a client-result error string for `conn_id`.
+pub fn TestControls.record_client_result_error(c: TestControls, conn_id: str, message: str) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| {
+        st.client_result_errors.insert(conn_id.clone(), message.clone())
+    })
+}
+
+/// Removes and returns the last client-result error string for `conn_id`.
+pub fn TestControls.take_client_result_error(c: TestControls, conn_id: str) -> Option<str> {
+    std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| -> Option<str> {
+        st.client_result_errors.remove(conn_id)
+    })
+}
+
+/// Tracks an outstanding server-to-client invocation ID belonging to `conn_id`.
+pub fn TestControls.track_pending_client_result(c: TestControls, inv_id: str, conn_id: str) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| {
+        st.pending_client_results.insert(inv_id.clone(), conn_id.clone())
+    })
+}
+
+/// Returns whether `inv_id` is a pending client-result invocation and removes it if matching.
+pub fn TestControls.take_pending_client_result(c: TestControls, inv_id: str) -> Option<str> {
+    std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| -> Option<str> {
+        st.pending_client_results.remove(inv_id)
+    })
+}
+
+/// Binds an authenticated `(name, scheme)` identity to a negotiated connection token.
+pub fn TestControls.remember_token(c: TestControls, token: str, name: str, scheme: str) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| {
+        st.token_users.insert(token.clone(), BoundUser { name: name.clone(), scheme: scheme.clone() })
+    })
+}
+
+/// Looks up the remembered `(name, scheme)` identity for a connection token.
+pub fn TestControls.lookup_token_user(c: TestControls, token: str) -> Option<BoundUser> {
+    std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| -> Option<BoundUser> {
+        match st.token_users.get_view_str(token) {
+            .Some(u) => .Some(BoundUser { name: u.name.clone(), scheme: u.scheme.clone() })
+            .None => .None
+        }
+    })
+}
+
+/// Records the negotiated hub protocol for `conn_id`.
+pub fn TestControls.set_protocol(c: TestControls, conn_id: str, kind: bsignalr_protocol.HubProtocolKind) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| {
+        st.conn_protocols.insert(conn_id.clone(), kind)
+    })
+}
+
+/// Returns the recorded hub protocol for `conn_id` (defaults to `.Json`).
+pub fn TestControls.protocol_of(c: TestControls, conn_id: str) -> bsignalr_protocol.HubProtocolKind {
+    std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| -> bsignalr_protocol.HubProtocolKind {
+        st.conn_protocols.get_cloned_str(conn_id) ?? .Json
+    })
+}
+
+/// Records a `connection_id -> connection_token` lookup entry for O(1) route broadcasts.
+pub fn TestControls.register_conn_token(c: TestControls, conn_id: str, conn_token: str) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| {
+        st.cid_to_token.insert(conn_id.clone(), conn_token.clone())
+    })
+}
+
+/// Looks up the `connection_token` for `conn_id`.
+pub fn TestControls.token_for_conn(c: TestControls, conn_id: str) -> Option<str> {
+    std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| -> Option<str> {
+        st.cid_to_token.get_cloned_str(conn_id)
+    })
+}
+
+/// Builds a `ClaimsPrincipal` carrying both `CLAIM_NAME_IDENTIFIER` and `CLAIM_NAME`.
+pub fn build_auth_principal(scheme: str, name: str) -> bsignalr_server.ClaimsPrincipal {
+    bsignalr_server.ClaimsPrincipal.authenticated(
+        scheme,
+        [
+            bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, name),
+            bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME, name),
+        ],
+    )
+}
+
+/// Evaluates `TestAuthenticationHandler` rules verbatim for `/test-auth*`.
+/// Returns `.Some((principal, name, scheme))` if authenticated, or `.None` to reject with `401`.
+pub fn authenticate_request(
+    dreq: bsignalr_server_http.DispatchRequest,
+    controls: TestControls,
+) -> Option<(bsignalr_server.ClaimsPrincipal, str, str)> {
+    if dreq.header("authorization") is .Some(auth_hdr) {
+        if auth_hdr.len() >= 6u64 && bsignalr_server.eq_ignore_ascii_case(auth_hdr[0u64..6u64], "Basic ") {
+            let expected = std.enc.base64_str(std.bytes.of_str("$AUTH_USER:$AUTH_PASSWORD").view_of(), .Standard)
+            let got = auth_hdr[6u64..auth_hdr.len()].trim()
+            if got == expected {
+                return .Some((build_auth_principal("Basic", AUTH_USER), AUTH_USER, "Basic"))
+            }
+            return .None
+        }
+        if auth_hdr.len() >= 7u64 && bsignalr_server.eq_ignore_ascii_case(auth_hdr[0u64..7u64], "Bearer ") {
+            let tok = auth_hdr[7u64..auth_hdr.len()].trim()
+            if tok == AUTH_TOKEN {
+                return .Some((build_auth_principal("Bearer", AUTH_BEARER_NAME), AUTH_BEARER_NAME, "Bearer"))
+            }
+            return .None
+        }
+        return .None
+    }
+    if dreq.query_param("access_token") is .Some(qtok) {
+        if !qtok.is_empty() {
+            if qtok == AUTH_TOKEN {
+                return .Some((build_auth_principal("Bearer", AUTH_BEARER_NAME), AUTH_BEARER_NAME, "Bearer"))
+            }
+            return .None
+        }
+    }
+    if dreq.query_param("id") is .Some(conn_tok) {
+        if !conn_tok.is_empty() {
+            if controls.lookup_token_user(conn_tok) is .Some(bound) {
+                return .Some((build_auth_principal(bound.scheme, bound.name), bound.name, bound.scheme))
+            }
+        }
+    }
+    .None
+}
+
+/// Extracts `connectionToken` (or `connectionId` fallback for v0) from a negotiate JSON response.
+pub fn extract_negotiate_token(body: [u8]) -> Option<str> {
+    match (try bsignalr_protocol.parse_negotiate_response(body)) {
+        .Ok(.V1 { response }) => .Some(response.connection_token)
+        .Ok(.V0 { response }) => .Some(response.connection_id)
+        _ => .None
+    }
+}
+
+priv fn decode_payload_i64(p: bsignalr_protocol.Payload) -> Option<i64> {
+    match p {
+        .Json { raw } => {
+            let trimmed = raw.trim()
+            (try std.num.parse_i64(trimmed)).ok()
+        }
+        .MessagePack { bytes } => {
+            match (try bsignalr_msgpack.decode_value(bytes.view_of())) {
+                .Ok(.Int(n)) => .Some(n)
+                .Ok(.Uint(u)) => .Some(u.to_i64())
+                _ => .None
+            }
+        }
+    }
+}
+
+priv fn decode_payload_str(p: bsignalr_protocol.Payload) -> Option<str> {
+    match p {
+        .Json { raw } => (try std.json.decode<str>(raw)).ok()
+        .MessagePack { bytes } => {
+            match (try bsignalr_msgpack.decode_value(bytes.view_of())) {
+                .Ok(.Str(s)) => .Some(s)
+                _ => .None
+            }
+        }
+    }
+}
+
+priv fn encode_completion_frame(
+    kind: bsignalr_protocol.HubProtocolKind,
+    inv_id: str,
+    outcome: bsignalr_server.ServerCompletionOutcome,
+) -> Option<bsignalr_server.RawFrame> {
+    let bytes = match (try bsignalr_server.encode_server_hub_message(kind, .Completion {
+        invocation_id: inv_id.clone()
+        outcome: outcome.duplicate()
+    })) {
+        .Ok(b) => b
+        .Err(_) => return .None
+    }
+    let tf = bsignalr_protocol.transfer_format_of(kind)
+    (try bsignalr_server.bytes_to_raw_frame(bytes.view_of(), tf)).ok()
+}
+
+priv fn encode_str_array_arg(values: [str]) -> bsignalr_server.EncodedArg {
+    let w = std.json.Writer.with_capacity(64u64)
+    w.begin_array()
+    for i in 0u64..values.len() {
+        w.str(values[i])
+    }
+    w.end_array()
+    bsignalr_server.EncodedArg.from_raw_json(w.finish())
+}
+
+priv fn frame_from_json_record(rec: str) -> bsignalr_server.RawFrame {
+    .Text { text: "$rec\x1e" }
+}
+
+priv fn frame_from_mp_record(rec: [u8]) -> Option<bsignalr_server.RawFrame> {
+    match (try bsignalr_msgpack.frame_message(rec)) {
+        .Ok(framed) => .Some(.Binary { bytes: framed })
+        .Err(_) => .None
+    }
+}
+
+priv fn handle_intercepted_message(
+    controls: TestControls,
+    conn_id: str,
+    kind: bsignalr_protocol.HubProtocolKind,
+    msg: bsignalr_protocol.HubMessage,
+    raw_single: bsignalr_server.RawFrame,
+    mut plan: InterceptPlan,
+) {
+    match msg {
+        .Invocation { invocation_id, target, arguments, .. } => {
+            if bsignalr_server.eq_ignore_ascii_case(target, "VoidCall") {
+                controls.record(conn_id, "void-call")
+                if invocation_id is .Some(id) {
+                    if encode_completion_frame(kind, id, .Void) is .Some(f) {
+                        plan.direct_replies.push(f)
+                    }
+                }
+                return
+            }
+            if bsignalr_server.eq_ignore_ascii_case(target, "Record") {
+                if !arguments.is_empty() {
+                    if decode_payload_str(arguments[0]) is .Some(val) {
+                        controls.record(conn_id, val)
+                    }
+                }
+                if invocation_id is .Some(id) {
+                    if encode_completion_frame(kind, id, .Void) is .Some(f) {
+                        plan.direct_replies.push(f)
+                    }
+                }
+                return
+            }
+            if bsignalr_server.eq_ignore_ascii_case(target, "RecordedSends") {
+                if invocation_id is .Some(id) {
+                    let items = controls.recorded(conn_id)
+                    let arg = encode_str_array_arg(items.view_of())
+                    if encode_completion_frame(kind, id, .Value { value: arg }) is .Some(f) {
+                        plan.direct_replies.push(f)
+                    }
+                }
+                return
+            }
+            if bsignalr_server.eq_ignore_ascii_case(target, "RequestClientResult") {
+                if arguments.len() >= 2u64 {
+                    if decode_payload_str(arguments[0]) is .Some(cb) {
+                        if decode_payload_i64(arguments[1]) is .Some(val) {
+                            plan.client_invokes.push((cb, val))
+                        }
+                    }
+                }
+                if invocation_id is .Some(id) {
+                    if encode_completion_frame(kind, id, .Void) is .Some(f) {
+                        plan.direct_replies.push(f)
+                    }
+                }
+                return
+            }
+            if bsignalr_server.eq_ignore_ascii_case(target, "ClientResult") {
+                if invocation_id is .Some(id) {
+                    let outcome: bsignalr_server.ServerCompletionOutcome = match controls.client_result(conn_id) {
+                        .Some(v) => .Value { value: .from_i64(v) }
+                        .None => .Value { value: .null() }
+                    }
+                    if encode_completion_frame(kind, id, outcome) is .Some(f) {
+                        plan.direct_replies.push(f)
+                    }
+                }
+                return
+            }
+            if bsignalr_server.eq_ignore_ascii_case(target, "TakeClientResultError") {
+                if invocation_id is .Some(id) {
+                    let outcome: bsignalr_server.ServerCompletionOutcome = match controls.take_client_result_error(conn_id) {
+                        .Some(err) => .Value { value: .from_str(err) }
+                        .None => .Value { value: .null() }
+                    }
+                    if encode_completion_frame(kind, id, outcome) is .Some(f) {
+                        plan.direct_replies.push(f)
+                    }
+                }
+                return
+            }
+            if bsignalr_server.eq_ignore_ascii_case(target, "AbortPhysicalTransport") {
+                controls.record(conn_id, "transport-aborted")
+                if invocation_id is .Some(id) {
+                    if encode_completion_frame(kind, id, .Void) is .Some(f) {
+                        plan.direct_replies.push(f)
+                    }
+                }
+                plan.force_close = true
+                return
+            }
+            plan.forward_frames.push(raw_single.duplicate())
+        }
+        .Completion { invocation_id, .. } => {
+            if controls.take_pending_client_result(invocation_id) is .Some(_) {
+                plan.pending_check_invs.push(invocation_id.clone())
+            }
+            plan.forward_frames.push(raw_single.duplicate())
+        }
+        _ => {
+            plan.forward_frames.push(raw_single.duplicate())
+        }
+    }
+}
+
+/// Inspects an inbound transport chunk (splitting concatenated `0x1E` JSON or varint MessagePack
+/// records), intercepts stateful `TestControls` hub calls, detects handshake protocol selection,
+/// and tracks pending client-result completions.
+pub fn intercept_test_frame(
+    controls: TestControls,
+    conn_id: str,
+    frame: bsignalr_server.RawFrame,
+) -> InterceptPlan {
+    let plan = InterceptPlan {
+        forward_frames: []
+        direct_replies: []
+        client_invokes: []
+        pending_check_invs: []
+        force_close: false
+    }
+    let proto = controls.protocol_of(conn_id)
+    match frame {
+        .Text { text } => {
+            let splitter = bsignalr_protocol.TextRecords.new(.None)
+            let recs = match (try splitter.feed(text)) {
+                .Ok(xs) => xs
+                .Err(_) => {
+                    plan.forward_frames.push(.Text { text: text.clone() })
+                    return plan
+                }
+            }
+            if recs.is_empty() {
+                plan.forward_frames.push(.Text { text: text.clone() })
+                return plan
+            }
+            for i in 0u64..recs.len() {
+                let rec = recs[i]
+                let raw_single = frame_from_json_record(rec)
+                if rec.contains("\"protocol\"") && !rec.contains("\"type\"") {
+                    if rec.contains("\"messagepack\"") || rec.contains("\"MessagePack\"") {
+                        controls.set_protocol(conn_id, .MessagePack)
+                        proto = .MessagePack
+                    } else {
+                        controls.set_protocol(conn_id, .Json)
+                        proto = .Json
+                    }
+                    plan.forward_frames.push(raw_single.duplicate())
+                    continue
+                }
+                if proto == .MessagePack {
+                    plan.forward_frames.push(raw_single.duplicate())
+                    continue
+                }
+                match (try bsignalr_protocol.decode_json(rec)) {
+                    .Ok(.Message { message }) => {
+                        handle_intercepted_message(controls, conn_id, .Json, message, raw_single, mut plan)
+                    }
+                    _ => plan.forward_frames.push(raw_single)
+                }
+            }
+        }
+        .Binary { bytes } => {
+            if proto == .Json {
+                // First message on a connection may be the JSON+0x1E handshake sent inside a binary frame.
+                let raw_view = bytes.view_of()
+                let sep_pos = std.bytes.find_byte(raw_view, 0u64, raw_view.len(), bsignalr_protocol.RECORD_SEPARATOR_BYTE)
+                if sep_pos < raw_view.len() {
+                    if (try std.bytes.to_str(raw_view[0u64..sep_pos + 1u64])) is .Ok(hs_text) {
+                        if hs_text.contains("\"protocol\"") {
+                            let is_mp = hs_text.contains("\"messagepack\"") || hs_text.contains("\"MessagePack\"")
+                            if is_mp {
+                                controls.set_protocol(conn_id, .MessagePack)
+                                proto = .MessagePack
+                            }
+                            plan.forward_frames.push(.Text { text: hs_text })
+                            let rest_start = sep_pos + 1u64
+                            if rest_start < raw_view.len() {
+                                let rem = bsignalr_server.copy_bytes(raw_view[rest_start..raw_view.len()])
+                                if proto == .MessagePack {
+                                    let bsplit = bsignalr_protocol.BinaryRecords.new(.None)
+                                    if (try bsplit.feed(rem.view_of())) is .Ok(recs) {
+                                        for i in 0u64..recs.len() {
+                                            if frame_from_mp_record(recs[i].view_of()) is .Some(rf) {
+                                                match (try bsignalr_msgpack.decode_messagepack(recs[i].view_of())) {
+                                                    .Ok(.Message { message }) => {
+                                                        handle_intercepted_message(controls, conn_id, .MessagePack, message, rf, mut plan)
+                                                    }
+                                                    _ => plan.forward_frames.push(rf)
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        plan.forward_frames.push(.Binary { bytes: rem })
+                                    }
+                                } else {
+                                    plan.forward_frames.push(.Binary { bytes: rem })
+                                }
+                            }
+                            return plan
+                        }
+                    }
+                }
+            }
+            if proto != .MessagePack {
+                plan.forward_frames.push(.Binary { bytes: bsignalr_server.copy_bytes(bytes.view_of()) })
+                return plan
+            }
+            let bsplit = bsignalr_protocol.BinaryRecords.new(.None)
+            let recs = match (try bsplit.feed(bytes.view_of())) {
+                .Ok(xs) => xs
+                .Err(_) => {
+                    plan.forward_frames.push(.Binary { bytes: bsignalr_server.copy_bytes(bytes.view_of()) })
+                    return plan
+                }
+            }
+            if recs.is_empty() {
+                plan.forward_frames.push(.Binary { bytes: bsignalr_server.copy_bytes(bytes.view_of()) })
+                return plan
+            }
+            for i in 0u64..recs.len() {
+                let rec = recs[i]
+                let .Some(raw_single) = frame_from_mp_record(rec.view_of()) else {
+                    continue
+                }
+                match (try bsignalr_msgpack.decode_messagepack(rec.view_of())) {
+                    .Ok(.Message { message }) => {
+                        handle_intercepted_message(controls, conn_id, .MessagePack, message, raw_single, mut plan)
+                    }
+                    _ => plan.forward_frames.push(raw_single)
+                }
+            }
+        }
+    }
+    plan
+}
+
+/// Decodes a `Payload` returned by `LiveHubHost.take_invocation_result` into an `i64`.
+pub fn decode_client_result_i64(payload: bsignalr_protocol.Payload) -> Option<i64> {
+    decode_payload_i64(payload)
+}

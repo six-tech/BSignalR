@@ -1,0 +1,620 @@
+/// Real-TCP interop scenarios executed by `blood-interop-client`.
+namespace blood_interop_client
+
+priv const AUTH_BEARER_TOKEN: str = "e2e-token"
+priv const AUTH_BASIC_USER: str = "e2e-user"
+priv const AUTH_BASIC_PASSWORD: str = "e2e-password"
+
+priv fn trim_trailing_slash(url: str) -> str {
+    let end = url.len()
+    while end > 0u64 && url.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 { "" } else { url[0u64..end].clone() }
+}
+
+priv fn make_cfg(
+    base_url: str,
+    hub_path: str,
+    protocol: bsignalr_protocol.HubProtocolKind,
+    transport: bsignalr_protocol.TransportKind,
+) -> bsignalr_client.ConnectionConfiguration fails { bsignalr_client.Error } {
+    let clean_base = trim_trailing_slash(base_url)
+    let clean_hub = if hub_path.starts_with("/") { hub_path[1u64..hub_path.len()] } else { hub_path }
+    let full_url = "$clean_base/$clean_hub"
+    let cfg = bsignalr_client.ConnectionConfiguration.from_url(full_url)?
+    cfg.with_allow_private_ips(true)
+    cfg.with_protocol(protocol)
+    let mask = match transport {
+        .WebSockets => bsignalr_protocol.Transports.web_sockets()
+        .ServerSentEvents => bsignalr_protocol.Transports.server_sent_events()
+        .LongPolling => bsignalr_protocol.Transports.long_polling()
+    }
+    cfg.with_transports(mask)
+    cfg.with_connect_timeout_ms(10_000u64)
+    cfg.with_handshake_timeout_ms(10_000u64)
+    cfg.with_long_polling_timeout_ms(5_000u64)
+    cfg
+}
+
+priv fn core_hub_for(transport: bsignalr_protocol.TransportKind) -> str {
+    match transport {
+        .WebSockets => "test"
+        .ServerSentEvents => "test-no-websockets"
+        .LongPolling => "test-longpolling"
+    }
+}
+
+priv fn str_vec_contains(xs: [str], target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn wait_for_invocation(
+    mut client: bsignalr_client.SignalRClient,
+    stream: bsignalr_client.EventStream,
+    expected_target: str,
+    max_polls: u64,
+) -> Vec<bsignalr_protocol.Payload>
+    needs { bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    for _i in 0u64..max_polls {
+        while stream.try_next() is .Some(ev) {
+            if ev is .Invocation { target, args, .. } {
+                if target == expected_target {
+                    return args
+                }
+            }
+        }
+        let _ = client.poll_once(250u64)?
+    }
+    while stream.try_next() is .Some(ev) {
+        if ev is .Invocation { target, args, .. } {
+            if target == expected_target {
+                return args
+            }
+        }
+    }
+    fail bsignalr_client.Error.timeout(.ServerTimeout, max_polls * 250u64)
+}
+
+priv fn scenario_core(
+    base_url: str,
+    transport: bsignalr_protocol.TransportKind,
+    protocol: bsignalr_protocol.HubProtocolKind,
+)
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    let cfg = make_cfg(base_url, core_hub_for(transport), protocol, transport)?
+    let c = bsignalr_client.SignalRClient.new(cfg)?
+    defer bsignalr_client.SignalRClient.close(move c)
+    c.start_live()?
+    if c.active_transport() != .Some(transport) {
+        fail bsignalr_client.Error.protocol("unexpected negotiated transport")
+    }
+
+    let echo_out = expect_value(c.invoke_raw("Echo", [arg_str(protocol, "hello-interop")?], 5_000u64)?, "Echo")?
+    let echoed = decode_str(echo_out)?
+    if echoed != "hello-interop" {
+        fail bsignalr_client.Error.protocol("Echo returned '$echoed', expected 'hello-interop'")
+    }
+
+    let add_out = expect_value(c.invoke_raw("Add", [arg_i64(protocol, 19i64)?, arg_i64(protocol, 23i64)?], 5_000u64)?, "Add")?
+    let sum = decode_i64(add_out)?
+    if sum != 42i64 {
+        fail bsignalr_client.Error.protocol("Add returned $sum, expected 42")
+    }
+
+    let hub_out = c.invoke_raw("ThrowHubException", [arg_str(protocol, "custom-hub-error")?], 5_000u64)?
+    match hub_out {
+        .Error { message } => {
+            if !message.contains("custom-hub-error") {
+                fail bsignalr_client.Error.protocol("ThrowHubException missing expected text: '$message'")
+            }
+        }
+        _ => fail bsignalr_client.Error.protocol("ThrowHubException did not return an error completion")
+    }
+
+    c.send_raw("VoidCall", [])?
+    c.send_raw("Record", [arg_str(protocol, "note-1")?])?
+    let got_both = false
+    for _attempt in 0u64..40u64 {
+        let rec_out = expect_value(c.invoke_raw("RecordedSends", [], 5_000u64)?, "RecordedSends")?
+        let recs = decode_str_vec(rec_out)?
+        if str_vec_contains(recs.view_of(), "void-call") && str_vec_contains(recs.view_of(), "note-1") {
+            got_both = true
+            break
+        }
+        let _ = c.poll_once(100u64)?
+    }
+    if !got_both {
+        fail bsignalr_client.Error.protocol("RecordedSends did not contain both 'void-call' and 'note-1'")
+    }
+
+    let single_out = expect_value(c.invoke_raw("SingleEntity", [], 5_000u64)?, "SingleEntity")?
+    let single = decode_test_entity(single_out)?
+    if single.number != 1i64 || single.text != "test" {
+        fail bsignalr_client.Error.protocol("SingleEntity mismatch: number=${single.number}, text='${single.text}'")
+    }
+
+    let complex_in = ComplexEntity {
+        entity_id: 7i64
+        display_name: "blood"
+        tags: ["interop"]
+        nested: .Some(TestEntity { number: 5i64, text: "inner" })
+        optional_note: .Some("kept")
+    }
+    let complex_raw = expect_value(c.invoke_raw("EchoComplex", [arg_complex(protocol, complex_in)?], 5_000u64)?, "EchoComplex")?
+    let complex_out = decode_complex_entity(complex_raw)?
+    if complex_out.entity_id != 8i64 || complex_out.display_name != "BLOOD" {
+        fail bsignalr_client.Error.protocol("EchoComplex scalar mismatch")
+    }
+    if complex_out.tags.len() != 2u64 || complex_out.tags[0] != "interop" || complex_out.tags[1] != "server" {
+        fail bsignalr_client.Error.protocol("EchoComplex tags mismatch")
+    }
+    match complex_out.nested {
+        .Some(n) => {
+            if n.number != 10i64 || n.text != "inner" {
+                fail bsignalr_client.Error.protocol("EchoComplex nested mismatch")
+            }
+        }
+        .None => fail bsignalr_client.Error.protocol("EchoComplex nested was null")
+    }
+    if complex_out.optional_note != .Some("kept") {
+        fail bsignalr_client.Error.protocol("EchoComplex optional_note mismatch")
+    }
+
+    c.disconnect()
+}
+
+priv fn scenario_groups(
+    base_url: str,
+    transport: bsignalr_protocol.TransportKind,
+    protocol: bsignalr_protocol.HubProtocolKind,
+)
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    let primary = bsignalr_client.SignalRClient.new(make_cfg(base_url, "test", protocol, transport)?)?
+    defer bsignalr_client.SignalRClient.close(move primary)
+    let peer = bsignalr_client.SignalRClient.new(make_cfg(base_url, "test", protocol, transport)?)?
+    defer bsignalr_client.SignalRClient.close(move peer)
+    let peer_events = bsignalr_client.EventStream.new(32u64)
+    defer bsignalr_client.EventStream.close(move peer_events)
+    peer.attach_event_sink(peer_events.sink())
+
+    primary.start_live()?
+    peer.start_live()?
+
+    let _ = peer.invoke_raw("JoinGroup", [arg_str(protocol, "room-alpha")?], 5_000u64)?
+    let _ = primary.invoke_raw("SendToGroup", [arg_str(protocol, "room-alpha")?, arg_str(protocol, "hi-group")?], 5_000u64)?
+    let gargs = wait_for_invocation(mut peer, peer_events, "ReceiveGroupMessage", 40u64)?
+    if gargs.len() < 2u64 || decode_str(gargs[0])? != "room-alpha" || decode_str(gargs[1])? != "hi-group" {
+        fail bsignalr_client.Error.protocol("ReceiveGroupMessage payload mismatch")
+    }
+
+    let _ = primary.invoke_raw("BroadcastAll", [arg_str(protocol, "hi-everyone")?], 5_000u64)?
+    let bargs = wait_for_invocation(mut peer, peer_events, "ReceiveBroadcast", 40u64)?
+    if bargs.is_empty() || decode_str(bargs[0])? != "hi-everyone" {
+        fail bsignalr_client.Error.protocol("ReceiveBroadcast payload mismatch")
+    }
+
+    let _ = peer.invoke_raw("LeaveGroup", [arg_str(protocol, "room-alpha")?], 5_000u64)?
+    primary.disconnect()
+    peer.disconnect()
+}
+
+priv fn scenario_streaming(
+    base_url: str,
+    transport: bsignalr_protocol.TransportKind,
+    protocol: bsignalr_protocol.HubProtocolKind,
+)
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    let c = bsignalr_client.SignalRClient.new(make_cfg(base_url, core_hub_for(transport), protocol, transport)?)?
+    defer bsignalr_client.SignalRClient.close(move c)
+    c.start_live()?
+
+    let s1 = c.start_server_stream("CounterStream", [arg_i64(protocol, 5i64)?, arg_i64(protocol, 1i64)?])?
+    let items: Vec<i64> = []
+    for _p in 0u64..64u64 {
+        if s1.is_exhausted() { break }
+        c.advance_stream(mut s1, 500u64)?
+        while s1.next_payload()? is .Some(p) {
+            items.push(decode_i64(p)?)
+        }
+    }
+    if items != [1i64, 2i64, 3i64, 4i64, 5i64] {
+        fail bsignalr_client.Error.protocol("CounterStream returned unexpected sequence")
+    }
+    if !s1.is_exhausted() {
+        fail bsignalr_client.Error.protocol("CounterStream did not complete cleanly")
+    }
+
+    let s2 = c.start_server_stream("CounterStream", [arg_i64(protocol, 50i64)?, arg_i64(protocol, 10i64)?])?
+    c.cancel_stream(mut s2)?
+    let after = expect_value(c.invoke_raw("Echo", [arg_str(protocol, "after-cancel")?], 5_000u64)?, "Echo")?
+    if decode_str(after)? != "after-cancel" {
+        fail bsignalr_client.Error.protocol("Echo after cancel_stream failed")
+    }
+    c.disconnect()
+}
+
+/// Executes `SumStream` upload with an explicit `invocationId` over `bsignalr_client.WsSession`
+/// so both `.NET BSignalR.TestService` and `blood-test-server` return `Completion(42)`.
+priv fn scenario_upload(
+    base_url: str,
+    transport: bsignalr_protocol.TransportKind,
+    protocol: bsignalr_protocol.HubProtocolKind,
+)
+    needs { bsignalr_client.AccessTokenProvider, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    if transport != .WebSockets {
+        fail bsignalr_client.Error.configuration("transport", "upload scenario requires websockets transport")
+    }
+    let cfg = make_cfg(base_url, "test", protocol, .WebSockets)?
+    let data = provide { bsignalr_client.LiveHttpTransport } {
+        bsignalr_client.negotiate(cfg)?
+    }
+    let req = bsignalr_client.TransportOpenRequest {
+        kind: .WebSockets
+        url: data.socket_url
+        http_url: data.http_url
+        protocol
+        headers: [("User-Agent", bsignalr_client.user_agent())]
+        connect_timeout_ms: cfg.liveness.connect_timeout_ms
+        long_polling_timeout_ms: cfg.liveness.long_polling_timeout_ms
+        max_message_size: cfg.maximum_message_size
+        allow_insecure: true
+        allow_private_ips: true
+    }
+    let ws = bsignalr_client.WsSession.open(req, cfg.liveness)?
+    defer bsignalr_client.WsSession.close(move ws)
+
+    let hs = bsignalr_protocol.HandshakeRequest.new(bsignalr_protocol.protocol_name(protocol)).to_json_frame()
+    ws.send(bsignalr_client.transport_frame_from_serialized(hs)?)?
+
+    let text_recs = bsignalr_protocol.TextRecords.new(cfg.maximum_message_size)
+    let bin_recs = bsignalr_protocol.BinaryRecords.new(cfg.maximum_message_size)
+    let acc = std.bytes.Bytes.new()
+    let got_hs = false
+    for _h in 0u64..20u64 {
+        let next = ws.recv(5_000u64)?
+        match next {
+            .None => fail bsignalr_client.Error.timeout(.Handshake, 5_000u64)
+            .Some(.Closed { reason, .. }) => fail bsignalr_client.Error.handshake("closed during handshake: $reason")
+            .Some(.Text { text }) => acc.push_str(text)
+            .Some(.Binary { bytes }) => acc.push_bytes(bytes.view_of())
+        }
+        let view = acc.view_of()
+        let sep = std.bytes.find_byte(view, 0u64, view.len(), bsignalr_protocol.RECORD_SEPARATOR_BYTE)
+        if sep < view.len() {
+            let parsed = try { bsignalr_protocol.parse_handshake_response_message(view)? } catch {
+                e => fail bsignalr_client.from_protocol_error(e)
+            }
+            if parsed.response.error is .Some(err_msg) {
+                fail bsignalr_client.Error.handshake(err_msg)
+            }
+            if !parsed.trailing.is_empty() {
+                match protocol {
+                    .Json => {
+                        let tail = try { std.text.from_utf8_slice(parsed.trailing.view_of())? } catch {
+                            std.Malformed { .. } => fail bsignalr_client.Error.protocol("invalid UTF-8 after handshake")
+                        }
+                        let _ = try text_recs.feed(tail)
+                    }
+                    .MessagePack => {
+                        let _ = try bin_recs.feed(parsed.trailing.view_of())
+                    }
+                }
+            }
+            got_hs = true
+            break
+        }
+    }
+    if !got_hs {
+        fail bsignalr_client.Error.handshake("handshake response did not arrive")
+    }
+
+    let inv_id = "upload-1"
+    let stream_id = "stream-1"
+    let empty_hdrs: Map<str, str> = Map.new()
+    let inv_frame = bsignalr_client.encode_invocation_frame(
+        protocol,
+        "SumStream",
+        .Some(inv_id.clone()),
+        [],
+        [stream_id.clone()],
+        empty_hdrs,
+    )?
+    ws.send(bsignalr_client.transport_frame_from_serialized(inv_frame)?)?
+
+    let writer = bsignalr_client.ClientStreamWriter.new(stream_id, protocol)
+    let nums: [i64; 3] = [10i64, 20i64, 12i64]
+    for i in 0u64..3u64 {
+        let item_frame = writer.encode_item_payload(arg_i64(protocol, nums[i])?)?
+        ws.send(bsignalr_client.transport_frame_from_serialized(item_frame)?)?
+    }
+    let done_frame = writer.encode_complete()?
+    ws.send(bsignalr_client.transport_frame_from_serialized(done_frame)?)?
+
+    let got_sum: Option<i64> = .None
+    for _poll in 0u64..40u64 {
+        let next = ws.recv(500u64)?
+        match next {
+            .None => continue
+            .Some(.Closed { reason, .. }) => fail bsignalr_client.Error.transport_failure(.Some(.WebSockets), "closed waiting for SumStream: $reason")
+            .Some(.Text { text }) => {
+                let recs = try { text_recs.feed(text)? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+                for i in 0u64..recs.len() {
+                    let dec = try { bsignalr_protocol.decode_json(recs[i])? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+                    if dec is .Message { message: .Completion { invocation_id, outcome, .. } } {
+                        if invocation_id == inv_id {
+                            got_sum = .Some(decode_i64(expect_value(outcome, "SumStream")?)?)
+                        }
+                    }
+                }
+            }
+            .Some(.Binary { bytes }) => {
+                let recs = try { bin_recs.feed(bytes.view_of())? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+                for i in 0u64..recs.len() {
+                    let dec = try { bsignalr_msgpack.decode_messagepack(recs[i].view_of())? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+                    if dec is .Message { message: .Completion { invocation_id, outcome, .. } } {
+                        if invocation_id == inv_id {
+                            got_sum = .Some(decode_i64(expect_value(outcome, "SumStream")?)?)
+                        }
+                    }
+                }
+            }
+        }
+        if got_sum is .Some(_) { break }
+    }
+    match got_sum {
+        .Some(42i64) => ()
+        .Some(other) => fail bsignalr_client.Error.protocol("SumStream returned $other, expected 42")
+        .None => fail bsignalr_client.Error.timeout(.ServerTimeout, 10_000u64)
+    }
+}
+
+priv fn scenario_client_result(
+    base_url: str,
+    transport: bsignalr_protocol.TransportKind,
+    protocol: bsignalr_protocol.HubProtocolKind,
+)
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    let c = bsignalr_client.SignalRClient.new(make_cfg(base_url, "test", protocol, transport)?)?
+    defer bsignalr_client.SignalRClient.close(move c)
+    c.start_live()?
+
+    c.send_raw("RequestClientResult", [arg_str(protocol, "DoubleClientResult")?, arg_i64(protocol, 21i64)?])?
+    let got: Option<i64> = .None
+    for _attempt in 0u64..60u64 {
+        let _ = c.poll_once(100u64)?
+        let out = expect_value(c.invoke_raw("ClientResult", [], 5_000u64)?, "ClientResult")?
+        if decode_opt_i64(out)? is .Some(v) {
+            got = .Some(v)
+            break
+        }
+    }
+    match got {
+        .Some(42i64) => ()
+        .Some(other) => fail bsignalr_client.Error.protocol("ClientResult returned $other, expected 42")
+        .None => fail bsignalr_client.Error.timeout(.ServerTimeout, 10_000u64)
+    }
+    c.disconnect()
+}
+
+priv fn scenario_skip_negotiation(
+    base_url: str,
+    protocol: bsignalr_protocol.HubProtocolKind,
+)
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    let cfg = make_cfg(base_url, "test-direct", protocol, .WebSockets)?
+    cfg.set_skip_negotiation(true)
+    let c = bsignalr_client.SignalRClient.new(cfg)?
+    defer bsignalr_client.SignalRClient.close(move c)
+    c.start_live()?
+
+    let add_out = expect_value(c.invoke_raw("Add", [arg_i64(protocol, 40i64)?, arg_i64(protocol, 59i64)?], 5_000u64)?, "Add")?
+    if decode_i64(add_out)? != 99i64 {
+        fail bsignalr_client.Error.protocol("skipNegotiation Add expected 99")
+    }
+    let echo_out = expect_value(c.invoke_raw("Echo", [arg_str(protocol, "direct-ok")?], 5_000u64)?, "Echo")?
+    if decode_str(echo_out)? != "direct-ok" {
+        fail bsignalr_client.Error.protocol("skipNegotiation Echo expected 'direct-ok'")
+    }
+    c.disconnect()
+}
+
+priv fn sleep_ms(ms: u64) needs { std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    let now = std.sync.wait_clock_ns()
+    let t = slot.timer(now + ms * 1_000_000u64)
+    let _w: Option<Option<u32>> = try std.sync.wait_any(mut slot, [t], .None)
+    let _ = try std.sync.IoSlot.close(move slot)
+}
+
+priv fn scenario_stateful(
+    base_url: str,
+    protocol: bsignalr_protocol.HubProtocolKind,
+)
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    let cfg = make_cfg(base_url, "test-stateful", protocol, .WebSockets)?
+    cfg.with_stateful_reconnect(bsignalr_client.StatefulReconnectConfig.default())
+    let c = bsignalr_client.SignalRClient.new(cfg)?
+    defer bsignalr_client.SignalRClient.close(move c)
+    c.start_live()?
+    if !c.is_stateful() {
+        fail bsignalr_client.Error.protocol("server did not negotiate stateful reconnect")
+    }
+    let tok_before = c.connection_token() ?? ""
+    let cid_before = c.connection_id() ?? ""
+    if tok_before.is_empty() {
+        fail bsignalr_client.Error.protocol("missing connection_token on stateful connection")
+    }
+
+    let before_out = expect_value(c.invoke_raw("Echo", [arg_str(protocol, "stateful-before")?], 5_000u64)?, "Echo")?
+    if decode_str(before_out)? != "stateful-before" {
+        fail bsignalr_client.Error.protocol("stateful pre-drop Echo mismatch")
+    }
+
+    c.drop_transport()?
+    let resumed = false
+    let last_err: Option<bsignalr_client.Error> = .None
+    for _attempt in 0u64..20u64 {
+        match (try c.resume_live()) {
+            .Ok(()) => {
+                resumed = true
+                break
+            }
+            .Err(err) => {
+                if !err.message.contains("409") {
+                    fail err
+                }
+                last_err = .Some(err)
+                sleep_ms(100u64)
+            }
+        }
+    }
+    if !resumed {
+        match last_err {
+            .Some(err) => fail err
+            .None => fail bsignalr_client.Error.transport_failure(.Some(.WebSockets), "stateful resume_live timed out")
+        }
+    }
+    let tok_after = c.connection_token() ?? ""
+    let cid_after = c.connection_id() ?? ""
+    if tok_after != tok_before || cid_after != cid_before {
+        fail bsignalr_client.Error.protocol("stateful identity changed across resume_live")
+    }
+
+    let after_out = expect_value(c.invoke_raw("Echo", [arg_str(protocol, "stateful-after")?], 5_000u64)?, "Echo")?
+    if decode_str(after_out)? != "stateful-after" {
+        fail bsignalr_client.Error.protocol("stateful post-resume Echo mismatch")
+    }
+    c.disconnect()
+}
+
+priv fn scenario_auth(
+    base_url: str,
+    transport: bsignalr_protocol.TransportKind,
+    protocol: bsignalr_protocol.HubProtocolKind,
+)
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    let clean_base = trim_trailing_slash(base_url)
+
+    // Unauthenticated negotiate must be rejected with 401.
+    let unauth_resp = bsignalr_client.execute_http_exchange(bsignalr_client.HttpExchangeRequest {
+        method: "POST"
+        url: "$clean_base/test-auth/negotiate?negotiateVersion=1"
+        headers: []
+        body: []
+        timeout_ms: 5_000u64
+        allow_insecure: true
+        allow_private_ips: true
+    })?
+    if unauth_resp.status != 401u16 {
+        fail bsignalr_client.Error.authentication(.Some(unauth_resp.status), "expected 401 for unauthenticated /test-auth/negotiate, got ${unauth_resp.status}")
+    }
+
+    // Bearer token authentication + POST /test-auth/refresh.
+    let bearer_cfg = make_cfg(base_url, "test-auth", protocol, transport)?
+    bearer_cfg.authenticate_bearer(AUTH_BEARER_TOKEN)
+    let bearer = bsignalr_client.SignalRClient.new(bearer_cfg)?
+    defer bsignalr_client.SignalRClient.close(move bearer)
+    bearer.start_live()?
+    let bearer_id_out = expect_value(bearer.invoke_raw("AuthenticatedIdentity", [], 5_000u64)?, "AuthenticatedIdentity")?
+    let bearer_id = decode_str(bearer_id_out)?
+    if bearer_id != "Bearer:e2e-bearer" {
+        fail bsignalr_client.Error.authentication(.None, "expected 'Bearer:e2e-bearer', got '$bearer_id'")
+    }
+    let .Some(tok) = bearer.connection_token() else {
+        fail bsignalr_client.Error.authentication(.None, "missing connection_token for /test-auth/refresh")
+    }
+    let refresh_resp = bsignalr_client.execute_http_exchange(bsignalr_client.HttpExchangeRequest {
+        method: "POST"
+        url: "$clean_base/test-auth/refresh"
+        headers: [
+            ("Authorization", "Bearer $AUTH_BEARER_TOKEN"),
+            ("X-SignalR-Connection-Token", tok),
+        ]
+        body: []
+        timeout_ms: 5_000u64
+        allow_insecure: true
+        allow_private_ips: true
+    })?
+    if refresh_resp.status != 200u16 {
+        fail bsignalr_client.Error.authentication(.Some(refresh_resp.status), "expected 200 from /test-auth/refresh, got ${refresh_resp.status}")
+    }
+    bearer.disconnect()
+
+    // Basic authentication header.
+    let basic_cfg = make_cfg(base_url, "test-auth", protocol, transport)?
+    basic_cfg.authenticate_basic(AUTH_BASIC_USER, .Some(AUTH_BASIC_PASSWORD))
+    let basic = bsignalr_client.SignalRClient.new(basic_cfg)?
+    defer bsignalr_client.SignalRClient.close(move basic)
+    basic.start_live()?
+    let basic_id_out = expect_value(basic.invoke_raw("AuthenticatedIdentity", [], 5_000u64)?, "AuthenticatedIdentity")?
+    let basic_id = decode_str(basic_id_out)?
+    if basic_id != "Basic:e2e-user" {
+        fail bsignalr_client.Error.authentication(.None, "expected 'Basic:e2e-user', got '$basic_id'")
+    }
+    basic.disconnect()
+}
+
+priv fn scenario_redirect(
+    base_url: str,
+    transport: bsignalr_protocol.TransportKind,
+    protocol: bsignalr_protocol.HubProtocolKind,
+)
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    let cfg = make_cfg(base_url, "redirect", protocol, transport)?
+    let c = bsignalr_client.SignalRClient.new(cfg)?
+    defer bsignalr_client.SignalRClient.close(move c)
+    c.start_live()?
+
+    let tok_out = expect_value(c.invoke_raw("AccessTokenProbe", [], 5_000u64)?, "AccessTokenProbe")?
+    let probed = decode_str(tok_out)?
+    if probed != "redirect-token" {
+        fail bsignalr_client.Error.protocol("AccessTokenProbe returned '$probed', expected 'redirect-token'")
+    }
+    c.disconnect()
+}
+
+/// Dispatches one named interop scenario against `base_url`.
+pub fn run_scenario(
+    base_url: str,
+    transport: bsignalr_protocol.TransportKind,
+    protocol: bsignalr_protocol.HubProtocolKind,
+    scenario: str,
+)
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    if scenario == "core" {
+        scenario_core(base_url, transport, protocol)?
+    } else if scenario == "groups" {
+        scenario_groups(base_url, transport, protocol)?
+    } else if scenario == "streaming" {
+        scenario_streaming(base_url, transport, protocol)?
+    } else if scenario == "upload" {
+        scenario_upload(base_url, transport, protocol)?
+    } else if scenario == "client-result" {
+        scenario_client_result(base_url, transport, protocol)?
+    } else if scenario == "skipNegotiation" {
+        scenario_skip_negotiation(base_url, protocol)?
+    } else if scenario == "stateful" {
+        scenario_stateful(base_url, protocol)?
+    } else if scenario == "auth" {
+        scenario_auth(base_url, transport, protocol)?
+    } else if scenario == "redirect" {
+        scenario_redirect(base_url, transport, protocol)?
+    } else {
+        fail bsignalr_client.Error.configuration("scenario", "unknown scenario '$scenario'")
+    }
+}

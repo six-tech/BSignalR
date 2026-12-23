@@ -1,0 +1,1678 @@
+/// Multi-route HTTP/1.1 + WebSockets + SSE + Long Polling server host reusing `bsignalr_server_http`.
+namespace blood_test_server
+
+priv linear struct TestRoute {
+    priv pattern: str
+    priv negotiate_path: str
+    priv refresh_path: str
+    priv require_auth: bool
+    priv options: bsignalr_server_http.HttpConnectionDispatcherOptions
+    priv dispatcher: bsignalr_server_http.HttpConnectionDispatcher
+    priv host: bsignalr_server_http.LiveHubHost
+}
+
+priv fn TestRoute.release(move r: TestRoute) {
+    let TestRoute { dispatcher, host, .. } = move r
+    dispatcher.release()
+    host.release()
+}
+
+priv linear struct UpgradedWsJob {
+    priv conn_id: http.ConnId
+    priv route_idx: u64
+    priv fd: std.os.Fd
+    priv buffered: std.bytes.Bytes
+    priv ws_config: bsignalr_server_http.WsServerConfig
+    priv close_timeout_ms: u64
+    priv conn_token: str
+    priv poll_gen: u64
+    priv out_ch: std.sync.Channel<bsignalr_server_http.WsOutboundCmd>
+    priv cancel_ch: std.sync.Channel<()>
+}
+
+priv enum WsEvent {
+    Frame { route_idx: u64, conn_token: str, poll_gen: u64, frame: bsignalr_server.RawFrame }
+    Closed { route_idx: u64, conn_token: str, poll_gen: u64, graceful: bool }
+}
+
+priv fn WsEvent.duplicate(ev: WsEvent) -> WsEvent {
+    match ev {
+        .Frame { route_idx, conn_token, poll_gen, frame } => .Frame {
+            route_idx
+            conn_token: conn_token.clone()
+            poll_gen
+            frame: frame.duplicate()
+        }
+        .Closed { route_idx, conn_token, poll_gen, graceful } => .Closed {
+            route_idx
+            conn_token: conn_token.clone()
+            poll_gen
+            graceful
+        }
+    }
+}
+
+priv struct WsJobTable {
+    priv slots: Vec<Option<UpgradedWsJob>>
+    priv free: Vec<u64>
+    priv pending_close: Vec<UpgradedWsJob>
+    priv events_sink: std.sync.Sink<WsEvent>
+    priv waker: Option<std.sys.Waker>
+}
+
+priv struct WsBridgeInner {
+    priv jobs_ch: std.sync.Channel<u64>
+    priv jobs: std.sync.Mutex<WsJobTable>
+}
+
+priv struct WsBridge {
+    priv inner: std.sync.Shared<WsBridgeInner>
+}
+
+priv fn WsBridge.new(move events_sink: std.sync.Sink<WsEvent>, move waker: Option<std.sys.Waker>) -> WsBridge {
+    let inner = WsBridgeInner {
+        jobs_ch: std.sync.Channel.new<u64>(128u64)
+        jobs: std.sync.Mutex.new<WsJobTable>(WsJobTable {
+            slots: []
+            free: []
+            pending_close: []
+            events_sink
+            waker
+        })
+    }
+    WsBridge { inner: std.sync.Shared.new<WsBridgeInner>(move inner) }
+}
+
+priv fn WsBridge.share(b: WsBridge) -> WsBridge {
+    WsBridge { inner: std.sync.Shared.share<WsBridgeInner>(b.inner) }
+}
+
+priv fn close_ws_job(move job: UpgradedWsJob) needs { std.sys.Net } {
+    let UpgradedWsJob { fd, out_ch, cancel_ch, .. } = move job
+    std.sys.Net.close_quiet(move fd)
+    out_ch.close()
+    out_ch.release()
+    cancel_ch.close()
+    cancel_ch.release()
+}
+
+priv fn WsBridge.release(move b: WsBridge) needs { std.sys.Net } {
+    let WsBridge { inner } = move b
+    std.sync.Shared.release_with<WsBridgeInner>(move inner, |move inn: WsBridgeInner| {
+        let WsBridgeInner { jobs_ch, jobs } = move inn
+        let table = std.sync.Mutex.into_inner<WsJobTable>(move jobs)
+        let WsJobTable { slots, pending_close, events_sink, waker, .. } = move table
+        for slot in move slots {
+            if move slot is .Some(job) {
+                close_ws_job(move job)
+            }
+        }
+        for job in move pending_close {
+            close_ws_job(move job)
+        }
+        if move waker is .Some(w) {
+            w.release()
+        }
+        jobs_ch.close()
+        jobs_ch.release()
+        events_sink.close()
+        events_sink.release()
+    })
+}
+
+priv fn ws_push_job_locked(
+    jobs: std.sync.Mutex<WsJobTable>,
+    jobs_ch: std.sync.Channel<u64>,
+    mut slot: Option<UpgradedWsJob>,
+) -> u64 {
+    let idx = std.sync.Mutex.with<WsJobTable, u64>(jobs, |mut tbl: WsJobTable| -> u64 {
+        let .Some(j) = std.mem.replace(mut slot, .None) else {
+            return 0u64
+        }
+        let i: u64 = if !tbl.free.is_empty() {
+            (try tbl.free.pop()).ok() ?? tbl.slots.len()
+        } else {
+            tbl.slots.len()
+        }
+        if i == tbl.slots.len() {
+            tbl.slots.push(.Some(move j))
+        } else {
+            let prev = std.mem.replace(mut tbl.slots[i], .Some(move j))
+            if move prev is .Some(old) {
+                tbl.pending_close.push(move old)
+            }
+        }
+        i
+    })
+    let _ = jobs_ch.try_send(idx)
+    idx
+}
+
+priv fn ws_take_job_locked(jobs: std.sync.Mutex<WsJobTable>, idx: u64) -> Option<UpgradedWsJob> {
+    std.sync.Mutex.with<WsJobTable, Option<UpgradedWsJob>>(jobs, |mut tbl: WsJobTable| -> Option<UpgradedWsJob> {
+        if idx >= tbl.slots.len() { return .None }
+        tbl.free.push(idx)
+        std.mem.replace(mut tbl.slots[idx], .None)
+    })
+}
+
+priv fn ws_emit_event_locked(jobs: std.sync.Mutex<WsJobTable>, event: WsEvent) {
+    let wake_opt: Option<std.sys.Waker> = std.sync.Mutex.with<WsJobTable, Option<std.sys.Waker>>(jobs, |mut tbl: WsJobTable| -> Option<std.sys.Waker> {
+        let _ = tbl.events_sink.try_send(event.duplicate())
+        match tbl.waker {
+            .Some(w) => .Some(w.share())
+            .None => .None
+        }
+    })
+    if move wake_opt is .Some(w) {
+        w.wake()
+        w.release()
+    }
+}
+
+priv fn WsBridge.push_job_deferred(b: WsBridge, move job: UpgradedWsJob) -> Option<UpgradedWsJob> {
+    let slot: Option<UpgradedWsJob> = .Some(move job)
+    let _ = std.sync.Shared.with<WsBridgeInner, u64>(b.inner, |inn: WsBridgeInner| -> u64 {
+        ws_push_job_locked(inn.jobs, inn.jobs_ch, mut slot)
+    })
+    move slot
+}
+
+priv fn WsBridge.close_jobs(b: WsBridge) {
+    std.sync.Shared.with<WsBridgeInner, ()>(b.inner, |inn: WsBridgeInner| {
+        inn.jobs_ch.close()
+    })
+}
+
+priv fn WsBridge.recv_job_id(b: WsBridge) -> Option<u64> {
+    std.sync.Shared.with<WsBridgeInner, Option<u64>>(b.inner, |inn: WsBridgeInner| -> Option<u64> {
+        (try inn.jobs_ch.recv()).ok()
+    })
+}
+
+priv fn WsBridge.take_job(b: WsBridge, idx: u64) -> Option<UpgradedWsJob> {
+    std.sync.Shared.with<WsBridgeInner, Option<UpgradedWsJob>>(b.inner, |inn: WsBridgeInner| -> Option<UpgradedWsJob> {
+        ws_take_job_locked(inn.jobs, idx)
+    })
+}
+
+priv fn WsBridge.emit_event(b: WsBridge, event: WsEvent) {
+    std.sync.Shared.with<WsBridgeInner, ()>(b.inner, |inn: WsBridgeInner| {
+        ws_emit_event_locked(inn.jobs, event)
+    })
+}
+
+@derive(Copy)
+priv enum ActiveStreamKind {
+    Sse
+    LongPoll { gen: u64, deadline_ms: i64, closing: bool }
+}
+
+priv struct ActiveStreamEntry {
+    priv conn_id: http.ConnId
+    priv route_idx: u64
+    priv connection: bsignalr_server_http.HttpConnectionContext
+    priv kind: ActiveStreamKind
+}
+
+priv struct TestStreamHandler {
+    priv routes: Vec<TestRoute>
+    priv controls: TestControls
+    priv ws_bridge: WsBridge
+    priv events_ch: std.sync.Channel<WsEvent>
+    priv pending_upgrades: Vec<(u64, u64, bsignalr_server_http.HttpConnectionContext, u64)>
+    priv active_streams: Vec<ActiveStreamEntry>
+    priv unmatched_detached: Vec<http.DetachedConn>
+    priv deferred_jobs: Vec<UpgradedWsJob>
+    priv ready_ids: Vec<str>
+    priv cur_now_ms: i64
+    priv bound_port: u16
+    priv sip_key: std.crypto.SipKey
+}
+
+priv fn TestStreamHandler.release(move h: TestStreamHandler) needs { std.sys.Net } {
+    let TestStreamHandler {
+        routes,
+        controls,
+        ws_bridge,
+        events_ch,
+        pending_upgrades,
+        active_streams,
+        unmatched_detached,
+        deferred_jobs,
+        ..
+    } = move h
+    for (_, _, conn, _) in move pending_upgrades {
+        conn.release()
+    }
+    for entry in move active_streams {
+        let ActiveStreamEntry { connection, .. } = move entry
+        connection.release()
+    }
+    for d in move unmatched_detached {
+        d.close()
+    }
+    for job in move deferred_jobs {
+        close_ws_job(move job)
+    }
+    for r in move routes {
+        r.release()
+    }
+    controls.release()
+    ws_bridge.release()
+    events_ch.close()
+    events_ch.release()
+}
+
+priv fn drain_deferred_cleanup(mut h: TestStreamHandler) needs { std.sys.Net } {
+    let det = std.mem.replace(mut h.unmatched_detached, [])
+    for d in move det {
+        d.close()
+    }
+    let jobs = std.mem.replace(mut h.deferred_jobs, [])
+    for job in move jobs {
+        close_ws_job(move job)
+    }
+}
+
+priv fn refill_ready_ids(mut h: TestStreamHandler) needs { std.sys.Random } {
+    while h.ready_ids.len() < 32u64 {
+        match (try bsignalr_server_http.generate_connection_id()) {
+            .Ok(id) => h.ready_ids.push(id)
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn pop_ready_id(mut h: TestStreamHandler) -> str {
+    (try h.ready_ids.pop()).ok() ?? ""
+}
+
+priv fn http_now() -> http.Now needs { std.sys.Clock } {
+    let ns = std.sys.Clock.now()
+    let ms = ns / 1_000_000u64
+    let ts = std.time.Timestamp { ns: ns.to_i64() }
+    http.Now { ms, date: http.date_header(ts) }
+}
+
+priv fn status_reason(status: u16) -> str {
+    match status {
+        101u16 => "Switching Protocols"
+        200u16 => "OK"
+        202u16 => "Accepted"
+        204u16 => "No Content"
+        400u16 => "Bad Request"
+        401u16 => "Unauthorized"
+        403u16 => "Forbidden"
+        404u16 => "Not Found"
+        405u16 => "Method Not Allowed"
+        409u16 => "Conflict"
+        500u16 => "Internal Server Error"
+        _ => "OK"
+    }
+}
+
+priv fn write_http_response(mut tx: std.bytes.Bytes, date: [u8; 37], resp: bsignalr_server_http.DispatchResponse, close: bool) {
+    tx.push_str("HTTP/1.1 ${resp.status} ${status_reason(resp.status)}\r\n")
+    tx.push_bytes(date)
+    let keys = resp.headers.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if bsignalr_server.eq_ignore_ascii_case(k, "content-length")
+            || bsignalr_server.eq_ignore_ascii_case(k, "date")
+            || bsignalr_server.eq_ignore_ascii_case(k, "connection")
+        {
+            continue
+        }
+        if resp.headers.get_view(k) is .Some(v) {
+            tx.push_str("$k: $v\r\n")
+        }
+    }
+    tx.push_str("Content-Length: ${resp.body.len()}\r\n")
+    if close {
+        tx.push_str("Connection: close\r\n")
+    }
+    tx.push_str("\r\n")
+    if !resp.body.is_empty() {
+        tx.push_bytes(resp.body.view_of())
+    }
+}
+
+priv fn write_ws_upgrade_101(mut tx: std.bytes.Bytes, date: [u8; 37], accept_key: str, selected_proto: Option<str>) {
+    tx.push_str("HTTP/1.1 101 Switching Protocols\r\n")
+    tx.push_bytes(date)
+    tx.push_str("Upgrade: websocket\r\n")
+    tx.push_str("Connection: Upgrade\r\n")
+    tx.push_str("Sec-WebSocket-Accept: $accept_key\r\n")
+    if selected_proto is .Some(proto) {
+        tx.push_str("Sec-WebSocket-Protocol: $proto\r\n")
+    }
+    tx.push_str("\r\n")
+}
+
+priv fn write_sse_stream_head(mut tx: std.bytes.Bytes, date: [u8; 37], initial_frames: [bsignalr_server.RawFrame]) {
+    tx.push_str("HTTP/1.1 200 OK\r\n")
+    tx.push_bytes(date)
+    tx.push_str("Content-Type: ${bsignalr_server_http.SSE_CONTENT_TYPE}\r\n")
+    tx.push_str("Cache-Control: no-cache,no-store\r\n")
+    tx.push_str("Pragma: no-cache\r\n")
+    tx.push_str("Content-Encoding: identity\r\n")
+    tx.push_str("Connection: close\r\n")
+    tx.push_str("\r\n")
+    tx.push_str(bsignalr_server_http.SSE_INITIAL_MESSAGE)
+    for i in 0u64..initial_frames.len() {
+        let fb = initial_frames[i].to_bytes()
+        let sse = bsignalr_server_http.format_sse_message(fb.view_of())
+        tx.push_bytes(sse.view_of())
+    }
+}
+
+priv fn write_lp_stream_head(mut tx: std.bytes.Bytes, date: [u8; 37]) {
+    tx.push_str("HTTP/1.1 200 OK\r\n")
+    tx.push_bytes(date)
+    tx.push_str("Content-Type: application/octet-stream\r\n")
+    tx.push_str("Cache-Control: no-cache, no-store\r\n")
+    tx.push_str("Pragma: no-cache\r\n")
+    tx.push_str("Expires: Thu, 01 Jan 1970 00:00:00 GMT\r\n")
+    tx.push_str("Connection: close\r\n")
+    tx.push_str("\r\n")
+}
+
+priv fn wire_method_str(m: http.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Post => "POST"
+        .Delete => "DELETE"
+        .Put => "PUT"
+        .Head => "HEAD"
+        .Options => "OPTIONS"
+        .Patch => "PATCH"
+        .Connect => "CONNECT"
+        .Trace => "TRACE"
+        .Query => "QUERY"
+    }
+}
+
+priv fn trim_ows(rx: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    let e = end
+    while s < e && (rx[s] == 32u8 || rx[s] == 9u8) { s += 1u64 }
+    while e > s && (rx[e - 1u64] == 32u8 || rx[e - 1u64] == 9u8) { e -= 1u64 }
+    (s, e)
+}
+
+priv fn parse_wire_headers(rx: [u8], span: std.bytes.Span) -> Map<str, str> {
+    let headers: Map<str, str> = Map.new()
+    let off = span.off.to_u64()
+    let len = span.len.to_u64()
+    if len == 0u64 || off > rx.len() || len > rx.len() - off {
+        return headers
+    }
+    let end = off + len
+    let pos: u64 = off
+    while pos < end {
+        let eol: u64 = pos
+        while eol < end && rx[eol] != 10u8 { eol += 1u64 }
+        let line_end = if eol > pos && rx[eol - 1u64] == 13u8 { eol - 1u64 } else { eol }
+        if line_end > pos {
+            let colon: u64 = pos
+            while colon < line_end && rx[colon] != 58u8 { colon += 1u64 }
+            if colon > pos && colon < line_end {
+                let (ns, ne) = trim_ows(rx, pos, colon)
+                if ne > ns {
+                    let name_buf = std.bytes.Bytes.with_capacity(ne - ns)
+                    for i in ns..ne {
+                        let b = rx[i]
+                        name_buf.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+                    }
+                    let (vs, ve) = trim_ows(rx, colon + 1u64, line_end)
+                    if (try std.bytes.to_str(name_buf.view_of())) is .Ok(name) {
+                        if (try std.bytes.to_str(rx[vs..ve])) is .Ok(val) {
+                            let merged = match headers.get_view(name) {
+                                .Some(prev) => if name == "cookie" { "$prev; $val" } else { "$prev, $val" }
+                                .None => val
+                            }
+                            headers.insert(name, merged)
+                        }
+                    }
+                }
+            }
+        }
+        pos = if eol < end { eol + 1u64 } else { end }
+    }
+    headers
+}
+
+priv fn build_dispatch_request(req: http.WireRequest, rx: [u8]) -> (str, bsignalr_server_http.DispatchRequest) {
+    let t_off = req.head.target.off.to_u64()
+    let t_len = req.head.target.len.to_u64()
+    let plen = req.head.path_len.to_u64()
+    let path_str: str = if t_off <= rx.len() && plen <= rx.len() - t_off && plen <= t_len {
+        (try std.bytes.to_str(rx[t_off..t_off + plen])).ok() ?? ""
+    } else {
+        ""
+    }
+    let query_str: str = if t_off <= rx.len() && t_len <= rx.len() - t_off && t_len > plen + 1u64 && rx[t_off + plen] == 63u8 {
+        (try std.bytes.to_str(rx[t_off + plen + 1u64..t_off + t_len])).ok() ?? ""
+    } else {
+        ""
+    }
+    let query = bsignalr_server_http.parse_query_map(query_str)
+    let headers = parse_wire_headers(rx, req.head.headers)
+    let b_off = req.body.off.to_u64()
+    let b_len = req.body.len.to_u64()
+    let body: Vec<u8> = if b_off <= rx.len() && b_len <= rx.len() - b_off {
+        bsignalr_server.copy_bytes(rx[b_off..b_off + b_len])
+    } else {
+        []
+    }
+    let is_ws = req.head.method == .Get && bsignalr_server_http.is_websocket_upgrade_headers("GET", headers, .None)
+    let dreq = bsignalr_server_http.DispatchRequest {
+        method: wire_method_str(req.head.method)
+        endpoint_key: ""
+        path: path_str.clone()
+        query
+        headers
+        body
+        is_websocket_request: is_ws
+        user: .None
+        has_authenticate_result: false
+    }
+    (path_str, dreq)
+}
+
+priv fn find_route_index(h: TestStreamHandler, path_str: str) -> Option<u64> {
+    for i in 0u64..h.routes.len() {
+        if path_str == h.routes[i].negotiate_path
+            || path_str == h.routes[i].refresh_path
+            || path_str == h.routes[i].pattern
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn deliver_frame_to_cid(
+    controls: TestControls,
+    mgr: bsignalr_server_http.HttpConnectionManager,
+    caller_conn: bsignalr_server_http.HttpConnectionContext,
+    caller_cid: str,
+    host: bsignalr_server_http.LiveHubHost,
+    target_cid: str,
+    out_frame: bsignalr_server.RawFrame,
+    record_stateful: bool,
+) {
+    if target_cid == caller_cid {
+        if (try caller_conn.send_outbound_frame(out_frame)) is .Err(_) { () }
+    } else {
+        if record_stateful {
+            host.record_outbound_frame(target_cid, out_frame.duplicate())
+        }
+        if controls.token_for_conn(target_cid) is .Some(tok) {
+            if move mgr.try_get_connection(tok) is .Some(target_conn) {
+                if (try target_conn.send_outbound_frame(out_frame)) is .Err(_) { () }
+                target_conn.release()
+            }
+        }
+    }
+}
+
+priv fn dispatch_test_frame(
+    controls: TestControls,
+    host: bsignalr_server_http.LiveHubHost,
+    mgr: bsignalr_server_http.HttpConnectionManager,
+    conn: bsignalr_server_http.HttpConnectionContext,
+    frame: bsignalr_server.RawFrame,
+    now_ms: i64,
+) -> bool {
+    let cid = conn.connection_id()
+    let plan = intercept_test_frame(controls, cid, frame)
+    let closed_now = false
+
+    for i in 0u64..plan.forward_frames.len() {
+        let (emitted, did_close) = host.step_frame(cid, plan.forward_frames[i].duplicate(), now_ms)
+        for j in 0u64..emitted.len() {
+            let (tcid, out_f) = emitted[j]
+            deliver_frame_to_cid(controls, mgr, conn, cid, host, tcid, out_f, true)
+        }
+        if did_close {
+            closed_now = true
+        }
+    }
+
+    for i in 0u64..plan.pending_check_invs.len() {
+        let inv_id = plan.pending_check_invs[i]
+        if host.take_invocation_result(inv_id) is .Some(res) {
+            match res {
+                .Ok(payload) => {
+                    if decode_client_result_i64(payload) is .Some(val) {
+                        controls.record_client_result(cid, val)
+                    }
+                }
+                .Err(err) => {
+                    controls.record_client_result_error(cid, bsignalr_server.server_error_message(err))
+                }
+            }
+        }
+    }
+
+    for i in 0u64..plan.client_invokes.len() {
+        let (cb, val) = plan.client_invokes[i]
+        match (try host.start_invoke_connection(cid, cb, [.from_i64(val)], .none())) {
+            .Ok(inv_id) => {
+                controls.track_pending_client_result(inv_id, cid)
+                let out_frames = host.drain_outbound(cid)
+                for k in 0u64..out_frames.len() {
+                    if (try conn.send_outbound_frame(out_frames[k].duplicate())) is .Err(_) { () }
+                }
+            }
+            .Err(err) => {
+                controls.record_client_result_error(cid, bsignalr_server.server_error_message(err))
+            }
+        }
+    }
+
+    for i in 0u64..plan.direct_replies.len() {
+        if (try conn.send_outbound_frame(plan.direct_replies[i].duplicate())) is .Err(_) { () }
+    }
+
+    if plan.force_close {
+        closed_now = true
+    }
+    closed_now
+}
+
+priv fn create_preseeded_conn(
+    mut h: TestStreamHandler,
+    route_idx: u64,
+    negotiate_version: u8,
+    endpoint_key: str,
+    use_stateful_reconnect: bool,
+    negotiated_user: Option<bsignalr_server.ClaimsPrincipal>,
+    has_negotiated_user: bool,
+    now_ms: i64,
+) -> Result<bsignalr_server_http.HttpConnectionContext, bsignalr_server_http.DispatchResponse> {
+    let cid = pop_ready_id(mut h)
+    if cid.is_empty() {
+        return .Err(.plain(500u16, "Connection ID pool exhausted"))
+    }
+    let tok = if negotiate_version > 0u8 {
+        let t = pop_ready_id(mut h)
+        if t.is_empty() {
+            return .Err(.plain(500u16, "Connection token pool exhausted"))
+        }
+        t
+    } else {
+        cid.clone()
+    }
+    let mgr = h.routes[route_idx].dispatcher.manager()
+    let opts = h.routes[route_idx].options.duplicate()
+    let close_on_auth = opts.close_on_authentication_expiration || opts.enable_authentication_refresh
+    let conn = bsignalr_server_http.HttpConnectionContext.with_buffer_sizes(
+        cid,
+        tok,
+        endpoint_key,
+        negotiate_version,
+        now_ms,
+        opts.application_max_buffer_size,
+        opts.transport_max_buffer_size,
+        bsignalr_server_http.ConnectionContextFlags {
+            use_stateful_reconnect
+            close_on_auth_expiration: close_on_auth
+        },
+        opts.transport_send_timeout_ms,
+        mgr.sip_key(),
+    )
+    if has_negotiated_user || negotiated_user.is_some() {
+        conn.set_negotiated_user(negotiated_user)
+    }
+    mgr.add_connection(conn.share())
+    mgr.release()
+    h.controls.register_conn_token(cid, tok)
+    .Ok(move conn)
+}
+
+priv fn handle_negotiate(
+    mut h: TestStreamHandler,
+    route_idx: u64,
+    dreq: bsignalr_server_http.DispatchRequest,
+    now_ms: i64,
+) -> bsignalr_server_http.DispatchResponse {
+    if !bsignalr_server.eq_ignore_ascii_case(dreq.method, "POST") {
+        return .plain(405u16, "")
+    }
+    let opts = h.routes[route_idx].options.duplicate()
+    let use_stateful = match dreq.query_param("useStatefulReconnect") {
+        .Some(v) => bsignalr_server.eq_ignore_ascii_case(v, "true")
+        .None => false
+    }
+    let client_ver: u8 = match dreq.query_param("negotiateVersion") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            let parsed_opt: Option<i64> = try std.num.parse_i64(trimmed)
+            match parsed_opt {
+                .Some(v) if v >= opts.minimum_protocol_version.to_i64() => {
+                    if v > 1i64 { 1u8 } else { v.to_u8() }
+                }
+                _ => {
+                    let payload: bsignalr_protocol.NegotiatePayload = .Error {
+                        error: bsignalr_protocol.NegotiateError { error: "Invalid negotiateVersion '$trimmed'." }
+                    }
+                    return .json(200u16, bsignalr_protocol.write_negotiate_response(payload))
+                }
+            }
+        }
+        .None => 0u8
+    }
+    let eff_stateful = opts.allow_stateful_reconnects && use_stateful
+    let conn = match (create_preseeded_conn(mut h, route_idx, client_ver, dreq.endpoint_key, eff_stateful, dreq.user, true, now_ms)) {
+        .Ok(c) => move c
+        .Err(resp) => return resp
+    }
+    defer conn.release()
+    let payload = bsignalr_server_http.build_negotiate_response(
+        conn.connection_id(),
+        conn.connection_token(),
+        conn.authentication_expiration_ms(),
+        opts,
+        client_ver,
+        bsignalr_server_http.NegotiateResponseFlags {
+            has_windows_user: false
+            client_requested_stateful_reconnect: use_stateful
+        },
+        now_ms,
+    )
+    bsignalr_server_http.DispatchResponse.json(200u16, bsignalr_protocol.write_negotiate_response(payload))
+}
+
+priv fn ensure_conn_ready(
+    mgr: bsignalr_server_http.HttpConnectionManager,
+    conn: bsignalr_server_http.HttpConnectionContext,
+    dreq: bsignalr_server_http.DispatchRequest,
+    transport: bsignalr_protocol.TransportKind,
+    opts: bsignalr_server_http.HttpConnectionDispatcherOptions,
+) -> Option<bsignalr_server_http.DispatchResponse> {
+    if !opts.transports.contains(transport) {
+        let tname = bsignalr_protocol.transport_name(transport)
+        return .Some(.plain(404u16, "$tname transport not supported by this end point type"))
+    }
+    if conn.has_negotiated_user() && conn.transport_type().is_none() && !conn.is_user_associated_with_connection(dreq.user) {
+        return .Some(.plain(403u16, "The user associated with this connection changed."))
+    }
+    match conn.try_set_transport(transport) {
+        .Success => mgr.record_transport_started(conn)
+        .AlreadyActive => return .Some(.plain(409u16, ""))
+        .CannotChange => return .Some(.plain(400u16, "Cannot change transports mid-connection"))
+    }
+    if conn.user() is .Some(_) {
+        if conn.client_reconnect_expected() && !conn.is_user_associated_with_connection(dreq.user) {
+            return .Some(.plain(403u16, "The user associated with this connection changed."))
+        }
+    }
+    let http_feat = bsignalr_server.HttpContextFeature {
+        path: dreq.path.clone()
+        query: bsignalr_server.clone_str_map(dreq.query)
+        headers: bsignalr_server.clone_str_map(dreq.headers)
+        remote_addr: .None
+        scheme: .Some("http")
+    }
+    if transport == .LongPolling {
+        conn.set_inherent_keep_alive(true)
+        if conn.http_context_feature().is_none() {
+            conn.set_http_context_feature(http_feat)
+        }
+    } else {
+        conn.set_http_context_feature(http_feat)
+    }
+    if transport == .ServerSentEvents {
+        conn.set_supported_formats([.Text])
+        conn.set_transfer_format(.Text)
+    }
+    conn.set_user_and_release_negotiated_user(dreq.user)
+    .None
+}
+
+priv fn handle_http_post_send(
+    h: TestStreamHandler,
+    r_idx: u64,
+    dreq: bsignalr_server_http.DispatchRequest,
+    now_ms: i64,
+) -> bsignalr_server_http.DispatchResponse {
+    let .Some(tok) = dreq.query_param("id") else {
+        return .plain(400u16, "Connection ID required")
+    }
+    let mgr = h.routes[r_idx].dispatcher.manager()
+    defer mgr.release()
+    let .Some(conn) = mgr.try_get_connection_for_endpoint(tok, dreq.endpoint_key) else {
+        return .plain(404u16, "No Connection with that ID")
+    }
+    defer conn.release()
+    let .Some(transport) = conn.transport_type() else {
+        return .plain(400u16, "")
+    }
+    if transport == .WebSockets {
+        return .plain(405u16, "POST requests are not allowed for WebSocket connections.")
+    }
+    if !conn.is_user_associated_with_connection(dreq.user) {
+        return .plain(403u16, "The user associated with this connection changed.")
+    }
+    if conn.status() == .Disposed {
+        return .plain(404u16, "")
+    }
+    let frame: bsignalr_server.RawFrame = match conn.transfer_format() {
+        .Text => match (try std.bytes.to_str(dreq.body.view_of())) {
+            .Ok(text) => .Text { text }
+            .Err(_) => .Binary { bytes: bsignalr_server.copy_bytes(dreq.body.view_of()) }
+        }
+        .Binary => .Binary { bytes: bsignalr_server.copy_bytes(dreq.body.view_of()) }
+    }
+    let handler = bsignalr_server_http.LiveFrameHandler.hub(h.routes[r_idx].host.share())
+    bsignalr_server_http.ensure_live_app_started(handler, conn, now_ms)
+    handler.release()
+    let closed = dispatch_test_frame(h.controls, h.routes[r_idx].host, mgr, conn, frame, now_ms)
+    if closed {
+        if (try mgr.dispose_and_remove(conn, true)) is .Err(_) { () }
+    }
+    bsignalr_server_http.DispatchResponse.plain(200u16, "")
+}
+
+priv fn handle_request(
+    mut h: TestStreamHandler,
+    id: http.ConnId,
+    req: http.WireRequest,
+    rx: [u8],
+    date: [u8; 37],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+) -> http.StreamAction {
+    let now_ms = h.cur_now_ms
+    let (path_str, dreq) = build_dispatch_request(req, rx)
+
+    if path_str == "/" && dreq.method == "GET" {
+        write_http_response(mut tx, date, .text(200u16, "text/plain", "BSignalR Test Server"), close)
+        return .Respond
+    }
+    if path_str == "/health" && dreq.method == "GET" {
+        write_http_response(mut tx, date, .text(200u16, "application/json", "{\"status\":\"ready\"}"), close)
+        return .Respond
+    }
+    if path_str == "/e2e/reset" && dreq.method == "POST" {
+        h.controls.reset()
+        write_http_response(mut tx, date, .text(200u16, "application/json", "{\"status\":\"reset\"}"), close)
+        return .Respond
+    }
+    if path_str == "/redirect/negotiate" && dreq.method == "POST" {
+        let host_hdr = dreq.header("host") ?? "127.0.0.1:${h.bound_port}"
+        let body = "{\"url\":\"http://$host_hdr/test\",\"accessToken\":\"redirect-token\"}"
+        write_http_response(mut tx, date, .text(200u16, "application/json", body), close)
+        return .Respond
+    }
+
+    let .Some(r_idx) = find_route_index(h, path_str) else {
+        write_http_response(mut tx, date, .plain(404u16, "Not Found"), close)
+        return .Respond
+    }
+    dreq.endpoint_key = h.routes[r_idx].pattern.clone()
+
+    let authed_info: Option<(str, str)> = .None
+    if h.routes[r_idx].require_auth {
+        match authenticate_request(dreq, h.controls) {
+            .Some((principal, name, scheme)) => {
+                dreq.user = .Some(principal)
+                dreq.has_authenticate_result = true
+                authed_info = .Some((name, scheme))
+            }
+            .None => {
+                write_http_response(mut tx, date, .plain(401u16, "Unauthorized"), close)
+                return .Respond
+            }
+        }
+    }
+
+    if path_str == h.routes[r_idx].negotiate_path {
+        let resp = handle_negotiate(mut h, r_idx, dreq, now_ms)
+        if resp.status == 200u16 {
+            if authed_info is .Some((name, scheme)) {
+                if extract_negotiate_token(resp.body.view_of()) is .Some(tok) {
+                    h.controls.remember_token(tok, name, scheme)
+                }
+            }
+        }
+        write_http_response(mut tx, date, resp, close)
+        return .Respond
+    }
+
+    if path_str == h.routes[r_idx].refresh_path {
+        if dreq.method != "POST" {
+            write_http_response(mut tx, date, .plain(405u16, ""), close)
+            return .Respond
+        }
+        let token_hdr = dreq.header(bsignalr_server_http.HEADER_CONNECTION_TOKEN)
+        if token_hdr is .None {
+            write_http_response(mut tx, date, .text(400u16, "application/json", "{\"error\":\"Missing X-SignalR-Connection-Token header.\"}"), close)
+            return .Respond
+        }
+        let opts = h.routes[r_idx].options.duplicate()
+        let resp: bsignalr_server_http.DispatchResponse = match (try h.routes[r_idx].dispatcher.execute_refresh(dreq, opts, now_ms)) {
+            .Ok(rf) => {
+                if rf.status == 200u16 {
+                    if token_hdr is .Some(tok) {
+                        if authed_info is .Some((name, scheme)) {
+                            h.controls.remember_token(tok, name, scheme)
+                        }
+                        let mgr = h.routes[r_idx].dispatcher.manager()
+                        if move mgr.try_get_connection(tok) is .Some(conn) {
+                            let cid = conn.connection_id()
+                            let ver = conn.user_version()
+                            let u_opt = conn.user()
+                            conn.release()
+                            if u_opt is .Some(new_user) {
+                                let _ = h.routes[r_idx].host.refresh_user(cid, new_user, ver)
+                            }
+                        }
+                        mgr.release()
+                    }
+                    let r = bsignalr_server_http.DispatchResponse.text(200u16, "application/json", "{\"status\":\"refreshed\"}")
+                    r.add_no_cache_headers()
+                    r
+                } else {
+                    let r = bsignalr_server_http.DispatchResponse.bytes(rf.status, "application/json", rf.body)
+                    r.add_no_cache_headers()
+                    r
+                }
+            }
+            .Err(err) => .plain(500u16, bsignalr_server.server_error_message(err))
+        }
+        write_http_response(mut tx, date, resp, close)
+        return .Respond
+    }
+
+    if dreq.method == "POST" {
+        let resp = handle_http_post_send(h, r_idx, dreq, now_ms)
+        write_http_response(mut tx, date, resp, close)
+        return .Respond
+    }
+    if dreq.method == "DELETE" {
+        let resp = h.routes[r_idx].dispatcher.process_delete(dreq)
+        write_http_response(mut tx, date, resp, close)
+        return .Respond
+    }
+    if dreq.method != "GET" {
+        write_http_response(mut tx, date, .plain(405u16, ""), close)
+        return .Respond
+    }
+
+    let is_sse = match dreq.header("accept") {
+        .Some(acc) => acc.contains(bsignalr_server_http.SSE_CONTENT_TYPE)
+        .None => false
+    }
+    let transport: bsignalr_protocol.TransportKind = if dreq.is_websocket_request {
+        .WebSockets
+    } else if is_sse {
+        .ServerSentEvents
+    } else {
+        .LongPolling
+    }
+
+    let opts = h.routes[r_idx].options.duplicate()
+    let has_id = dreq.query_param("id").is_some()
+    let conn_res: Result<bsignalr_server_http.HttpConnectionContext, bsignalr_server_http.DispatchResponse> = if transport == .WebSockets && !has_id {
+        if !opts.transports.contains(.WebSockets) {
+            .Err(.plain(404u16, ""))
+        } else {
+            create_preseeded_conn(mut h, r_idx, 0u8, dreq.endpoint_key, false, dreq.user, dreq.has_authenticate_result, now_ms)
+        }
+    } else {
+        match dreq.query_param("id") {
+            .Some(tok) if !tok.is_empty() => {
+                let mgr_l = h.routes[r_idx].dispatcher.manager()
+                let found = mgr_l.try_get_connection_for_endpoint(tok, dreq.endpoint_key)
+                mgr_l.release()
+                match move found {
+                    .Some(c) => {
+                        if c.status() == .Disposed {
+                            c.release()
+                            .Err(.plain(404u16, "No Connection with that ID"))
+                        } else {
+                            .Ok(move c)
+                        }
+                    }
+                    .None => .Err(.plain(404u16, "No Connection with that ID"))
+                }
+            }
+            _ => .Err(.plain(400u16, "Connection ID required"))
+        }
+    }
+    let conn = match move conn_res {
+        .Ok(c) => move c
+        .Err(resp) => {
+            write_http_response(mut tx, date, resp, close)
+            return .Respond
+        }
+    }
+    let mgr = h.routes[r_idx].dispatcher.manager()
+    let rejected = ensure_conn_ready(mgr, conn, dreq, transport, opts)
+    mgr.release()
+    if rejected is .Some(resp) {
+        conn.release()
+        write_http_response(mut tx, date, resp, close)
+        return .Respond
+    }
+
+    if transport == .WebSockets {
+        match conn.try_activate() {
+            .Ok(()) => ()
+            .Err(.Active) => {
+                if !conn.is_stateful_reconnect_enabled() {
+                    conn.release()
+                    write_http_response(mut tx, date, .plain(409u16, ""), close)
+                    return .Respond
+                }
+            }
+            .Err(.Disposed) => {
+                conn.release()
+                write_http_response(mut tx, date, .plain(404u16, ""), close)
+                return .Respond
+            }
+            .Err(.Inactive) => ()
+        }
+        let ws_key = dreq.header("sec-websocket-key") ?? ""
+        let accept = bsignalr_server_http.compute_websocket_accept_key(ws_key)
+        let proto_headers = dreq.headers_named("sec-websocket-protocol")
+        let offered = bsignalr_server_http.parse_offered_sub_protocols(proto_headers.view_of())
+        let ws_t = bsignalr_server_http.WebSocketsTransport.new(opts.web_sockets.duplicate())
+        let selected_proto = ws_t.select_sub_protocol(offered.view_of())
+        let poll_gen = conn.register_active_poll()
+        let lh = bsignalr_server_http.LiveFrameHandler.hub(h.routes[r_idx].host.share())
+        bsignalr_server_http.ensure_live_app_started(lh, conn, now_ms)
+        lh.release()
+        h.pending_upgrades.push((id.raw(), r_idx, move conn, poll_gen))
+        write_ws_upgrade_101(mut tx, date, accept, selected_proto)
+        return .UpgradeDetach
+    }
+
+    if transport == .ServerSentEvents {
+        match conn.try_activate() {
+            .Ok(()) => ()
+            .Err(.Active) => {
+                conn.release()
+                write_http_response(mut tx, date, .plain(409u16, ""), close)
+                return .Respond
+            }
+            .Err(.Disposed) => {
+                conn.release()
+                write_http_response(mut tx, date, .plain(404u16, ""), close)
+                return .Respond
+            }
+            .Err(.Inactive) => ()
+        }
+        let lh = bsignalr_server_http.LiveFrameHandler.hub(h.routes[r_idx].host.share())
+        bsignalr_server_http.ensure_live_app_started(lh, conn, now_ms)
+        lh.release()
+        let initial = conn.drain_outbound() ?? []
+        write_sse_stream_head(mut tx, date, initial.view_of())
+        h.active_streams.push(ActiveStreamEntry {
+            conn_id: id
+            route_idx: r_idx
+            connection: move conn
+            kind: .Sse
+        })
+        return .StartSse { config: http.SseConfig {} }
+    }
+
+    // Long Polling GET.
+    match conn.try_activate() {
+        .Ok(()) => ()
+        .Err(.Active) => {
+            conn.release()
+            let r = bsignalr_server_http.DispatchResponse.plain(409u16, "")
+            r.add_no_cache_headers()
+            write_http_response(mut tx, date, r, close)
+            return .Respond
+        }
+        .Err(.Disposed) => {
+            conn.release()
+            let r = bsignalr_server_http.DispatchResponse.plain(404u16, "")
+            r.add_no_cache_headers()
+            write_http_response(mut tx, date, r, close)
+            return .Respond
+        }
+        .Err(.Inactive) => ()
+    }
+    let poll_gen = conn.register_active_poll()
+    if !conn.is_application_started() {
+        let lh = bsignalr_server_http.LiveFrameHandler.hub(h.routes[r_idx].host.share())
+        bsignalr_server_http.ensure_live_app_started(lh, conn, now_ms)
+        lh.release()
+        conn.mark_inactive(now_ms)
+        conn.release()
+        let r = bsignalr_server_http.DispatchResponse.bytes(200u16, "application/octet-stream", [])
+        r.add_no_cache_headers()
+        write_http_response(mut tx, date, r, close)
+        return .Respond
+    }
+    match conn.drain_outbound() {
+        .None => {
+            let mgr_d = h.routes[r_idx].dispatcher.manager()
+            if (try mgr_d.dispose_and_remove(conn, false)) is .Err(_) { () }
+            mgr_d.release()
+            conn.release()
+            let r = bsignalr_server_http.DispatchResponse.plain(204u16, "")
+            r.add_no_cache_headers()
+            write_http_response(mut tx, date, r, close)
+            .Respond
+        }
+        .Some(frames) => {
+            if !frames.is_empty() {
+                let body: Vec<u8> = []
+                for i in 0u64..frames.len() {
+                    let fb = frames[i].to_bytes()
+                    body.push_bytes(fb.view_of())
+                }
+                conn.mark_inactive(now_ms)
+                conn.release()
+                let r = bsignalr_server_http.DispatchResponse.bytes(200u16, "application/octet-stream", body)
+                r.add_no_cache_headers()
+                write_http_response(mut tx, date, r, close)
+                return .Respond
+            }
+            let dl = now_ms + opts.long_polling.poll_timeout_ms.to_i64()
+            write_lp_stream_head(mut tx, date)
+            h.active_streams.push(ActiveStreamEntry {
+                conn_id: id
+                route_idx: r_idx
+                connection: move conn
+                kind: .LongPoll { gen: poll_gen, deadline_ms: dl, closing: false }
+            })
+            .StartSse { config: http.SseConfig {} }
+        }
+    }
+}
+
+priv fn take_pending_upgrade(mut h: TestStreamHandler, raw_id: u64) -> Option<(u64, bsignalr_server_http.HttpConnectionContext, u64)> {
+    let found: i64 = -1i64
+    for i in 0u64..h.pending_upgrades.len() {
+        let (uid, _, _, _) = h.pending_upgrades[i]
+        if uid == raw_id {
+            found = i.to_i64()
+            break
+        }
+    }
+    if found < 0i64 { return .None }
+    let idx = found.to_u64()
+    let last = h.pending_upgrades.len() - 1u64
+    let dummy_conn = bsignalr_server_http.HttpConnectionContext.with_sip_key("", "", "", 0u8, 0i64, h.sip_key)
+    let taken = std.mem.replace(mut h.pending_upgrades[idx], (0u64, 0u64, move dummy_conn, 0u64))
+    if idx < last {
+        if (try h.pending_upgrades.pop_linear()) is .Ok(tail) {
+            let d = std.mem.replace(mut h.pending_upgrades[idx], move tail)
+            let (_, _, dc, _) = move d
+            dc.release()
+        }
+    } else if (try h.pending_upgrades.pop_linear()) is .Ok(d) {
+        let (_, _, dc, _) = move d
+        dc.release()
+    }
+    let (_, r_idx, conn, pgen) = move taken
+    .Some((r_idx, move conn, pgen))
+}
+
+priv fn remove_active_stream_at(mut h: TestStreamHandler, idx: u64) -> Option<ActiveStreamEntry> {
+    let kept: Vec<ActiveStreamEntry> = []
+    let out_opt: Option<ActiveStreamEntry> = .None
+    let old = std.mem.replace(mut h.active_streams, [])
+    let i: u64 = 0u64
+    for entry in move old {
+        if i == idx {
+            let prev = std.mem.replace(mut out_opt, .Some(move entry))
+            if move prev is .Some(p) {
+                let ActiveStreamEntry { connection, .. } = move p
+                connection.release()
+            }
+        } else {
+            kept.push(move entry)
+        }
+        i += 1u64
+    }
+    let leftovers = std.mem.replace(mut h.active_streams, move kept)
+    for l in move leftovers {
+        let ActiveStreamEntry { connection, .. } = move l
+        connection.release()
+    }
+    move out_opt
+}
+
+impl http.StreamHandler for TestStreamHandler {
+    fn check_head(mut _h: TestStreamHandler, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
+        true
+    }
+
+    fn handle(
+        mut h: TestStreamHandler,
+        id: http.ConnId,
+        req: http.WireRequest,
+        rx: [u8],
+        date: [u8],
+        close: bool,
+        mut tx: std.bytes.Bytes,
+    ) -> http.StreamAction {
+        let date_arr: [u8; 37] = [0u8; 37]
+        for i in 0u64..37u64 {
+            if i < date.len() { date_arr[i] = date[i] }
+        }
+        handle_request(mut h, id, req, rx, date_arr, close, mut tx)
+    }
+
+    fn on_stream_close(mut h: TestStreamHandler, id: http.ConnId, _reason: http.StreamCloseReason) {
+        let found: i64 = -1i64
+        for i in 0u64..h.active_streams.len() {
+            if h.active_streams[i].conn_id == id {
+                found = i.to_i64()
+                break
+            }
+        }
+        if found >= 0i64 {
+            if move remove_active_stream_at(mut h, found.to_u64()) is .Some(entry) {
+                let ActiveStreamEntry { route_idx, connection, kind, .. } = move entry
+                match kind {
+                    .Sse => {
+                        if route_idx < h.routes.len() {
+                            let mgr = h.routes[route_idx].dispatcher.manager()
+                            if (try mgr.dispose_and_remove(connection, true)) is .Err(_) { () }
+                            mgr.release()
+                        }
+                    }
+                    .LongPoll { gen, .. } => {
+                        if !connection.is_poll_superseded(gen) {
+                            connection.mark_inactive(0i64)
+                        }
+                    }
+                }
+                connection.release()
+            }
+        }
+    }
+
+    fn on_upgrade_detach(mut h: TestStreamHandler, move detached: http.DetachedConn) {
+        let raw_id = detached.id().raw()
+        let .Some((route_idx, conn, poll_gen)) = take_pending_upgrade(mut h, raw_id) else {
+            h.unmatched_detached.push(move detached)
+            return
+        }
+        if route_idx >= h.routes.len() {
+            conn.release()
+            h.unmatched_detached.push(move detached)
+            return
+        }
+        let conn_id = detached.id()
+        let (fd, buffered) = http.DetachedConn.into_fd(move detached)
+        let out_ch = std.sync.Channel.new<bsignalr_server_http.WsOutboundCmd>(256u64)
+        let cancel_ch = std.sync.Channel.new<()>(4u64)
+        let out_sink = out_ch.sink()
+        let cancel_sink = cancel_ch.sink()
+        if conn.is_stateful_reconnect_enabled() && poll_gen > 1u64 {
+            let cid = conn.connection_id()
+            h.routes[route_idx].host.mark_transport_disconnected(cid)
+            let replay = h.routes[route_idx].host.prepare_stateful_reconnect(cid)
+            let tf = conn.transfer_format()
+            for ri in 0u64..replay.len() {
+                let rf = replay[ri]
+                let cmd: bsignalr_server_http.WsOutboundCmd = match tf {
+                    .Text => match rf {
+                        .Text { text } => .Text { text: text.clone() }
+                        .Binary { bytes } => match (try std.bytes.to_str(bytes.view_of())) {
+                            .Ok(text) => .Text { text }
+                            .Err(_) => .Binary { data: bsignalr_server.copy_bytes(bytes.view_of()) }
+                        }
+                    }
+                    .Binary => .Binary { data: rf.to_bytes() }
+                }
+                let _ = out_sink.try_send(cmd)
+            }
+        }
+        conn.attach_ws_channels(move out_sink, move cancel_sink)
+        let conn_token = conn.connection_token()
+        conn.release()
+        let ws_opts = h.routes[route_idx].options.web_sockets
+        let ws_cfg = bsignalr_server_http.WsServerConfig {
+            max_frame_bytes: ws_opts.max_frame_bytes
+            max_message_bytes: ws_opts.max_message_bytes
+            auto_pong: true
+        }
+        let job = UpgradedWsJob {
+            conn_id
+            route_idx
+            fd
+            buffered
+            ws_config: ws_cfg
+            close_timeout_ms: ws_opts.close_timeout_ms
+            conn_token
+            poll_gen
+            out_ch
+            cancel_ch
+        }
+        if move h.ws_bridge.push_job_deferred(move job) is .Some(unused) {
+            h.deferred_jobs.push(move unused)
+        }
+    }
+}
+
+priv fn drain_ws_events(mut h: TestStreamHandler, now_ms: i64) {
+    loop {
+        match h.events_ch.try_recv() {
+            .Ok(.Frame { route_idx, conn_token, poll_gen, frame }) => {
+                if route_idx < h.routes.len() {
+                    let mgr = h.routes[route_idx].dispatcher.manager()
+                    if move mgr.try_get_connection(conn_token) is .Some(conn) {
+                        if !conn.is_poll_superseded(poll_gen) {
+                            let closed = dispatch_test_frame(h.controls, h.routes[route_idx].host, mgr, conn, frame, now_ms)
+                            if closed {
+                                conn.close_outbound(bsignalr_server_http.WS_CLOSE_NORMAL, "")
+                            }
+                        }
+                        conn.release()
+                    }
+                    mgr.release()
+                }
+            }
+            .Ok(.Closed { route_idx, conn_token, poll_gen, graceful }) => {
+                if route_idx < h.routes.len() {
+                    let mgr = h.routes[route_idx].dispatcher.manager()
+                    if move mgr.try_get_connection(conn_token) is .Some(conn) {
+                        if !conn.is_poll_superseded(poll_gen) {
+                            conn.detach_ws_channels()
+                            if graceful || !conn.client_reconnect_expected() {
+                                let _ = h.routes[route_idx].host.disconnect(conn.connection_id(), now_ms)
+                                if (try mgr.dispose_and_remove(conn, true)) is .Err(_) { () }
+                            } else {
+                                h.routes[route_idx].host.mark_transport_disconnected(conn.connection_id())
+                                conn.mark_inactive(now_ms)
+                            }
+                        }
+                        conn.release()
+                    }
+                    mgr.release()
+                }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn pump_active_streams(
+    mut r: http.Reactor,
+    transport: http.SocketTransport,
+    mut h: TestStreamHandler,
+    now_ms: i64,
+    reactor_ms: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut h.active_streams, [])
+    let kept: Vec<ActiveStreamEntry> = []
+    for entry in move old {
+        let ActiveStreamEntry { conn_id, route_idx, connection, kind } = move entry
+        if route_idx >= h.routes.len() {
+            let _ = r.close_stream_sockets(transport, conn_id)
+            connection.release()
+            continue
+        }
+        if !r.is_stream_alive(conn_id) {
+            match kind {
+                .Sse => {
+                    let mgr = h.routes[route_idx].dispatcher.manager()
+                    if (try mgr.dispose_and_remove(connection, true)) is .Err(_) { () }
+                    mgr.release()
+                }
+                .LongPoll { gen, .. } => {
+                    if !connection.is_poll_superseded(gen) {
+                        connection.mark_inactive(now_ms)
+                    }
+                }
+            }
+            connection.release()
+            continue
+        }
+        match kind {
+            .Sse => match connection.drain_outbound() {
+                .None => {
+                    let mgr = h.routes[route_idx].dispatcher.manager()
+                    if (try mgr.dispose_and_remove(connection, true)) is .Err(_) { () }
+                    mgr.release()
+                    let _ = r.close_stream_sockets(transport, conn_id)
+                    connection.release()
+                }
+                .Some(frames) => {
+                    for i in 0u64..frames.len() {
+                        let fb = frames[i].to_bytes()
+                        let sse = bsignalr_server_http.format_sse_message(fb.view_of())
+                        let _ = r.push_sse_raw_sockets(transport, conn_id, sse.view_of(), reactor_ms)
+                    }
+                    kept.push(ActiveStreamEntry { conn_id, route_idx, connection: move connection, kind: .Sse })
+                }
+            }
+            .LongPoll { gen, deadline_ms, closing } => {
+                if closing {
+                    let queued = r.stream_queued(conn_id) ?? 0u64
+                    if queued == 0u64 {
+                        let _ = r.close_stream_sockets(transport, conn_id)
+                        connection.release()
+                    } else {
+                        kept.push(ActiveStreamEntry { conn_id, route_idx, connection: move connection, kind: .LongPoll { gen, deadline_ms, closing: true } })
+                    }
+                    continue
+                }
+                if connection.is_poll_superseded(gen) {
+                    let _ = r.close_stream_sockets(transport, conn_id)
+                    connection.release()
+                    continue
+                }
+                match connection.drain_outbound() {
+                    .None => {
+                        let mgr = h.routes[route_idx].dispatcher.manager()
+                        if (try mgr.dispose_and_remove(connection, false)) is .Err(_) { () }
+                        mgr.release()
+                        let _ = r.close_stream_sockets(transport, conn_id)
+                        connection.release()
+                    }
+                    .Some(frames) => {
+                        if !frames.is_empty() {
+                            let body: Vec<u8> = []
+                            for i in 0u64..frames.len() {
+                                let fb = frames[i].to_bytes()
+                                body.push_bytes(fb.view_of())
+                            }
+                            let _ = r.push_sse_raw_sockets(transport, conn_id, body.view_of(), reactor_ms)
+                            connection.mark_inactive(now_ms)
+                            let queued = r.stream_queued(conn_id) ?? 0u64
+                            if queued == 0u64 {
+                                let _ = r.close_stream_sockets(transport, conn_id)
+                                connection.release()
+                            } else {
+                                kept.push(ActiveStreamEntry { conn_id, route_idx, connection: move connection, kind: .LongPoll { gen, deadline_ms, closing: true } })
+                            }
+                        } else if now_ms >= deadline_ms {
+                            connection.mark_inactive(now_ms)
+                            let _ = r.close_stream_sockets(transport, conn_id)
+                            connection.release()
+                        } else {
+                            kept.push(ActiveStreamEntry { conn_id, route_idx, connection: move connection, kind: .LongPoll { gen, deadline_ms, closing: false } })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let leftovers = std.mem.replace(mut h.active_streams, move kept)
+    for l in move leftovers {
+        let ActiveStreamEntry { connection, .. } = move l
+        connection.release()
+    }
+}
+
+priv fn ws_worker_run(bridge: WsBridge, job_id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let b = bridge.share()
+    defer b.release()
+    let .Some(job) = b.take_job(job_id) else { return }
+    let UpgradedWsJob { conn_id, route_idx, fd, buffered, ws_config, close_timeout_ms, conn_token, poll_gen, out_ch, cancel_ch } = move job
+    let duplex = http.Duplex.from_fd(conn_id, move fd, move buffered)
+    let out_rx = out_ch.with_receiver(|r: std.sync.Receiver<bsignalr_server_http.WsOutboundCmd>| -> std.sync.Receiver<bsignalr_server_http.WsOutboundCmd> { r.share() })
+    let cancel_rx = cancel_ch.with_receiver(|r: std.sync.Receiver<()>| -> std.sync.Receiver<()> { r.share() })
+    let graceful = bsignalr_server_http.run_ws_duplex(move duplex, ws_config, close_timeout_ms, move out_rx, move cancel_rx) { msg =>
+        let raw_frame = bsignalr_server_http.ws_message_to_frame(msg)
+        b.emit_event(.Frame { route_idx, conn_token: conn_token.clone(), poll_gen, frame: raw_frame })
+        true
+    }
+    out_ch.close()
+    out_ch.release()
+    cancel_ch.close()
+    cancel_ch.release()
+    b.emit_event(.Closed { route_idx, conn_token, poll_gen, graceful })
+}
+
+priv fn drain_ws_accept_loop(bridge: WsBridge) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let guard = bridge.share()
+    defer guard.release()
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            match guard.recv_job_id() {
+                .Some(job_id) => {
+                    let t = fork { ws_worker_run(guard, job_id) }
+                    tasks.push(move t)
+                }
+                .None => break
+            }
+        }
+        for t in move tasks {
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+priv fn make_route(
+    pattern: str,
+    require_auth: bool,
+    options: bsignalr_server_http.HttpConnectionDispatcherOptions,
+    hub_name: str,
+    sip_key: std.crypto.SipKey,
+) -> TestRoute needs { std.sys.Random } fails { bsignalr_server.ServerError } {
+    let mgr = bsignalr_server_http.HttpConnectionManager.new(bsignalr_server_http.ConnectionOptions.new())?
+    let desc = match (try build_test_hub_descriptor(hub_name, mgr.sip_key())) {
+        .Ok(d) => d
+        .Err(err) => {
+            mgr.release()
+            fail err
+        }
+    }
+    let hub_opts = bsignalr_server.HubOptions.new()
+    hub_opts.maximum_receive_message_size = .Some(4u64 * 1024u64 * 1024u64)
+    hub_opts.enable_detailed_errors = .Some(true)
+    let sp = bsignalr_server.ServiceProvider.with_sip_key(sip_key)
+    let host = bsignalr_server_http.LiveHubHost.with_sip_key(move desc, hub_opts, sp, mgr.sip_key())
+    let disp = bsignalr_server_http.HttpConnectionDispatcher.new(move mgr)
+    TestRoute {
+        pattern: pattern.clone()
+        negotiate_path: "$pattern/negotiate"
+        refresh_path: "$pattern/refresh"
+        require_auth
+        options: options.duplicate()
+        dispatcher: disp
+        host
+    }
+}
+
+priv fn release_routes(move routes: Vec<TestRoute>) {
+    for rt in move routes {
+        rt.release()
+    }
+}
+
+priv fn build_routes(sip_key: std.crypto.SipKey) -> Vec<TestRoute> needs { std.sys.Random } fails { bsignalr_server.ServerError } {
+    let routes: Vec<TestRoute> = Vec.new_linear<TestRoute>()
+
+    let all_opts = bsignalr_server_http.HttpConnectionDispatcherOptions.new()
+    all_opts.web_sockets.max_message_bytes = 4u64 * 1024u64 * 1024u64
+    match (try make_route("/test", false, all_opts, "TestHub", sip_key)) {
+        .Ok(r) => routes.push(move r)
+        .Err(err) => { release_routes(move routes); fail err }
+    }
+
+    let ws_opts = bsignalr_server_http.HttpConnectionDispatcherOptions.new()
+    ws_opts.transports = bsignalr_protocol.Transports.web_sockets()
+    ws_opts.web_sockets.max_message_bytes = 4u64 * 1024u64 * 1024u64
+    match (try make_route("/test-direct", false, ws_opts, "TestHub", sip_key)) {
+        .Ok(r) => routes.push(move r)
+        .Err(err) => { release_routes(move routes); fail err }
+    }
+
+    let lp_opts = bsignalr_server_http.HttpConnectionDispatcherOptions.new()
+    lp_opts.transports = bsignalr_protocol.Transports.long_polling()
+    lp_opts.long_polling.poll_timeout_ms = 25_000u64
+    match (try make_route("/test-longpolling", false, lp_opts, "TestHub", sip_key)) {
+        .Ok(r) => routes.push(move r)
+        .Err(err) => { release_routes(move routes); fail err }
+    }
+
+    let nows_opts = bsignalr_server_http.HttpConnectionDispatcherOptions.new()
+    nows_opts.transports = bsignalr_protocol.Transports.server_sent_events().union(bsignalr_protocol.Transports.long_polling())
+    nows_opts.long_polling.poll_timeout_ms = 25_000u64
+    match (try make_route("/test-no-websockets", false, nows_opts, "TestHub", sip_key)) {
+        .Ok(r) => routes.push(move r)
+        .Err(err) => { release_routes(move routes); fail err }
+    }
+
+    let stateful_opts = bsignalr_server_http.HttpConnectionDispatcherOptions.new()
+    stateful_opts.allow_stateful_reconnects = true
+    stateful_opts.web_sockets.max_message_bytes = 4u64 * 1024u64 * 1024u64
+    match (try make_route("/test-stateful", false, stateful_opts, "TestHub", sip_key)) {
+        .Ok(r) => routes.push(move r)
+        .Err(err) => { release_routes(move routes); fail err }
+    }
+
+    let auth_opts = bsignalr_server_http.HttpConnectionDispatcherOptions.new()
+    auth_opts.enable_authentication_refresh = true
+    auth_opts.web_sockets.max_message_bytes = 4u64 * 1024u64 * 1024u64
+    match (try make_route("/test-auth", true, auth_opts, "AuthHub", sip_key)) {
+        .Ok(r) => routes.push(move r)
+        .Err(err) => { release_routes(move routes); fail err }
+    }
+
+    routes
+}
+
+priv fn parse_bind_ipv4(host: str) -> u32 {
+    if host.is_empty() || host == "localhost" || host == "127.0.0.1" {
+        return http.LOOPBACK
+    }
+    match http.parse_ip(host) {
+        .Some(http.Ip.V4 { addr }) => addr
+        _ => http.LOOPBACK
+    }
+}
+
+priv fn tick_hubs_and_managers(h: TestStreamHandler, now_ms: i64) {
+    for r_idx in 0u64..h.routes.len() {
+        let mgr = h.routes[r_idx].dispatcher.manager()
+        mgr.scan_at(now_ms)
+        let emitted = h.routes[r_idx].host.tick(now_ms)
+        for i in 0u64..emitted.len() {
+            let (cid, frame) = emitted[i]
+            if h.controls.token_for_conn(cid) is .Some(tok) {
+                if move mgr.try_get_connection(tok) is .Some(c) {
+                    if (try c.send_outbound_frame(frame.duplicate())) is .Err(_) { () }
+                    c.release()
+                }
+            }
+        }
+        mgr.release()
+    }
+}
+
+/// Binds and serves the complete `BSignalR.TestService`-compatible Blood test server.
+pub fn run_test_server(host: str, port: u16)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, bsignalr_server.ServerError } {
+    let sip_key = match (try std.crypto.SipKey.random()) {
+        .Ok(k) => k
+        .Err(err) => fail .Io { message: "SipKey.random failed: errno ${err.code}" }
+    }
+    let ip_bits = parse_bind_ipv4(host)
+    let sock_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip_bits), port)
+    let listen_opts = std.sys.ListenOptions {
+        reuse_addr: true
+        reuse_port: false
+        backlog: 128i32
+    }
+    let listener = std.sys.Net.listen(sock_addr, listen_opts)?
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(err) {
+        std.sys.Net.close_quiet(move listener)
+        fail err
+    }
+    let bound_port = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+    let routes = match (try build_routes(sip_key)) {
+        .Ok(rs) => rs
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+    let lraw = std.os.into_raw(move listener)
+    let r = match (try http.Reactor.open(http.Config {}, lraw, 1024u64)) {
+        .Ok(rx) => rx
+        .Err(err) => {
+            for rt in move routes { rt.release() }
+            let fd_err = std.os.from_raw(lraw)
+            std.sys.Net.close_quiet(move fd_err)
+            fail err
+        }
+    }
+    let waker_opt = (try r.waker()).ok()
+    let events_ch = std.sync.Channel.new<WsEvent>(1024u64)
+    let events_sink = events_ch.sink()
+    let ws_bridge = WsBridge.new(move events_sink, move waker_opt)
+    let controls = TestControls.with_sip_key(sip_key)
+
+    let handler = TestStreamHandler {
+        routes
+        controls
+        ws_bridge: ws_bridge.share()
+        events_ch
+        pending_upgrades: []
+        active_streams: []
+        unmatched_detached: []
+        deferred_jobs: []
+        ready_ids: []
+        cur_now_ms: 0i64
+        bound_port
+        sip_key
+    }
+
+    let display_host = if host.is_empty() { "127.0.0.1" } else { host }
+    let banner: [u8] = "LISTENING http://$display_host:$bound_port\n"
+    let _ = try std.sys.Stdio.write_out(banner)
+
+    let transport = http.SocketTransport { listener: lraw }
+    let loop_err: Option<std.sys.IoError> = scope {
+        let t_ws = fork {
+            drain_ws_accept_loop(ws_bridge)
+        }
+        let err_out: Option<std.sys.IoError> = .None
+        loop {
+            let now = http_now()
+            let now_ms = now.ms.to_i64()
+            handler.cur_now_ms = now_ms
+            refill_ready_ids(mut handler)
+            let disp_res = try r.dispatch_stream_sockets(transport, mut handler, now)
+            drain_deferred_cleanup(mut handler)
+            if disp_res is .Err(err) {
+                err_out = .Some(err)
+                break
+            }
+            drain_ws_events(mut handler, now_ms)
+            pump_active_streams(mut r, transport, mut handler, now_ms, now.ms)
+            tick_hubs_and_managers(handler, now_ms)
+            if (try r.wait_until(now.ms, .Some(15u64))) is .Err(err) {
+                err_out = .Some(err)
+                break
+            }
+        }
+        handler.ws_bridge.close_jobs()
+        drain_ws_events(mut handler, http_now().ms.to_i64())
+        r.close_sockets(transport)
+        TestStreamHandler.release(move handler)
+        let _ = std.tasks.Task.join_ok(move t_ws)
+        err_out
+    }
+    ws_bridge.release()
+    let fd_done = std.os.from_raw(lraw)
+    std.sys.Net.close_quiet(move fd_done)
+    if loop_err is .Some(err) {
+        fail err
+    }
+}
