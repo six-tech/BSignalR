@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <TargetFramework>net10.0</TargetFramework>
+        <RootNamespace>BSignalR.PerfReference</RootNamespace>
+        <InvariantGlobalization>true</InvariantGlobalization>
+    </PropertyGroup>
+    <ItemGroup>
+        <!-- Official ASP.NET Core SignalR client matching BSignalR.TestService. -->
+        <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.13"/>
+        <PackageReference Include="Microsoft.AspNetCore.SignalR.Protocols.MessagePack" Version="10.0.13"/>
+    </ItemGroup>
+</Project>

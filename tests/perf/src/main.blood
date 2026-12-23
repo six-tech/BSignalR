@@ -1,0 +1,895 @@
+/// Performance benchmark client for BSignalR matching `dotnet/BSignalR.PerfReference`:
+/// `bsignalr-perf <invoke-latency|stream-throughput|send-throughput|fan-in> --protocol <json|messagepack> --scale <quick|full>`
+/// Reads `BSIGNALR_E2E_SERVICE_URL` and writes one structured JSON result line to stdout.
+namespace bsignalr_perf
+
+priv const SERVICE_URL_VAR: str = "BSIGNALR_E2E_SERVICE_URL"
+priv const PAYLOAD_CHARS: u64 = 32u64
+
+@derive(Copy, Eq, Show)
+priv enum WorkloadKind {
+    InvokeLatency
+    StreamThroughput
+    SendThroughput
+    FanIn
+}
+
+priv fn WorkloadKind.as_str(w: WorkloadKind) -> str {
+    match w {
+        .InvokeLatency => "invoke-latency"
+        .StreamThroughput => "stream-throughput"
+        .SendThroughput => "send-throughput"
+        .FanIn => "fan-in"
+    }
+}
+
+@derive(Eq, Show)
+priv struct Scale {
+    pub name: str
+    pub warmup_ms: u64
+    pub warmup_calls: u64
+    pub warmup_stream_items: u64
+    pub calls: u64
+    pub stream_items: u64
+    pub sends: u64
+    pub fan_in_clients: u64
+    pub fan_in_calls: u64
+}
+
+priv fn Scale.parse(raw: str) -> Result<Scale, str> {
+    if bsignalr_protocol.eq_ignore_case(raw, "quick") {
+        .Ok(Scale {
+            name: "quick"
+            warmup_ms: 200u64
+            warmup_calls: 20u64
+            warmup_stream_items: 1_000u64
+            calls: 200u64
+            stream_items: 10_000u64
+            sends: 5_000u64
+            fan_in_clients: 8u64
+            fan_in_calls: 100u64
+        })
+    } else if bsignalr_protocol.eq_ignore_case(raw, "full") {
+        .Ok(Scale {
+            name: "full"
+            warmup_ms: 2_000u64
+            warmup_calls: 200u64
+            warmup_stream_items: 10_000u64
+            calls: 2_000u64
+            stream_items: 100_000u64
+            sends: 50_000u64
+            fan_in_clients: 8u64
+            fan_in_calls: 1_000u64
+        })
+    } else {
+        .Err("unknown scale '$raw'")
+    }
+}
+
+priv struct CliOptions {
+    pub workload: WorkloadKind
+    pub protocol: bsignalr_protocol.HubProtocolKind
+    pub scale: Scale
+}
+
+priv fn parse_cli(args: [str]) -> Result<CliOptions, str> {
+    let workload_opt: Option<WorkloadKind> = .None
+    let proto_raw: str = "json"
+    let scale_raw: str = "quick"
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--protocol" && i + 1u64 < args.len() {
+            proto_raw = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--scale" && i + 1u64 < args.len() {
+            scale_raw = args[i + 1u64].clone()
+            i += 2u64
+        } else if workload_opt is .None {
+            if arg == "invoke-latency" {
+                workload_opt = .Some(.InvokeLatency)
+            } else if arg == "stream-throughput" {
+                workload_opt = .Some(.StreamThroughput)
+            } else if arg == "send-throughput" {
+                workload_opt = .Some(.SendThroughput)
+            } else if arg == "fan-in" {
+                workload_opt = .Some(.FanIn)
+            } else {
+                return .Err("usage: <invoke-latency|stream-throughput|send-throughput|fan-in> --protocol <json|messagepack> --scale <quick|full>")
+            }
+            i += 1u64
+        } else {
+            return .Err("unexpected argument '$arg'")
+        }
+    }
+    let .Some(workload) = workload_opt else {
+        return .Err("usage: <invoke-latency|stream-throughput|send-throughput|fan-in> --protocol <json|messagepack> --scale <quick|full>")
+    }
+    let protocol: bsignalr_protocol.HubProtocolKind = if bsignalr_protocol.eq_ignore_case(proto_raw, "json") {
+        .Json
+    } else if bsignalr_protocol.eq_ignore_case(proto_raw, "messagepack") {
+        .MessagePack
+    } else {
+        return .Err("unknown protocol '$proto_raw'")
+    }
+    let scale = match Scale.parse(scale_raw) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    .Ok(CliOptions { workload, protocol, scale })
+}
+
+priv fn build_payload_str() -> str {
+    let b = std.bytes.Bytes.with_capacity(PAYLOAD_CHARS)
+    for _i in 0u64..PAYLOAD_CHARS {
+        b.push_byte(120u8)
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn trim_trailing_slash(url: str) -> str {
+    let end = url.len()
+    while end > 0u64 && url.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 { "" } else { url[0u64..end].clone() }
+}
+
+priv fn make_perf_cfg(
+    service_url: str,
+    protocol: bsignalr_protocol.HubProtocolKind,
+) -> bsignalr_client.ConnectionConfiguration fails { bsignalr_client.Error } {
+    let base = trim_trailing_slash(service_url)
+    let cfg = bsignalr_client.ConnectionConfiguration.from_url("$base/perf")?
+    cfg.with_allow_private_ips(true)
+    cfg.with_protocol(protocol)
+    cfg.with_transports(bsignalr_protocol.Transports.web_sockets())
+    cfg.with_connect_timeout_ms(10_000u64)
+    cfg.with_handshake_timeout_ms(10_000u64)
+    cfg
+}
+
+priv fn arg_str(protocol: bsignalr_protocol.HubProtocolKind, value: str) -> bsignalr_protocol.Payload fails { bsignalr_client.Error } {
+    match protocol {
+        .Json => bsignalr_protocol.Payload.from_json(value)
+        .MessagePack => {
+            let raw = try { bsignalr_msgpack.encode_value(.Str(value.clone()))? } catch {
+                e => fail bsignalr_client.from_protocol_error(e)
+            }
+            bsignalr_protocol.Payload.msgpack(raw)
+        }
+    }
+}
+
+priv fn arg_u64(protocol: bsignalr_protocol.HubProtocolKind, value: u64) -> bsignalr_protocol.Payload fails { bsignalr_client.Error } {
+    match protocol {
+        .Json => bsignalr_protocol.Payload.from_json(value.to_i64())
+        .MessagePack => {
+            let raw = try { bsignalr_msgpack.encode_value(.Uint(value))? } catch {
+                e => fail bsignalr_client.from_protocol_error(e)
+            }
+            bsignalr_protocol.Payload.msgpack(raw)
+        }
+    }
+}
+
+priv fn decode_str_len(p: bsignalr_protocol.Payload) -> u64 fails { bsignalr_client.Error } {
+    match p {
+        .Json { .. } => {
+            let s = try { p.decode_json<str>()? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+            s.len()
+        }
+        .MessagePack { bytes } => {
+            let v = try { bsignalr_msgpack.decode_value(bytes.view_of())? } catch {
+                e => fail bsignalr_client.from_protocol_error(e)
+            }
+            match v {
+                .Str(s) => s.len()
+                _ => fail bsignalr_client.Error.serialization("expected MessagePack string")
+            }
+        }
+    }
+}
+
+priv fn decode_i64_payload(p: bsignalr_protocol.Payload) -> i64 fails { bsignalr_client.Error } {
+    match p {
+        .Json { raw } => {
+            let trimmed = raw.trim()
+            try { std.num.parse_i64(trimmed)? } catch {
+                std.Malformed { .. } => fail bsignalr_client.Error.serialization("invalid integer '$trimmed'")
+                std.Overflow { .. } => fail bsignalr_client.Error.serialization("integer overflow '$trimmed'")
+            }
+        }
+        .MessagePack { bytes } => {
+            let v = try { bsignalr_msgpack.decode_value(bytes.view_of())? } catch {
+                e => fail bsignalr_client.from_protocol_error(e)
+            }
+            match v {
+                .Int(n) => n
+                .Uint(u) => u.to_i64()
+                _ => fail bsignalr_client.Error.serialization("expected MessagePack integer")
+            }
+        }
+    }
+}
+
+priv fn expect_value(
+    outcome: bsignalr_protocol.CompletionOutcome,
+    label: str,
+) -> bsignalr_protocol.Payload fails { bsignalr_client.Error } {
+    match outcome {
+        .Value { value } => value.duplicate()
+        .Error { message } => fail bsignalr_client.Error.hub(message)
+        .Void => fail bsignalr_client.Error.serialization("$label completed without value")
+    }
+}
+
+priv fn echo_once(
+    mut client: bsignalr_client.SignalRClient,
+    payload: bsignalr_protocol.Payload,
+)
+    needs { bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    let out = expect_value(client.invoke_raw("Echo", [payload.duplicate()], 15_000u64)?, "Echo")?
+    if decode_str_len(out)? != PAYLOAD_CHARS {
+        fail bsignalr_client.Error.protocol("Echo returned a different payload length")
+    }
+}
+
+priv fn round3(v: f64) -> f64 {
+    let scaled = (v * 1_000.0).round()
+    if scaled <= 0.0 { 0.001 } else { scaled / 1_000.0 }
+}
+
+priv fn round1(v: f64) -> f64 {
+    let scaled = (v * 10.0).round()
+    if scaled <= 0.0 { 0.1 } else { scaled / 10.0 }
+}
+
+priv fn elapsed_ms(started_ns: u64) -> f64 {
+    let now = std.perf.now_ns()
+    let diff = if now > started_ns { now - started_ns } else { 1_000u64 }
+    diff.to_f64() / 1_000_000.0
+}
+
+priv fn elapsed_us(started_ns: u64) -> f64 {
+    let now = std.perf.now_ns()
+    let diff = if now > started_ns { now - started_ns } else { 1u64 }
+    diff.to_f64() / 1_000.0
+}
+
+priv fn us_per_op(started_ns: u64, ops: u64) -> f64 {
+    let denom = if ops == 0u64 { 1.0 } else { ops.to_f64() }
+    round3(elapsed_us(started_ns) / denom)
+}
+
+priv fn rate_per_second(count: u64, ms: f64) -> f64 {
+    let secs = if ms <= 0.0001 { 0.000001 } else { ms / 1_000.0 }
+    round1(count.to_f64() / secs)
+}
+
+priv fn percentile_nearest_rank(sorted: [f64], quantile: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.001
+    }
+    let rank_f = (quantile * sorted.len().to_f64()).ceil()
+    let rank = if rank_f < 1.0 { 1u64 } else { rank_f.to_u64() }
+    let idx = if rank - 1u64 >= sorted.len() { sorted.len() - 1u64 } else { rank - 1u64 }
+    let v = sorted[idx]
+    if v <= 0.0 { 0.001 } else { round3(v) }
+}
+
+priv fn sleep_ms(ms: u64) needs { std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    let now = std.sync.wait_clock_ns()
+    let t = slot.timer(now + ms * 1_000_000u64)
+    let _w: Option<Option<u32>> = try std.sync.wait_any(mut slot, [t], .None)
+    let _ = try std.sync.IoSlot.close(move slot)
+}
+
+priv fn resolve_build_profile() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BSIGNALR_BUILD_PROFILE") {
+        .Some(raw) if bsignalr_protocol.eq_ignore_case(raw.trim(), "dev") => "debug"
+        _ => "release"
+    }
+}
+
+priv fn write_result_line(
+    protocol: bsignalr_protocol.HubProtocolKind,
+    workload: WorkloadKind,
+    scale: Scale,
+    build_profile: str,
+    write_metrics: (mut std.json.Writer) -> (),
+) needs { std.sys.Stdio } {
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("client", "blood")
+    w.field_str("protocol", bsignalr_protocol.protocol_name(protocol))
+    w.field_str("workload", workload.as_str())
+    w.field_str("scale", scale.name)
+    w.field_str("build_profile", build_profile)
+    w.key("metrics")
+    w.begin_object()
+    write_metrics(mut w)
+    w.end_object()
+    w.end_object()
+    let line = "${w.finish()}\n"
+    let raw: [u8] = line
+    let _ = try std.sys.Stdio.write_out(raw)
+}
+
+priv fn run_invoke_latency(
+    service_url: str,
+    protocol: bsignalr_protocol.HubProtocolKind,
+    scale: Scale,
+    build_profile: str,
+)
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio }
+    fails { bsignalr_client.Error } {
+    let cfg = make_perf_cfg(service_url, protocol)?
+    let client = bsignalr_client.SignalRClient.new(cfg)?
+    defer bsignalr_client.SignalRClient.close(move client)
+    client.start_live()?
+
+    let payload = arg_str(protocol, build_payload_str())?
+    let warmup_started = std.perf.now_ns()
+    let warmup_calls: u64 = 0u64
+    let warmup_ns = scale.warmup_ms * 1_000_000u64
+    while warmup_calls < scale.warmup_calls || (std.perf.now_ns() - warmup_started) < warmup_ns {
+        echo_once(mut client, payload)?
+        warmup_calls += 1u64
+    }
+    let warmup_ms = round3(elapsed_ms(warmup_started))
+
+    let latencies: Vec<f64> = Vec.with_capacity(scale.calls)
+    let timed_started = std.perf.now_ns()
+    for _i in 0u64..scale.calls {
+        let t0 = std.perf.now_ns()
+        echo_once(mut client, payload)?
+        latencies.push(elapsed_us(t0))
+    }
+    let cpu_per_op = us_per_op(timed_started, scale.calls)
+    client.disconnect()
+
+    latencies.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let p50 = percentile_nearest_rank(latencies.view_of(), 0.50)
+    let p99 = percentile_nearest_rank(latencies.view_of(), 0.99)
+    let max_us = if latencies.is_empty() { 0.001 } else { round3(latencies[latencies.len() - 1u64]) }
+
+    write_result_line(protocol, .InvokeLatency, scale, build_profile) { mut w =>
+        w.field_u64("calls", scale.calls)
+        w.field_f64("p50_us", p50)
+        w.field_f64("p99_us", p99)
+        w.field_f64("max_us", max_us)
+        w.field_u64("warmup_calls", warmup_calls)
+        w.field_f64("warmup_ms", warmup_ms)
+        w.field_f64("cpu_us_per_op", cpu_per_op)
+    }
+}
+
+priv fn validate_perf_item_json(p: bsignalr_protocol.Payload, expected_seq: i64) fails { bsignalr_client.Error } {
+    let .Json { raw } = p else {
+        fail bsignalr_client.Error.serialization("expected JSON PerfItem")
+    }
+    let bytes = std.bytes.of_str(raw)
+    let outer = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { outer.next_doc()? } catch {
+        e => fail bsignalr_client.Error.serialization("bad PerfItem JSON: ${e.format()}")
+    }
+    let .Some(doc) = doc_opt else {
+        fail bsignalr_client.Error.serialization("empty PerfItem JSON")
+    }
+    let seq: i64 = -1i64
+    let data_len: u64 = 0u64
+    let cur = doc
+    loop {
+        let next = try { cur.next_field()? } catch {
+            e => fail bsignalr_client.Error.serialization("bad PerfItem field: ${e.format()}")
+        }
+        let .Some(f) = next else { break }
+        let key = try { std.json.key_str(f.key_raw)? } catch {
+            e => fail bsignalr_client.Error.serialization("bad PerfItem key: ${e.format()}")
+        }
+        if bsignalr_protocol.eq_ignore_case(key, "sequence") {
+            let rb = try { f.value.raw()? } catch {
+                e => fail bsignalr_client.Error.serialization("bad PerfItem sequence: ${e.format()}")
+            }
+            let rt = try { std.text.from_utf8_slice(rb)? } catch {
+                std.Malformed { .. } => fail bsignalr_client.Error.serialization("non-utf8 PerfItem sequence")
+            }
+            seq = try { std.num.parse_i64(rt)? } catch {
+                std.Malformed { .. } => fail bsignalr_client.Error.serialization("invalid PerfItem sequence")
+                std.Overflow { .. } => fail bsignalr_client.Error.serialization("overflow PerfItem sequence")
+            }
+        } else if bsignalr_protocol.eq_ignore_case(key, "data") {
+            let s = try { f.value.as_str()? } catch {
+                e => fail bsignalr_client.Error.serialization("bad PerfItem data: ${e.format()}")
+            }
+            data_len = s.len()
+        } else {
+            let _ = try { f.value.raw()? } catch {
+                e => fail bsignalr_client.Error.serialization("skip PerfItem field failed: ${e.format()}")
+            }
+        }
+    }
+    if seq != expected_seq || data_len != PAYLOAD_CHARS {
+        fail bsignalr_client.Error.protocol("stream item seq=$seq (expected $expected_seq), len=$data_len")
+    }
+}
+
+priv fn validate_perf_item_mp(p: bsignalr_protocol.Payload, expected_seq: i64) fails { bsignalr_client.Error } {
+    let .MessagePack { bytes } = p else {
+        fail bsignalr_client.Error.serialization("expected MessagePack PerfItem")
+    }
+    let val = try { bsignalr_msgpack.decode_value(bytes.view_of())? } catch {
+        e => fail bsignalr_client.from_protocol_error(e)
+    }
+    let .Map(entries) = val else {
+        fail bsignalr_client.Error.serialization("expected MessagePack map for PerfItem")
+    }
+    let seq: i64 = -1i64
+    let data_len: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if entries[i].key is .Str(k) {
+            if bsignalr_protocol.eq_ignore_case(k, "sequence") {
+                match entries[i].value {
+                    .Int(n) => seq = n
+                    .Uint(u) => seq = u.to_i64()
+                    _ => ()
+                }
+            } else if bsignalr_protocol.eq_ignore_case(k, "data") {
+                if entries[i].value is .Str(s) {
+                    data_len = s.len()
+                }
+            }
+        }
+    }
+    if seq != expected_seq || data_len != PAYLOAD_CHARS {
+        fail bsignalr_client.Error.protocol("mp stream item seq=$seq (expected $expected_seq), len=$data_len")
+    }
+}
+
+priv fn consume_ws_stream(
+    mut ws: bsignalr_client.WsSession,
+    protocol: bsignalr_protocol.HubProtocolKind,
+    mut text_recs: bsignalr_protocol.TextRecords,
+    mut bin_recs: bsignalr_protocol.BinaryRecords,
+    stream_id: str,
+    items: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { bsignalr_client.Error } {
+    let empty_hdrs: Map<str, str> = Map.new()
+    let req_frame = bsignalr_client.encode_stream_invocation_frame(
+        protocol,
+        "Stream",
+        stream_id,
+        [arg_u64(protocol, items)?, arg_u64(protocol, PAYLOAD_CHARS)?],
+        empty_hdrs,
+    )?
+    ws.send(bsignalr_client.transport_frame_from_serialized(req_frame)?)?
+
+    let expected: i64 = 1i64
+    let done = false
+    while !done {
+        let next = ws.recv(30_000u64)?
+        match next {
+            .None => fail bsignalr_client.Error.timeout(.ServerTimeout, 30_000u64)
+            .Some(.Closed { reason, .. }) => fail bsignalr_client.Error.transport_failure(.Some(.WebSockets), "stream closed early: $reason")
+            .Some(.Text { text }) => {
+                let recs = try { text_recs.feed(text)? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+                for i in 0u64..recs.len() {
+                    let dec = try { bsignalr_protocol.decode_json(recs[i])? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+                    if dec is .Message { message } {
+                        match message {
+                            .StreamItem { invocation_id, item, .. } if invocation_id == stream_id => {
+                                validate_perf_item_json(item, expected)?
+                                expected += 1i64
+                            }
+                            .Completion { invocation_id, outcome, .. } if invocation_id == stream_id => {
+                                if outcome is .Error { message: msg } {
+                                    fail bsignalr_client.Error.hub(msg)
+                                }
+                                done = true
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+            }
+            .Some(.Binary { bytes }) => {
+                let recs = try { bin_recs.feed(bytes.view_of())? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+                for i in 0u64..recs.len() {
+                    let dec = try { bsignalr_msgpack.decode_messagepack(recs[i].view_of())? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+                    if dec is .Message { message } {
+                        match message {
+                            .StreamItem { invocation_id, item, .. } if invocation_id == stream_id => {
+                                validate_perf_item_mp(item, expected)?
+                                expected += 1i64
+                            }
+                            .Completion { invocation_id, outcome, .. } if invocation_id == stream_id => {
+                                if outcome is .Error { message: msg } {
+                                    fail bsignalr_client.Error.hub(msg)
+                                }
+                                done = true
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (expected - 1i64).to_u64() != items {
+        fail bsignalr_client.Error.protocol("stream ended after ${expected - 1i64} of $items items")
+    }
+}
+
+priv fn run_stream_throughput(
+    service_url: str,
+    protocol: bsignalr_protocol.HubProtocolKind,
+    scale: Scale,
+    build_profile: str,
+)
+    needs { bsignalr_client.AccessTokenProvider, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio }
+    fails { bsignalr_client.Error } {
+    let cfg = make_perf_cfg(service_url, protocol)?
+    let data = provide { bsignalr_client.LiveHttpTransport } {
+        bsignalr_client.negotiate(cfg)?
+    }
+    let req = bsignalr_client.TransportOpenRequest {
+        kind: .WebSockets
+        url: data.socket_url
+        http_url: data.http_url
+        protocol
+        headers: [("User-Agent", bsignalr_client.user_agent())]
+        connect_timeout_ms: cfg.liveness.connect_timeout_ms
+        long_polling_timeout_ms: cfg.liveness.long_polling_timeout_ms
+        max_message_size: cfg.maximum_message_size
+        allow_insecure: true
+        allow_private_ips: true
+    }
+    let ws = bsignalr_client.WsSession.open(req, cfg.liveness)?
+    defer bsignalr_client.WsSession.close(move ws)
+
+    let hs = bsignalr_protocol.HandshakeRequest.new(bsignalr_protocol.protocol_name(protocol)).to_json_frame()
+    ws.send(bsignalr_client.transport_frame_from_serialized(hs)?)?
+
+    let text_recs = bsignalr_protocol.TextRecords.new(cfg.maximum_message_size)
+    let bin_recs = bsignalr_protocol.BinaryRecords.new(cfg.maximum_message_size)
+    let acc = std.bytes.Bytes.new()
+    let got_hs = false
+    for _h in 0u64..20u64 {
+        let next = ws.recv(5_000u64)?
+        match next {
+            .None => fail bsignalr_client.Error.timeout(.Handshake, 5_000u64)
+            .Some(.Closed { reason, .. }) => fail bsignalr_client.Error.handshake("closed during handshake: $reason")
+            .Some(.Text { text }) => acc.push_str(text)
+            .Some(.Binary { bytes }) => acc.push_bytes(bytes.view_of())
+        }
+        let view = acc.view_of()
+        let sep = std.bytes.find_byte(view, 0u64, view.len(), bsignalr_protocol.RECORD_SEPARATOR_BYTE)
+        if sep < view.len() {
+            let parsed = try { bsignalr_protocol.parse_handshake_response_message(view)? } catch {
+                e => fail bsignalr_client.from_protocol_error(e)
+            }
+            if parsed.response.error is .Some(err_msg) {
+                fail bsignalr_client.Error.handshake(err_msg)
+            }
+            if !parsed.trailing.is_empty() {
+                match protocol {
+                    .Json => {
+                        let tail = try { std.text.from_utf8_slice(parsed.trailing.view_of())? } catch {
+                            std.Malformed { .. } => fail bsignalr_client.Error.protocol("invalid UTF-8 after handshake")
+                        }
+                        let _ = try text_recs.feed(tail)
+                    }
+                    .MessagePack => {
+                        let _ = try bin_recs.feed(parsed.trailing.view_of())
+                    }
+                }
+            }
+            got_hs = true
+            break
+        }
+    }
+    if !got_hs {
+        fail bsignalr_client.Error.handshake("handshake response did not arrive")
+    }
+
+    let warmup_started = std.perf.now_ns()
+    let warmup_items: u64 = 0u64
+    let seq_id: u64 = 1u64
+    let warmup_ns = scale.warmup_ms * 1_000_000u64
+    while warmup_items == 0u64 || (std.perf.now_ns() - warmup_started) < warmup_ns {
+        consume_ws_stream(mut ws, protocol, mut text_recs, mut bin_recs, "s-$seq_id", scale.warmup_stream_items)?
+        warmup_items += scale.warmup_stream_items
+        seq_id += 1u64
+    }
+    let warmup_ms = round3(elapsed_ms(warmup_started))
+
+    let timed_started = std.perf.now_ns()
+    consume_ws_stream(mut ws, protocol, mut text_recs, mut bin_recs, "s-$seq_id", scale.stream_items)?
+    let ms = round3(elapsed_ms(timed_started))
+    let cpu_per_op = us_per_op(timed_started, scale.stream_items)
+    let rate = rate_per_second(scale.stream_items, ms)
+
+    write_result_line(protocol, .StreamThroughput, scale, build_profile) { mut w =>
+        w.field_u64("items", scale.stream_items)
+        w.field_f64("elapsed_ms", ms)
+        w.field_f64("items_per_second", rate)
+        w.field_f64("cpu_us_per_op", cpu_per_op)
+        w.field_u64("warmup_items", warmup_items)
+        w.field_f64("warmup_ms", warmup_ms)
+    }
+}
+
+priv fn confirm_sink_count(
+    mut client: bsignalr_client.SignalRClient,
+    expected: i64,
+)
+    needs { bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    let out = expect_value(client.invoke_raw("SinkCount", [], 30_000u64)?, "SinkCount")?
+    let received = decode_i64_payload(out)?
+    if received != expected {
+        fail bsignalr_client.Error.protocol("service received $received of $expected sends")
+    }
+}
+
+priv fn run_send_throughput(
+    service_url: str,
+    protocol: bsignalr_protocol.HubProtocolKind,
+    scale: Scale,
+    build_profile: str,
+)
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio }
+    fails { bsignalr_client.Error } {
+    let cfg = make_perf_cfg(service_url, protocol)?
+    let client = bsignalr_client.SignalRClient.new(cfg)?
+    defer bsignalr_client.SignalRClient.close(move client)
+    client.start_live()?
+
+    let payload = arg_str(protocol, build_payload_str())?
+    let warmup_started = std.perf.now_ns()
+    let warmup_sends: u64 = 0u64
+    let warmup_ns = scale.warmup_ms * 1_000_000u64
+    while warmup_sends == 0u64 || (std.perf.now_ns() - warmup_started) < warmup_ns {
+        client.send_raw("Sink", [payload.duplicate()])?
+        warmup_sends += 1u64
+    }
+    confirm_sink_count(mut client, warmup_sends.to_i64())?
+    let warmup_ms = round3(elapsed_ms(warmup_started))
+
+    let timed_started = std.perf.now_ns()
+    for _i in 0u64..scale.sends {
+        client.send_raw("Sink", [payload.duplicate()])?
+    }
+    confirm_sink_count(mut client, (warmup_sends + scale.sends).to_i64())?
+    let ms = round3(elapsed_ms(timed_started))
+    let cpu_per_op = us_per_op(timed_started, scale.sends)
+    let rate = rate_per_second(scale.sends, ms)
+    client.disconnect()
+
+    write_result_line(protocol, .SendThroughput, scale, build_profile) { mut w =>
+        w.field_u64("sends", scale.sends)
+        w.field_f64("elapsed_ms", ms)
+        w.field_f64("sends_per_second", rate)
+        w.field_f64("cpu_us_per_op", cpu_per_op)
+        w.field_u64("warmup_sends", warmup_sends)
+        w.field_f64("warmup_ms", warmup_ms)
+    }
+}
+
+priv fn atomic_add(s: std.sync.Shared<std.sync.Atomic<u64>>, delta: u64, order: std.sync.Ordering) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(s, |a: std.sync.Atomic<u64>| -> u64 {
+        a.fetch_add(delta, order)
+    })
+}
+
+priv fn atomic_load(s: std.sync.Shared<std.sync.Atomic<u64>>, order: std.sync.Ordering) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(s, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(order)
+    })
+}
+
+priv fn atomic_store(s: std.sync.Shared<std.sync.Atomic<u64>>, value: u64, order: std.sync.Ordering) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(s, |a: std.sync.Atomic<u64>| {
+        a.store(value, order)
+    })
+}
+
+priv fn fan_in_worker(
+    service_url: str,
+    protocol: bsignalr_protocol.HubProtocolKind,
+    scale: Scale,
+    ready_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
+    go_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
+    failed_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
+    warmup_total: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Result<u64, str>
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let ra = ready_atomic.share()
+    let ga = go_atomic.share()
+    let fa = failed_atomic.share()
+    let wt = warmup_total.share()
+    defer std.sync.Shared.release_atomic<u64>(move ra)
+    defer std.sync.Shared.release_atomic<u64>(move ga)
+    defer std.sync.Shared.release_atomic<u64>(move fa)
+    defer std.sync.Shared.release_atomic<u64>(move wt)
+
+    let cfg = match (try make_perf_cfg(service_url, protocol)) {
+        .Ok(c) => c
+        .Err(e) => {
+            let _ = atomic_add(fa, 1u64, .Release)
+            return .Err(e.message)
+        }
+    }
+    let client = match (try bsignalr_client.SignalRClient.new(cfg)) {
+        .Ok(c) => move c
+        .Err(e) => {
+            let _ = atomic_add(fa, 1u64, .Release)
+            return .Err(e.message)
+        }
+    }
+    defer bsignalr_client.SignalRClient.close(move client)
+    if (try client.start_live()) is .Err(e) {
+        let _ = atomic_add(fa, 1u64, .Release)
+        return .Err(e.message)
+    }
+    let payload = match (try arg_str(protocol, build_payload_str())) {
+        .Ok(p) => p
+        .Err(e) => {
+            let _ = atomic_add(fa, 1u64, .Release)
+            return .Err(e.message)
+        }
+    }
+
+    let warmup_started = std.perf.now_ns()
+    let warmup_calls: u64 = 0u64
+    let warmup_ns = scale.warmup_ms * 1_000_000u64
+    while warmup_calls == 0u64 || (std.perf.now_ns() - warmup_started) < warmup_ns {
+        if (try echo_once(mut client, payload)) is .Err(e) {
+            let _ = atomic_add(fa, 1u64, .Release)
+            return .Err(e.message)
+        }
+        warmup_calls += 1u64
+    }
+    let _ = atomic_add(wt, warmup_calls, .Relaxed)
+    let _ = atomic_add(ra, 1u64, .Release)
+
+    loop {
+        let state = atomic_load(ga, .Acquire)
+        if state == 1u64 {
+            break
+        }
+        if state == 2u64 {
+            return .Err("fan-in aborted before timed phase")
+        }
+        sleep_ms(1u64)
+    }
+
+    for _i in 0u64..scale.fan_in_calls {
+        if (try echo_once(mut client, payload)) is .Err(e) {
+            return .Err(e.message)
+        }
+    }
+    client.disconnect()
+    .Ok(scale.fan_in_calls)
+}
+
+priv fn run_fan_in(
+    service_url: str,
+    protocol: bsignalr_protocol.HubProtocolKind,
+    scale: Scale,
+    build_profile: str,
+)
+    needs { std.tasks.Tasks, bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio }
+    fails { bsignalr_client.Error } {
+    let ready_atomic = std.sync.Shared.new_atomic<u64>(0u64)
+    let go_atomic = std.sync.Shared.new_atomic<u64>(0u64)
+    let failed_atomic = std.sync.Shared.new_atomic<u64>(0u64)
+    let warmup_total = std.sync.Shared.new_atomic<u64>(0u64)
+
+    let warmup_started = std.perf.now_ns()
+    let (total_calls, timed_ms, cpu_per_op, warmup_ms, err_opt) = scope {
+        let tasks: Vec<std.tasks.Task<Result<u64, str>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<u64, str>, std.tasks.NoError>>()
+        for _c in 0u64..scale.fan_in_clients {
+            let t = fork { fan_in_worker(service_url, protocol, scale, ready_atomic, go_atomic, failed_atomic, warmup_total) }
+            tasks.push(move t)
+        }
+        let aborted = false
+        loop {
+            if atomic_load(failed_atomic, .Acquire) > 0u64 {
+                aborted = true
+                break
+            }
+            if atomic_load(ready_atomic, .Acquire) >= scale.fan_in_clients {
+                break
+            }
+            sleep_ms(1u64)
+        }
+        let wms = round3(elapsed_ms(warmup_started))
+        let timed_started = std.perf.now_ns()
+        atomic_store(go_atomic, if aborted { 2u64 } else { 1u64 }, .Release)
+        let calls: u64 = 0u64
+        let first_err: Option<str> = .None
+        for t in move tasks {
+            match std.tasks.Task.join_ok(move t) {
+                .Ok(n) => calls += n
+                .Err(e) => if first_err is .None { first_err = .Some(e) }
+            }
+        }
+        let tms = round3(elapsed_ms(timed_started))
+        let cpu = us_per_op(timed_started, calls)
+        (calls, tms, cpu, wms, first_err)
+    }
+
+    let warmup_calls = atomic_load(warmup_total, .Relaxed)
+    std.sync.Shared.release_atomic<u64>(move ready_atomic)
+    std.sync.Shared.release_atomic<u64>(move go_atomic)
+    std.sync.Shared.release_atomic<u64>(move failed_atomic)
+    std.sync.Shared.release_atomic<u64>(move warmup_total)
+
+    if err_opt is .Some(msg) {
+        fail bsignalr_client.Error.transport_failure(.Some(.WebSockets), "fan-in worker failed: $msg")
+    }
+    let rate = rate_per_second(total_calls, timed_ms)
+    write_result_line(protocol, .FanIn, scale, build_profile) { mut w =>
+        w.field_u64("calls", total_calls)
+        w.field_f64("elapsed_ms", timed_ms)
+        w.field_f64("calls_per_second", rate)
+        w.field_f64("cpu_us_per_op", cpu_per_op)
+        w.field_u64("clients", scale.fan_in_clients)
+        w.field_u64("warmup_calls", warmup_calls)
+        w.field_f64("warmup_ms", warmup_ms)
+    }
+}
+
+/// Entrypoint returning `0` on success, `2` on usage/env errors, and `1` on workload failures.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host
+        std.tasks.PoolTasks
+        http.DnsLookup
+        bsignalr_client.NoTokenProvider
+        bsignalr_client.NoopClientHandler
+        bsignalr_client.NoopClientTransport
+    } {
+        let cli = match parse_cli(std.os.args().view_of()) {
+            .Ok(c) => c
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                return 2u8
+            }
+        }
+        let service_url = match std.sys.Env.var(SERVICE_URL_VAR) {
+            .Some(u) if !u.trim().is_empty() => u.trim().clone()
+            _ => {
+                std.sys.Stdio.eprintln("$SERVICE_URL_VAR is not set; run through the Aspire Performance category.")
+                return 2u8
+            }
+        }
+        let build_profile = resolve_build_profile()
+        let res: Result<(), str> = try {
+            match cli.workload {
+                .InvokeLatency => run_invoke_latency(service_url, cli.protocol, cli.scale, build_profile)?
+                .StreamThroughput => run_stream_throughput(service_url, cli.protocol, cli.scale, build_profile)?
+                .SendThroughput => run_send_throughput(service_url, cli.protocol, cli.scale, build_profile)?
+                .FanIn => run_fan_in(service_url, cli.protocol, cli.scale, build_profile)?
+            }
+            .Ok(())
+        } catch {
+            err => .Err(err.message)
+        }
+        match res {
+            .Ok(()) => 0u8
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bsignalr-perf error: $msg")
+                1u8
+            }
+        }
+    }
+}

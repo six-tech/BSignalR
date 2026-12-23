@@ -124,5 +124,6 @@ app.MapHub<TestHub>("/test-no-websockets", options =>
 app.MapHub<TestHub>("/test-stateful", options =>
   options.AllowStatefulReconnects = true);
 app.MapHub<AuthHub>("/test-auth");
+app.MapHub<PerfHub>("/perf");
 
 app.Run();

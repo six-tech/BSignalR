@@ -103,4 +103,47 @@ if (bloodEnabled)
     .WaitForCompletion(bloodServerBuild);
 }
 
+bool cloudflareEnabled = ServerSelection.IsEnabled(
+  builder.Configuration,
+  "Servers:Cloudflare",
+  "BSIGNALR_E2E_SERVERS",
+  "cloudflare",
+  defaultValue: false);
+
+if (cloudflareEnabled)
+{
+  string cfBuildScript = Path.Combine("tests", "cloudflare-fixture", "build.mjs");
+  IResourceBuilder<ExecutableResource> cfFixtureBuild = builder.AddExecutable(
+    "cf-fixture-build",
+    "node",
+    repositoryRoot,
+    cfBuildScript,
+    "--skip-if-present");
+
+  string wranglerEntry = Path.Combine("tools-node", "node_modules", "wrangler", "bin", "wrangler.js");
+  string wranglerConfig = Path.Combine("tests", "cloudflare-fixture", "wrangler.toml");
+  string wranglerPersistDir = Path.Combine("artifacts-temp", "wrangler-state");
+  IResourceBuilder<ExecutableResource> cfService = builder
+    .AddExecutable("cf-signalr-test-service", "node", repositoryRoot)
+    .WithHttpEndpoint(name: "http")
+    .WithHttpHealthCheck("/health", endpointName: "http")
+    .WaitForCompletion(cfFixtureBuild);
+
+  EndpointReference cfHttpEndpoint = cfService.GetEndpoint("http");
+  cfService.WithArgs(context =>
+  {
+    context.Args.Add(wranglerEntry);
+    context.Args.Add("dev");
+    context.Args.Add("--config");
+    context.Args.Add(wranglerConfig);
+    context.Args.Add("--local");
+    context.Args.Add("--ip");
+    context.Args.Add("127.0.0.1");
+    context.Args.Add("--port");
+    context.Args.Add(cfHttpEndpoint.Property(EndpointProperty.TargetPort));
+    context.Args.Add("--persist-to");
+    context.Args.Add(wranglerPersistDir);
+  });
+}
+
 await builder.Build().RunAsync();

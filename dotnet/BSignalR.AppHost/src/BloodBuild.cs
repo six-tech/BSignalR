@@ -93,6 +93,12 @@ public static class BloodBuild
   /// <summary>The Blood interop client source file path relative to the repository root.</summary>
   public const string BloodInteropClientSourcePath = "tests/blood-interop-client/src/main.blood";
 
+  /// <summary>The Blood perf client workspace symbol entry.</summary>
+  public const string BloodPerfEntry = "bsignalr_perf.main";
+
+  /// <summary>The Blood perf client source file path relative to the repository root.</summary>
+  public const string BloodPerfSourcePath = "tests/perf/src/main.blood";
+
   /// <summary>Returns the Windows incremental staging directory path.</summary>
   public static string StagingDirectory(string repositoryRoot) =>
     Path.Combine(repositoryRoot, "artifacts-temp", "win-ws");

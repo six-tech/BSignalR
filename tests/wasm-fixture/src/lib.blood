@@ -1,0 +1,140 @@
+/// Standalone zero-`unsafe` SignalR Hub Protocol exports compiled to `wasm32-unknown-unknown`
+/// (`--emit cdylib`) for browser smoke and wire-framing checks.
+namespace bsignalr_wasm_fixture
+
+priv const RECORD_SEPARATOR: u8 = 0x1Eu8
+priv const JSON_PING_BYTES: [u8; 11] = [123u8, 34u8, 116u8, 121u8, 112u8, 101u8, 34u8, 58u8, 54u8, 125u8, 0x1Eu8]
+priv const MSGPACK_PING_BYTES: [u8; 3] = [0x02u8, 0x91u8, 0x06u8]
+
+/// Returns the SignalR Hub Protocol fixture version (`1`).
+@export("bsignalr_wasm_protocol_version")
+pub fn bsignalr_wasm_protocol_version() -> u32 {
+    1u32
+}
+
+/// Returns `1` if `data` equals `{"type":6}\x1e`, else `0`.
+@export("bsignalr_wasm_is_json_ping")
+pub fn bsignalr_wasm_is_json_ping(data: [u8]) -> u32 {
+    if data.len() != 11u64 {
+        return 0u32
+    }
+    for i in 0u64..11u64 {
+        if data[i] != JSON_PING_BYTES[i] {
+            return 0u32
+        }
+    }
+    1u32
+}
+
+/// Returns `1` if `data` equals the framed MessagePack ping `[0x02, 0x91, 0x06]`, else `0`.
+@export("bsignalr_wasm_is_msgpack_ping")
+pub fn bsignalr_wasm_is_msgpack_ping(data: [u8]) -> u32 {
+    if data.len() != 3u64 {
+        return 0u32
+    }
+    if data[0] == MSGPACK_PING_BYTES[0]
+        && data[1] == MSGPACK_PING_BYTES[1]
+        && data[2] == MSGPACK_PING_BYTES[2]
+    {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+/// Returns the byte index of the first `0x1E` JSON record separator in `data`, or `-1` if absent.
+@export("bsignalr_wasm_find_record_separator")
+pub fn bsignalr_wasm_find_record_separator(data: [u8]) -> i32 {
+    for i in 0u64..data.len() {
+        if data[i] == RECORD_SEPARATOR {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+/// Decodes a SignalR MessagePack LEB128 varint length prefix (max 5 bytes, 31-bit payload).
+/// Returns the decoded length (`>= 0`), `-1` if incomplete, or `-2` if malformed/overflowing.
+@export("bsignalr_wasm_parse_varint_len")
+pub fn bsignalr_wasm_parse_varint_len(data: [u8]) -> i32 {
+    let acc: u32 = 0u32
+    let shift: u32 = 0u32
+    let limit = if data.len() < 5u64 { data.len() } else { 5u64 }
+    for i in 0u64..limit {
+        let b = data[i]
+        if i == 4u64 && (b > 0x07u8) {
+            return -2i32
+        }
+        acc = acc | ((b & 0x7Fu8).to_u32() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return acc.to_i32()
+        }
+        shift += 7u32
+    }
+    if data.len() >= 5u64 { -2i32 } else { -1i32 }
+}
+
+priv fn contains_ascii(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let last = haystack.len() - needle.len()
+    for start in 0u64..=last {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if haystack[start + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `1` if `data` is a `0x1E`-terminated JSON handshake containing `"protocol"` and `"version"`.
+@export("bsignalr_wasm_validate_handshake_json")
+pub fn bsignalr_wasm_validate_handshake_json(data: [u8]) -> u32 {
+    if data.len() < 3u64 || data[0] != 123u8 || data[data.len() - 1u64] != RECORD_SEPARATOR {
+        return 0u32
+    }
+    if data[data.len() - 2u64] != 125u8 {
+        return 0u32
+    }
+    let proto_key: [u8; 10] = [34u8, 112u8, 114u8, 111u8, 116u8, 111u8, 99u8, 111u8, 108u8, 34u8]
+    let ver_key: [u8; 9] = [34u8, 118u8, 101u8, 114u8, 115u8, 105u8, 111u8, 110u8, 34u8]
+    if contains_ascii(data, proto_key) && contains_ascii(data, ver_key) {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+/// Writes `{"type":6}\x1e` into `out` and returns `11` on success, or `0` if `out` is too small.
+@export("bsignalr_wasm_encode_ping_json")
+pub fn bsignalr_wasm_encode_ping_json(mut out: [u8]) -> u32 {
+    if out.len() < 11u64 {
+        return 0u32
+    }
+    for i in 0u64..11u64 {
+        out[i] = JSON_PING_BYTES[i]
+    }
+    11u32
+}
+
+/// Writes `[0x02, 0x91, 0x06]` into `out` and returns `3` on success, or `0` if `out` is too small.
+@export("bsignalr_wasm_encode_ping_msgpack")
+pub fn bsignalr_wasm_encode_ping_msgpack(mut out: [u8]) -> u32 {
+    if out.len() < 3u64 {
+        return 0u32
+    }
+    out[0] = MSGPACK_PING_BYTES[0]
+    out[1] = MSGPACK_PING_BYTES[1]
+    out[2] = MSGPACK_PING_BYTES[2]
+    3u32
+}

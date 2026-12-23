@@ -518,6 +518,91 @@ priv fn deliver_frame_to_cid(
     }
 }
 
+priv fn build_repeat_x(size: i64) -> str {
+    let n = if size <= 0i64 { 0u64 } else { size.to_u64() }
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for _i in 0u64..n {
+        buf.push_byte(120u8)
+    }
+    (try buf.to_str()).ok() ?? ""
+}
+
+priv fn emit_perf_stream(
+    controls: TestControls,
+    conn: bsignalr_server_http.HttpConnectionContext,
+    inv_id: str,
+    count: i64,
+    size: i64,
+) {
+    let cid = conn.connection_id()
+    let kind = controls.protocol_of(cid)
+    let data = build_repeat_x(size)
+    let n = if count <= 0i64 { 0i64 } else { count }
+    match kind {
+        .Json => {
+            let prefix = std.bytes.Bytes.with_capacity(inv_id.len() + 48u64)
+            prefix.push_str("{\"type\":2,\"invocationId\":")
+            std.json.push_str(mut prefix, inv_id)
+            prefix.push_str(",\"item\":{\"sequence\":")
+            let prefix_str = (try prefix.to_str()).ok() ?? ""
+            let suffix = std.bytes.Bytes.with_capacity(data.len() + 16u64)
+            suffix.push_str(",\"data\":")
+            std.json.push_str(mut suffix, data)
+            suffix.push_str("}}\x1e")
+            let suffix_str = (try suffix.to_str()).ok() ?? ""
+            let seq: i64 = 1i64
+            let frame_buf = std.bytes.Bytes.with_capacity(prefix_str.len() + suffix_str.len() + 16u64)
+            while seq <= n {
+                frame_buf.clear()
+                frame_buf.push_str(prefix_str)
+                frame_buf.push_i64(seq)
+                frame_buf.push_str(suffix_str)
+                let text = (try frame_buf.to_str()).ok() ?? ""
+                if (try conn.send_outbound_frame(.Text { text })) is .Err(_) {
+                    return
+                }
+                seq += 1i64
+            }
+            let done_buf = std.bytes.Bytes.with_capacity(inv_id.len() + 32u64)
+            done_buf.push_str("{\"type\":3,\"invocationId\":")
+            std.json.push_str(mut done_buf, inv_id)
+            done_buf.push_str("}\x1e")
+            let done_text = (try done_buf.to_str()).ok() ?? ""
+            if (try conn.send_outbound_frame(.Text { text: done_text })) is .Err(_) { () }
+        }
+        .MessagePack => {
+            let empty_hdrs: Map<str, str> = Map.new()
+            let seq: i64 = 1i64
+            while seq <= n {
+                let item_val: msgpack.Value = .Map([
+                    msgpack.Entry { key: .Str("sequence"), value: .Uint(seq.to_u64()) }
+                    msgpack.Entry { key: .Str("data"), value: .Str(data.clone()) }
+                ])
+                match (try bsignalr_msgpack.encode_value(item_val)) {
+                    .Ok(item_bytes) => {
+                        match (try bsignalr_msgpack.encode_stream_item_raw_with_headers(inv_id, item_bytes.view_of(), empty_hdrs)) {
+                            .Ok(framed) => {
+                                if (try conn.send_outbound_frame(.Binary { bytes: framed })) is .Err(_) {
+                                    return
+                                }
+                            }
+                            .Err(_) => return
+                        }
+                    }
+                    .Err(_) => return
+                }
+                seq += 1i64
+            }
+            match (try bsignalr_msgpack.encode_completion_void_with_headers(inv_id, empty_hdrs)) {
+                .Ok(done_framed) => {
+                    if (try conn.send_outbound_frame(.Binary { bytes: done_framed })) is .Err(_) { () }
+                }
+                .Err(_) => ()
+            }
+        }
+    }
+}
+
 priv fn dispatch_test_frame(
     controls: TestControls,
     host: bsignalr_server_http.LiveHubHost,
@@ -571,6 +656,11 @@ priv fn dispatch_test_frame(
                 controls.record_client_result_error(cid, bsignalr_server.server_error_message(err))
             }
         }
+    }
+
+    for i in 0u64..plan.perf_streams.len() {
+        let (inv_id, count, size) = plan.perf_streams[i]
+        emit_perf_stream(controls, conn, inv_id, count, size)
     }
 
     for i in 0u64..plan.direct_replies.len() {
@@ -1207,7 +1297,7 @@ impl http.StreamHandler for TestStreamHandler {
         }
         let conn_id = detached.id()
         let (fd, buffered) = http.DetachedConn.into_fd(move detached)
-        let out_ch = std.sync.Channel.new<bsignalr_server_http.WsOutboundCmd>(256u64)
+        let out_ch = std.sync.Channel.new<bsignalr_server_http.WsOutboundCmd>(0u64)
         let cancel_ch = std.sync.Channel.new<()>(4u64)
         let out_sink = out_ch.sink()
         let cancel_sink = cancel_ch.sink()
@@ -1457,7 +1547,12 @@ priv fn make_route(
     sip_key: std.crypto.SipKey,
 ) -> TestRoute needs { std.sys.Random } fails { bsignalr_server.ServerError } {
     let mgr = bsignalr_server_http.HttpConnectionManager.new(bsignalr_server_http.ConnectionOptions.new())?
-    let desc = match (try build_test_hub_descriptor(hub_name, mgr.sip_key())) {
+    let desc_res = if hub_name == "PerfHub" {
+        try build_perf_hub_descriptor(hub_name, mgr.sip_key())
+    } else {
+        try build_test_hub_descriptor(hub_name, mgr.sip_key())
+    }
+    let desc = match desc_res {
         .Ok(d) => d
         .Err(err) => {
             mgr.release()
@@ -1533,6 +1628,13 @@ priv fn build_routes(sip_key: std.crypto.SipKey) -> Vec<TestRoute> needs { std.s
     auth_opts.enable_authentication_refresh = true
     auth_opts.web_sockets.max_message_bytes = 4u64 * 1024u64 * 1024u64
     match (try make_route("/test-auth", true, auth_opts, "AuthHub", sip_key)) {
+        .Ok(r) => routes.push(move r)
+        .Err(err) => { release_routes(move routes); fail err }
+    }
+
+    let perf_opts = bsignalr_server_http.HttpConnectionDispatcherOptions.new()
+    perf_opts.web_sockets.max_message_bytes = 4u64 * 1024u64 * 1024u64
+    match (try make_route("/perf", false, perf_opts, "PerfHub", sip_key)) {
         .Ok(r) => routes.push(move r)
         .Err(err) => { release_routes(move routes); fail err }
     }
@@ -1613,7 +1715,7 @@ pub fn run_test_server(host: str, port: u16)
         }
     }
     let waker_opt = (try r.waker()).ok()
-    let events_ch = std.sync.Channel.new<WsEvent>(1024u64)
+    let events_ch = std.sync.Channel.new<WsEvent>(0u64)
     let events_sink = events_ch.sink()
     let ws_bridge = WsBridge.new(move events_sink, move waker_opt)
     let controls = TestControls.with_sip_key(sip_key)

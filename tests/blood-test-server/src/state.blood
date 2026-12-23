@@ -19,12 +19,14 @@ pub struct InterceptPlan {
     pub direct_replies: Vec<bsignalr_server.RawFrame>
     pub client_invokes: Vec<(str, i64)>
     pub pending_check_invs: Vec<str>
+    pub perf_streams: Vec<(str, i64, i64)>
     pub force_close: bool
 }
 
 priv struct ControlsInner {
     priv sip_key: std.crypto.SipKey
     priv recorded_sends: std.SecureMap<str, Vec<str>>
+    priv sink_counts: std.SecureMap<str, i64>
     priv client_results: std.SecureMap<str, i64>
     priv client_result_errors: std.SecureMap<str, str>
     priv pending_client_results: std.SecureMap<str, str>
@@ -43,6 +45,7 @@ pub fn TestControls.with_sip_key(sip_key: std.crypto.SipKey) -> TestControls {
     let st = ControlsInner {
         sip_key
         recorded_sends: std.SecureMap.with_key(sip_key)
+        sink_counts: std.SecureMap.with_key(sip_key)
         client_results: std.SecureMap.with_key(sip_key)
         client_result_errors: std.SecureMap.with_key(sip_key)
         pending_client_results: std.SecureMap.with_key(sip_key)
@@ -69,6 +72,7 @@ pub fn TestControls.reset(c: TestControls) {
     std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| {
         let k = st.sip_key
         st.recorded_sends = std.SecureMap.with_key(k)
+        st.sink_counts = std.SecureMap.with_key(k)
         st.client_results = std.SecureMap.with_key(k)
         st.client_result_errors = std.SecureMap.with_key(k)
         st.pending_client_results = std.SecureMap.with_key(k)
@@ -89,6 +93,22 @@ pub fn TestControls.record(c: TestControls, conn_id: str, value: str) {
                 st.recorded_sends.insert(conn_id.clone(), [value.clone()])
             }
         }
+    })
+}
+
+/// Increments the per-connection `/perf` `Sink` counter and returns the new value.
+pub fn TestControls.increment_sink(c: TestControls, conn_id: str) -> i64 {
+    std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| -> i64 {
+        let next = (st.sink_counts.get_cloned_str(conn_id) ?? 0i64) + 1i64
+        st.sink_counts.insert(conn_id.clone(), next)
+        next
+    })
+}
+
+/// Returns the per-connection `/perf` `Sink` counter (`0` when unset).
+pub fn TestControls.sink_count(c: TestControls, conn_id: str) -> i64 {
+    std.sync.Shared.with_mutex(c.inner, |mut st: ControlsInner| -> i64 {
+        st.sink_counts.get_cloned_str(conn_id) ?? 0i64
     })
 }
 
@@ -410,6 +430,41 @@ priv fn handle_intercepted_message(
                 plan.force_close = true
                 return
             }
+            if bsignalr_server.eq_ignore_ascii_case(target, "Sink") {
+                let _ = controls.increment_sink(conn_id)
+                if invocation_id is .Some(id) {
+                    if encode_completion_frame(kind, id, .Void) is .Some(f) {
+                        plan.direct_replies.push(f)
+                    }
+                }
+                return
+            }
+            if bsignalr_server.eq_ignore_ascii_case(target, "SinkCount") {
+                if invocation_id is .Some(id) {
+                    let count = controls.sink_count(conn_id)
+                    if encode_completion_frame(kind, id, .Value { value: .from_i64(count) }) is .Some(f) {
+                        plan.direct_replies.push(f)
+                    }
+                }
+                return
+            }
+            if bsignalr_server.eq_ignore_ascii_case(target, "Stream") {
+                if invocation_id is .Some(id) {
+                    let count = if arguments.len() >= 1u64 { decode_payload_i64(arguments[0]) ?? 0i64 } else { 0i64 }
+                    let size = if arguments.len() >= 2u64 { decode_payload_i64(arguments[1]) ?? 0i64 } else { 0i64 }
+                    plan.perf_streams.push((id.clone(), count, size))
+                    return
+                }
+            }
+            plan.forward_frames.push(raw_single.duplicate())
+        }
+        .StreamInvocation { invocation_id, target, arguments, .. } => {
+            if bsignalr_server.eq_ignore_ascii_case(target, "Stream") {
+                let count = if arguments.len() >= 1u64 { decode_payload_i64(arguments[0]) ?? 0i64 } else { 0i64 }
+                let size = if arguments.len() >= 2u64 { decode_payload_i64(arguments[1]) ?? 0i64 } else { 0i64 }
+                plan.perf_streams.push((invocation_id.clone(), count, size))
+                return
+            }
             plan.forward_frames.push(raw_single.duplicate())
         }
         .Completion { invocation_id, .. } => {
@@ -437,6 +492,7 @@ pub fn intercept_test_frame(
         direct_replies: []
         client_invokes: []
         pending_check_invs: []
+        perf_streams: []
         force_close: false
     }
     let proto = controls.protocol_of(conn_id)

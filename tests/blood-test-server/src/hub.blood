@@ -474,3 +474,15 @@ pub fn build_test_hub_descriptor(
     b.method("EchoComplex", hub_echo_complex)?
     b.build()
 }
+
+/// Builds the `/perf` hub descriptor (`Echo` runs via `hub_echo`; `Sink`, `SinkCount`, and
+/// `Stream` are handled at the frame boundary in `state.blood`/`host.blood` so counters persist
+/// across calls and large streams emit directly with O(1) intermediate memory).
+pub fn build_perf_hub_descriptor(
+    hub_name: str,
+    sip_key: std.crypto.SipKey,
+) -> bsignalr_server.HubDescriptor fails { bsignalr_server.ServerError } {
+    let b = bsignalr_server.HubBuilder.with_sip_key(hub_name, sip_key)
+    b.method("Echo", hub_echo)?
+    b.build()
+}

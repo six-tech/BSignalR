@@ -1,0 +1,296 @@
+/// Canonical SignalR E2E scenario catalog shared across `blood-interop-client`,
+/// Aspire E2E suites, and documentation matrices.
+namespace bsignalr_e2e_scenarios
+
+/// Transport kinds covered by the canonical interop scenario matrix.
+@derive(Copy, Eq, Show)
+pub enum Transport {
+    WebSockets
+    ServerSentEvents
+    LongPolling
+}
+
+/// Hub wire protocols covered by the canonical interop scenario matrix.
+@derive(Copy, Eq, Show)
+pub enum Protocol {
+    Json
+    MessagePack
+}
+
+/// Returns the CLI token for `t` (`websockets`, `sse`, or `longpolling`).
+pub fn Transport.as_cli_name(t: Transport) -> str {
+    match t {
+        .WebSockets => "websockets"
+        .ServerSentEvents => "sse"
+        .LongPolling => "longpolling"
+    }
+}
+
+/// Returns the CLI token for `p` (`json` or `messagepack`).
+pub fn Protocol.as_cli_name(p: Protocol) -> str {
+    match p {
+        .Json => "json"
+        .MessagePack => "messagepack"
+    }
+}
+
+/// Closed specification describing one canonical E2E scenario and its valid cells.
+@derive(Eq, Show)
+pub struct ScenarioSpec {
+    pub name: str
+    pub hub_path: str
+    pub description: str
+    pub allows_websockets: bool
+    pub allows_sse: bool
+    pub allows_long_polling: bool
+    pub allows_json: bool
+    pub allows_messagepack: bool
+}
+
+/// One expanded `(scenario, transport, protocol)` matrix cell.
+@derive(Eq, Show)
+pub struct ScenarioCell {
+    pub scenario: str
+    pub transport: Transport
+    pub protocol: Protocol
+}
+
+/// Canonical scenario name list matching `tests/blood-interop-client/src/scenarios.blood`.
+pub fn scenario_names() -> Vec<str> {
+    [
+        "core",
+        "groups",
+        "streaming",
+        "upload",
+        "client-result",
+        "skipNegotiation",
+        "stateful",
+        "auth",
+        "redirect",
+    ]
+}
+
+/// Returns the full canonical scenario catalog with hub routes and transport/protocol support.
+pub fn all_scenarios() -> Vec<ScenarioSpec> {
+    [
+        ScenarioSpec {
+            name: "core"
+            hub_path: "/test"
+            description: "Echo, Add, ThrowHubException, VoidCall/Record/RecordedSends, SingleEntity, and EchoComplex"
+            allows_websockets: true
+            allows_sse: true
+            allows_long_polling: true
+            allows_json: true
+            allows_messagepack: true
+        },
+        ScenarioSpec {
+            name: "groups"
+            hub_path: "/test"
+            description: "JoinGroup, LeaveGroup, SendToGroup, and BroadcastAll across two live clients"
+            allows_websockets: true
+            allows_sse: true
+            allows_long_polling: true
+            allows_json: true
+            allows_messagepack: true
+        },
+        ScenarioSpec {
+            name: "streaming"
+            hub_path: "/test"
+            description: "Server-to-client CounterStream sequence delivery and early CancelInvocation"
+            allows_websockets: true
+            allows_sse: true
+            allows_long_polling: true
+            allows_json: true
+            allows_messagepack: true
+        },
+        ScenarioSpec {
+            name: "upload"
+            hub_path: "/test"
+            description: "Client-to-server SumStream upload invocation over WebSockets"
+            allows_websockets: true
+            allows_sse: false
+            allows_long_polling: false
+            allows_json: true
+            allows_messagepack: true
+        },
+        ScenarioSpec {
+            name: "client-result"
+            hub_path: "/test"
+            description: "Server-to-client DoubleClientResult invocation with typed return value"
+            allows_websockets: true
+            allows_sse: true
+            allows_long_polling: true
+            allows_json: true
+            allows_messagepack: true
+        },
+        ScenarioSpec {
+            name: "skipNegotiation"
+            hub_path: "/test-direct"
+            description: "Direct WebSocket connect bypassing POST /negotiate"
+            allows_websockets: true
+            allows_sse: false
+            allows_long_polling: false
+            allows_json: true
+            allows_messagepack: true
+        },
+        ScenarioSpec {
+            name: "stateful"
+            hub_path: "/test-stateful"
+            description: "Stateful reconnect drop_transport and resume_live preserving connection identity"
+            allows_websockets: true
+            allows_sse: false
+            allows_long_polling: false
+            allows_json: true
+            allows_messagepack: true
+        },
+        ScenarioSpec {
+            name: "auth"
+            hub_path: "/test-auth"
+            description: "401 rejection, Bearer auth, POST /test-auth/refresh, and Basic auth"
+            allows_websockets: true
+            allows_sse: true
+            allows_long_polling: true
+            allows_json: true
+            allows_messagepack: true
+        },
+        ScenarioSpec {
+            name: "redirect"
+            hub_path: "/redirect"
+            description: "Negotiate redirect URL and injected bearer accessToken forwarding"
+            allows_websockets: true
+            allows_sse: true
+            allows_long_polling: true
+            allows_json: true
+            allows_messagepack: true
+        },
+    ]
+}
+
+/// Looks up one canonical scenario by exact name.
+pub fn find_scenario(name: str) -> Option<ScenarioSpec> {
+    let specs = all_scenarios()
+    for i in 0u64..specs.len() {
+        if specs[i].name == name {
+            return .Some(specs[i].clone())
+        }
+    }
+    .None
+}
+
+/// Returns whether `spec` supports `transport`.
+pub fn supports_transport(spec: ScenarioSpec, transport: Transport) -> bool {
+    match transport {
+        .WebSockets => spec.allows_websockets
+        .ServerSentEvents => spec.allows_sse
+        .LongPolling => spec.allows_long_polling
+    }
+}
+
+/// Returns whether `spec` supports `(transport, protocol)` under SignalR transfer-format rules
+/// (SSE is text-only and therefore incompatible with binary MessagePack).
+pub fn supports_cell(spec: ScenarioSpec, transport: Transport, protocol: Protocol) -> bool {
+    if !supports_transport(spec, transport) {
+        return false
+    }
+    match protocol {
+        .Json => spec.allows_json
+        .MessagePack => spec.allows_messagepack && transport != .ServerSentEvents
+    }
+}
+
+/// Resolves the effective hub route for `(spec, transport)` matching `blood-interop-client`.
+pub fn hub_path_for(spec: ScenarioSpec, transport: Transport) -> str {
+    if spec.name == "core" || spec.name == "streaming" {
+        return match transport {
+            .WebSockets => "/test"
+            .ServerSentEvents => "/test-no-websockets"
+            .LongPolling => "/test-longpolling"
+        }
+    }
+    spec.hub_path.clone()
+}
+
+/// Expands all supported `(scenario, transport, protocol)` cells in canonical order.
+pub fn expand_matrix() -> Vec<ScenarioCell> {
+    let specs = all_scenarios()
+    let transports: [Transport; 3] = [.WebSockets, .ServerSentEvents, .LongPolling]
+    let protocols: [Protocol; 2] = [.Json, .MessagePack]
+    let cells: Vec<ScenarioCell> = []
+    for si in 0u64..specs.len() {
+        let spec = specs[si]
+        for ti in 0u64..3u64 {
+            for pi in 0u64..2u64 {
+                if supports_cell(spec, transports[ti], protocols[pi]) {
+                    cells.push(ScenarioCell {
+                        scenario: spec.name.clone()
+                        transport: transports[ti]
+                        protocol: protocols[pi]
+                    })
+                }
+            }
+        }
+    }
+    cells
+}
+
+test "canonical scenario catalog contains all nine interop scenarios" {
+    let names = scenario_names()
+    let specs = all_scenarios()
+    assert(names.len() == 9u64)
+    assert(specs.len() == 9u64)
+    for i in 0u64..names.len() {
+        let found = find_scenario(names[i])
+        assert(found.is_some())
+    }
+    assert(find_scenario("nonexistent").is_none())
+}
+
+test "transfer format matrix excludes messagepack over sse and non-ws scenarios" {
+    let .Some(core) = find_scenario("core") else {
+        assert(false)
+        return
+    }
+    assert(supports_cell(core, .WebSockets, .Json))
+    assert(supports_cell(core, .WebSockets, .MessagePack))
+    assert(supports_cell(core, .ServerSentEvents, .Json))
+    assert(!supports_cell(core, .ServerSentEvents, .MessagePack))
+    assert(supports_cell(core, .LongPolling, .Json))
+    assert(supports_cell(core, .LongPolling, .MessagePack))
+
+    let .Some(upload) = find_scenario("upload") else {
+        assert(false)
+        return
+    }
+    assert(supports_cell(upload, .WebSockets, .MessagePack))
+    assert(!supports_cell(upload, .LongPolling, .Json))
+
+    let .Some(skip) = find_scenario("skipNegotiation") else {
+        assert(false)
+        return
+    }
+    assert(hub_path_for(skip, .WebSockets) == "/test-direct")
+    assert(!supports_cell(skip, .ServerSentEvents, .Json))
+
+    let .Some(stateful) = find_scenario("stateful") else {
+        assert(false)
+        return
+    }
+    assert(hub_path_for(stateful, .WebSockets) == "/test-stateful")
+    assert(!supports_cell(stateful, .LongPolling, .Json))
+}
+
+test "expanded matrix count and hub route selection match interop client" {
+    let cells = expand_matrix()
+    // 6 scenarios support 5 cells each (WS json/mp, SSE json, LP json/mp) = 30
+    // 3 WS-only scenarios support 2 cells each (WS json/mp) = 6
+    assert(cells.len() == 36u64)
+    let .Some(core) = find_scenario("core") else {
+        assert(false)
+        return
+    }
+    assert(hub_path_for(core, .WebSockets) == "/test")
+    assert(hub_path_for(core, .ServerSentEvents) == "/test-no-websockets")
+    assert(hub_path_for(core, .LongPolling) == "/test-longpolling")
+    assert(Transport.as_cli_name(.ServerSentEvents) == "sse")
+    assert(Protocol.as_cli_name(.MessagePack) == "messagepack")
+}

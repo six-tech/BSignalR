@@ -1,0 +1,18 @@
+/// Standalone `wasm32-unknown-unknown` browser protocol fixture for BSignalR (kept outside root `workspace.blood`).
+Package {
+    name: "bsignalr_wasm_fixture"
+    version: "1.2.1"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "bsignalr_wasm_protocol_version",
+            "bsignalr_wasm_is_json_ping",
+            "bsignalr_wasm_is_msgpack_ping",
+            "bsignalr_wasm_find_record_separator",
+            "bsignalr_wasm_parse_varint_len",
+            "bsignalr_wasm_validate_handshake_json",
+            "bsignalr_wasm_encode_ping_json",
+            "bsignalr_wasm_encode_ping_msgpack",
+        ]
+    }
+}
