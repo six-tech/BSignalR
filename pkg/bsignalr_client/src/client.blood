@@ -185,14 +185,14 @@ pub fn SignalRClient.take_event(mut client: SignalRClient) -> Option<HubEvent> {
     .Some(move first)
 }
 
-priv fn emit_event(mut client: SignalRClient, ev: HubEvent) {
+priv fn emit_event(mut client: SignalRClient, move ev: HubEvent) {
     match client.event_sink {
         .Some(sink) => {
             let _ = sink.try_send(ev.duplicate())
         }
         .None => ()
     }
-    client.events.push(ev.duplicate())
+    client.events.push(move ev)
 }
 
 priv fn build_open_headers(
@@ -600,7 +600,7 @@ pub layer NoopClientTransport: ClientTransport {
 
 priv fn process_inbound_message(
     mut client: SignalRClient,
-    msg: bsignalr_protocol.InboundMessage,
+    move msg: bsignalr_protocol.InboundMessage,
 )
     needs { ClientTransport, ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { Error } {
@@ -678,9 +678,9 @@ priv fn process_inbound_message(
         }
     }
     if should_process {
-        match msg {
+        match move msg {
             bsignalr_protocol.InboundMessage.Message { message } => {
-                match message {
+                match move message {
                     bsignalr_protocol.HubMessage.Ping => ()
                     bsignalr_protocol.HubMessage.Close { error, allow_reconnect } => {
                         let close_err = Error.closed_by_server(error, allow_reconnect ?? false)
@@ -729,11 +729,21 @@ priv fn process_inbound_message(
                         })
                     }
                     bsignalr_protocol.HubMessage.Completion { invocation_id, outcome, .. } => {
-                        let _ = client.invocations.on_completion(invocation_id, outcome.duplicate())
-                        emit_event(mut client, .Completion {
-                            invocation_id: invocation_id.clone()
-                            outcome: outcome.duplicate()
-                        })
+                        if client.event_sink.is_some() {
+                            let inv_copy = invocation_id.clone()
+                            let out_copy = outcome.duplicate()
+                            let _ = on_completion_move(mut client.invocations, invocation_id, move outcome)
+                            emit_event(mut client, .Completion {
+                                invocation_id: inv_copy
+                                outcome: move out_copy
+                            })
+                        } else {
+                            let matched = on_completion_move(mut client.invocations, invocation_id, move outcome)
+                            if !matched {
+                                // Only buffer unmatched completions when no sink is attached.
+                                ()
+                            }
+                        }
                     }
                     bsignalr_protocol.HubMessage.Ack { .. }
                     | bsignalr_protocol.HubMessage.Sequence { .. } => ()
@@ -774,6 +784,36 @@ priv fn process_transport_frame(
             fail err
         }
         .Text { text } => {
+            if client.text_records.is_pending_empty() {
+                let bytes: [u8] = text
+                let pos: u64 = 0u64
+                let count: u64 = 0u64
+                while pos < bytes.len() {
+                    match bsignalr_protocol.slice_find_byte(bytes, pos, bsignalr_protocol.RECORD_SEPARATOR_BYTE) {
+                        .Some(sep) => {
+                            if sep > pos {
+                                let rec = text[pos..sep]
+                                if client.config.maximum_message_size is .Some(lim) && rec.len() > lim {
+                                    fail Error.protocol("the peer sent a message larger than the $lim-byte maximum message size")
+                                }
+                                let decoded = try { bsignalr_protocol.decode_json(rec)? } catch {
+                                    err => fail from_protocol_error(err)
+                                }
+                                process_inbound_message(mut client, move decoded)?
+                                count += 1u64
+                            }
+                            pos = sep + 1u64
+                        }
+                        .None => {
+                            let _ = try { client.text_records.feed(text[pos..bytes.len()])? } catch {
+                                err => fail from_protocol_error(err)
+                            }
+                            break
+                        }
+                    }
+                }
+                return count
+            }
             let records = try { client.text_records.feed(text)? } catch {
                 err => fail from_protocol_error(err)
             }
@@ -781,19 +821,54 @@ priv fn process_transport_frame(
                 let decoded = try { bsignalr_protocol.decode_json(records[i])? } catch {
                     err => fail from_protocol_error(err)
                 }
-                process_inbound_message(mut client, decoded)?
+                process_inbound_message(mut client, move decoded)?
             }
             records.len()
         }
         .Binary { bytes } => {
-            let records = try { client.binary_records.feed(bytes.view_of())? } catch {
+            let bv = bytes.view_of()
+            if client.binary_records.is_pending_empty() {
+                let pos: u64 = 0u64
+                let count: u64 = 0u64
+                while pos < bv.len() {
+                    let prefix_opt = try { bsignalr_protocol.try_parse_varint_at(bv, pos)? } catch {
+                        err => fail from_protocol_error(err)
+                    }
+                    let .Some(prefix) = prefix_opt else {
+                        let _ = try { client.binary_records.feed(bv[pos..bv.len()])? } catch {
+                            err => fail from_protocol_error(err)
+                        }
+                        break
+                    }
+                    if client.config.maximum_message_size is .Some(lim) && prefix.length > lim {
+                        fail Error.protocol("the peer sent a message larger than the $lim-byte maximum message size")
+                    }
+                    let avail = bv.len() - pos
+                    if prefix.length > avail - prefix.consumed {
+                        let _ = try { client.binary_records.feed(bv[pos..bv.len()])? } catch {
+                            err => fail from_protocol_error(err)
+                        }
+                        break
+                    }
+                    let start = pos + prefix.consumed
+                    let end = start + prefix.length
+                    let decoded = try { bsignalr_msgpack.decode_messagepack(bv[start..end])? } catch {
+                        err => fail from_protocol_error(err)
+                    }
+                    process_inbound_message(mut client, move decoded)?
+                    count += 1u64
+                    pos = end
+                }
+                return count
+            }
+            let records = try { client.binary_records.feed(bv)? } catch {
                 err => fail from_protocol_error(err)
             }
             for i in 0u64..records.len() {
                 let decoded = try { bsignalr_msgpack.decode_messagepack(records[i].view_of())? } catch {
                     err => fail from_protocol_error(err)
                 }
-                process_inbound_message(mut client, decoded)?
+                process_inbound_message(mut client, move decoded)?
             }
             records.len()
         }

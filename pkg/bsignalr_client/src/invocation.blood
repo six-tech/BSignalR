@@ -38,6 +38,7 @@ pub struct InvocationRegistry {
     priv index: std.SecureMap<str, u64>
     priv entries: Vec<PendingEntry>
     priv free_slots: Vec<u64>
+    priv fast_slot: Option<u64>
     priv next_id: u64
 }
 
@@ -50,6 +51,7 @@ pub fn InvocationRegistry.new() -> InvocationRegistry needs { std.sys.Random } f
         index: map
         entries: []
         free_slots: []
+        fast_slot: .None
         next_id: 1u64
     }
 }
@@ -60,13 +62,30 @@ pub fn InvocationRegistry.with_key(key: std.crypto.SipKey) -> InvocationRegistry
         index: std.SecureMap.with_key<str, u64>(key)
         entries: []
         free_slots: []
+        fast_slot: .None
         next_id: 1u64
     }
+}
+
+priv fn lookup_slot(reg: InvocationRegistry, invocation_id: str) -> Option<u64> {
+    if reg.fast_slot is .Some(fs) {
+        if reg.entries[fs].invocation_id == invocation_id {
+            return .Some(fs)
+        }
+    }
+    if reg.index.len() == 0u64 {
+        return .None
+    }
+    reg.index.get_cloned_str(invocation_id)
 }
 
 priv fn register_kind(mut reg: InvocationRegistry, kind: PendingKind) -> str {
     let id = "${reg.next_id}"
     reg.next_id += 1u64
+    if reg.fast_slot is .Some(prev_fs) {
+        reg.index.insert(reg.entries[prev_fs].invocation_id.clone(), prev_fs)
+        reg.fast_slot = .None
+    }
     let slot: u64 = match (try reg.free_slots.pop()) {
         .Ok(s) => {
             reg.entries[s].invocation_id = id.clone()
@@ -84,7 +103,11 @@ priv fn register_kind(mut reg: InvocationRegistry, kind: PendingKind) -> str {
             s
         }
     }
-    reg.index.insert(id.clone(), slot)
+    if reg.index.len() == 0u64 {
+        reg.fast_slot = .Some(slot)
+    } else {
+        reg.index.insert(id.clone(), slot)
+    }
     id
 }
 
@@ -115,12 +138,26 @@ pub fn InvocationRegistry.on_completion(
     invocation_id: str,
     outcome: bsignalr_protocol.CompletionOutcome,
 ) -> bool {
-    let .Some(slot) = reg.index.get_cloned_str(invocation_id) else { return false }
+    let .Some(slot) = lookup_slot(reg, invocation_id) else { return false }
     if !reg.entries[slot].active || reg.entries[slot].completed {
         return false
     }
     reg.entries[slot].completed = true
     reg.entries[slot].outcome = .Some(outcome.duplicate())
+    true
+}
+
+priv fn on_completion_move(
+    mut reg: InvocationRegistry,
+    invocation_id: str,
+    move outcome: bsignalr_protocol.CompletionOutcome,
+) -> bool {
+    let .Some(slot) = lookup_slot(reg, invocation_id) else { return false }
+    if !reg.entries[slot].active || reg.entries[slot].completed {
+        return false
+    }
+    reg.entries[slot].completed = true
+    reg.entries[slot].outcome = .Some(move outcome)
     true
 }
 
@@ -130,7 +167,7 @@ pub fn InvocationRegistry.on_stream_item(
     invocation_id: str,
     item: bsignalr_protocol.Payload,
 ) -> bool {
-    let .Some(slot) = reg.index.get_cloned_str(invocation_id) else { return false }
+    let .Some(slot) = lookup_slot(reg, invocation_id) else { return false }
     if !reg.entries[slot].active || reg.entries[slot].completed {
         return false
     }
@@ -150,7 +187,7 @@ pub fn InvocationRegistry.fail_all(mut reg: InvocationRegistry, err: Error) {
 
 /// Cancels and deactivates a pending invocation or stream.
 pub fn InvocationRegistry.cancel(mut reg: InvocationRegistry, invocation_id: str) {
-    let .Some(slot) = reg.index.get_cloned_str(invocation_id) else { return }
+    let .Some(slot) = lookup_slot(reg, invocation_id) else { return }
     reg.entries[slot].active = false
     reg.entries[slot].completed = true
 }
@@ -160,7 +197,7 @@ pub fn InvocationRegistry.take_completion(
     mut reg: InvocationRegistry,
     invocation_id: str,
 ) -> Option<Result<bsignalr_protocol.CompletionOutcome, Error>> {
-    let .Some(slot) = reg.index.get_cloned_str(invocation_id) else { return .None }
+    let .Some(slot) = lookup_slot(reg, invocation_id) else { return .None }
     if !reg.entries[slot].active || !reg.entries[slot].completed {
         return .None
     }
@@ -174,7 +211,11 @@ pub fn InvocationRegistry.take_completion(
         }
     }
     reg.entries[slot].active = false
-    let _ = reg.index.remove(invocation_id)
+    if reg.fast_slot == .Some(slot) {
+        reg.fast_slot = .None
+    } else {
+        let _ = reg.index.remove(invocation_id)
+    }
     reg.free_slots.push(slot)
     .Some(move result)
 }
@@ -184,7 +225,7 @@ pub fn InvocationRegistry.drain_stream_items(
     mut reg: InvocationRegistry,
     stream_id: str,
 ) -> Vec<bsignalr_protocol.Payload> {
-    let .Some(slot) = reg.index.get_cloned_str(stream_id) else { return [] }
+    let .Some(slot) = lookup_slot(reg, stream_id) else { return [] }
     std.mem.replace(mut reg.entries[slot].stream_items, [])
 }
 
@@ -193,7 +234,7 @@ pub fn InvocationRegistry.stream_status(
     reg: InvocationRegistry,
     stream_id: str,
 ) -> (bool, Option<Error>) {
-    let .Some(slot) = reg.index.get_cloned_str(stream_id) else { return (true, .None) }
+    let .Some(slot) = lookup_slot(reg, stream_id) else { return (true, .None) }
     let entry = reg.entries[slot]
     let err_copy: Option<Error> = match entry.error {
         .Some(e) => .Some(e.duplicate())
