@@ -148,6 +148,33 @@ pub fn DispatchResponse.json(status: u16, move body: Vec<u8>) -> DispatchRespons
     }
 }
 
+/// Creates a UTF-8 text `DispatchResponse` with an explicit `content-type`.
+pub fn DispatchResponse.text(status: u16, content_type: str, body: str) -> DispatchResponse {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("content-type", content_type.clone())
+    let raw: [u8] = body
+    DispatchResponse {
+        status
+        headers
+        body: bsignalr_server.copy_bytes(raw)
+        buffering_disabled: false
+        request_timeout_disabled: false
+    }
+}
+
+/// Creates a binary `DispatchResponse` with an explicit `content-type`.
+pub fn DispatchResponse.bytes(status: u16, content_type: str, move body: Vec<u8>) -> DispatchResponse {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("content-type", content_type.clone())
+    DispatchResponse {
+        status
+        headers
+        body
+        buffering_disabled: false
+        request_timeout_disabled: false
+    }
+}
+
 /// Adds ASP.NET Core `no-cache, no-store` headers onto `resp`.
 pub fn DispatchResponse.add_no_cache_headers(mut resp: DispatchResponse) {
     resp.headers.insert("cache-control", HEADER_VALUE_NO_CACHE_NO_STORE.clone())

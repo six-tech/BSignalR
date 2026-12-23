@@ -1549,3 +1549,385 @@ test "live_custom_http_headers_forwarded_to_hooks_and_merged" {
         assert cli_err.is_none()
     }
 }
+
+// ── Health Check, Custom HTTP Routes, Stateful Fallback & Multi-Hub Tests ─
+
+priv fn ext_static_route_hook(req: CustomHttpRequest) -> Option<DispatchResponse> {
+    if req.method == "GET" && req.path == "/" {
+        return .Some(DispatchResponse.text(200u16, "text/html; charset=utf-8", "<h1>BSignalR</h1>"))
+    }
+    if req.method == "GET" && req.path == "/app.js" {
+        return .Some(DispatchResponse.text(200u16, "text/javascript", "console.log('ok')"))
+    }
+    if req.method == "GET" && req.path == "/api/echo-header" {
+        let tag = req.header("x-tag") ?? "none"
+        let q = req.query_param("k") ?? "empty"
+        return .Some(DispatchResponse.text(201u16, "application/json", "{\"tag\":\"$tag\",\"k\":\"$q\"}"))
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct ExtHttpCounter {
+    priv hits: u64
+    priv resets: u64
+}
+
+priv fn ext_on_http_counter(mut st: ExtHttpCounter, move req: DispatchRequest) -> Option<DispatchResponse> {
+    if req.method == "GET" && req.path == "/api/stats" {
+        st.hits += 1u64
+        return .Some(DispatchResponse.text(200u16, "application/json", "{\"hits\":${st.hits},\"resets\":${st.resets}}"))
+    }
+    if req.method == "POST" && req.path == "/e2e/reset" {
+        st.hits = 0u64
+        st.resets += 1u64
+        return .Some(DispatchResponse.text(200u16, "application/json", "{\"reset\":true,\"resets\":${st.resets}}"))
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct ExtSharedInner {
+    priv value: u64
+}
+
+priv linear struct ExtSharedState {
+    priv cell: std.sync.Shared<std.sync.Mutex<ExtSharedInner>>
+}
+
+priv fn ext_on_http_shared(mut st: ExtSharedState, move req: DispatchRequest) -> Option<DispatchResponse> {
+    if req.method == "POST" && req.path == "/e2e/bump" {
+        let next = std.sync.Shared.with_mutex(st.cell, |mut inner: ExtSharedInner| -> u64 {
+            inner.value += 1u64
+            inner.value
+        })
+        return .Some(DispatchResponse.text(200u16, "application/json", "{\"value\":$next}"))
+    }
+    if req.method == "POST" && req.path == "/e2e/reset" {
+        std.sync.Shared.with_mutex(st.cell, |mut inner: ExtSharedInner| {
+            inner.value = 0u64
+        })
+        return .Some(DispatchResponse.text(200u16, "application/json", "{\"value\":0}"))
+    }
+    .None
+}
+
+priv fn ext_release_shared(move st: ExtSharedState) {
+    let ExtSharedState { cell } = move st
+    std.sync.Shared.release_mutex(move cell)
+}
+
+priv fn ext_hub_a_method(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let msg = if args.is_empty() { "" } else {
+        match args[0] {
+            .Json { raw } => raw
+            .Bytes { .. } => "bin"
+        }
+    }
+    .Ok(.Some(.from_str("hubA:$msg")))
+}
+
+priv fn ext_hub_b_broadcast_method(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    ctx.clients.all().send(mut ctx.client_commands, "Notify", bsignalr_server.clone_encoded_args(args))
+    .Ok(.Some(.from_str("hubB:ok")))
+}
+
+priv fn ext_hub_b_auth_hook(req: DispatchRequest) -> (Option<bsignalr_server.ClaimsPrincipal>, bool) {
+    match req.header("x-hub-user") {
+        .Some(name) => (.Some(bsignalr_server.ClaimsPrincipal.with_user_id(name)), true)
+        .None => (.None, false)
+    }
+}
+
+priv fn ext_hub_b_who_method(
+    mut ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let uid = ctx.context.user_identifier() ?? "anon"
+    .Ok(.Some(.from_str("who:$uid")))
+}
+
+test "live_health_path_and_custom_http_route_hook" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let cfg = SignalRServerConfig.new("/hub", HttpConnectionDispatcherOptions.new())
+            .with_health_path("/health")
+            .with_http_route_hook(CustomHttpRouteHook.new(ext_static_route_hook))
+        let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+        let (srv, handle) = BoundSignalRServer.bind(cfg, .Echo, move mgr)?
+        let port = srv.port()
+        let h_cli = srv.handle()
+        handle.release()
+        defer h_cli.release()
+
+        let (ok_srv, cli_err) = scope {
+            let t_cli = fork {
+                defer h_cli.shutdown()
+                let err_opt: Option<str> = try {
+                    let health = e2e_http_raw(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")?
+                    assert health.contains("200 OK")
+                    assert health.contains("application/json")
+                    assert e2e_extract_body(health) == "{\"status\":\"ready\"}"
+
+                    let index = e2e_http_raw(port, "GET / HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")?
+                    assert index.contains("200 OK")
+                    assert index.contains("text/html; charset=utf-8")
+                    assert e2e_extract_body(index) == "<h1>BSignalR</h1>"
+
+                    let js = e2e_http_raw(port, "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")?
+                    assert js.contains("200 OK")
+                    assert js.contains("text/javascript")
+                    assert e2e_extract_body(js) == "console.log('ok')"
+
+                    let api = e2e_http_raw(port, "GET /api/echo-header?k=v1 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Tag: t42\r\nConnection: close\r\n\r\n")?
+                    assert api.contains("201 Created")
+                    assert e2e_extract_body(api) == "{\"tag\":\"t42\",\"k\":\"v1\"}"
+
+                    let missing = e2e_http_raw(port, "GET /nope HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")?
+                    assert missing.contains("404 Not Found")
+                    .None
+                } catch {
+                    std.sys.IoError { kind, path } => .Some("io error: $kind $path")
+                    std.Malformed { .. } => .Some("malformed utf-8")
+                }
+                err_opt
+            }
+            let srv_opt: Option<()> = try srv.run()
+            let cli_res: Option<str> = match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v
+                .Err { .. } => .Some("client task failed")
+            }
+            (srv_opt.is_some(), cli_res)
+        }
+        assert ok_srv
+        assert cli_err.is_none()
+    }
+}
+
+test "live_run_with_http_and_run_with_http_linear_share_state" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let cfg1 = SignalRServerConfig.new("/hub", HttpConnectionDispatcherOptions.new())
+            .with_health_path("/health")
+        let mgr1 = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+        let (srv1, handle1) = BoundSignalRServer.bind(cfg1, .Echo, move mgr1)?
+        let port1 = srv1.port()
+        let h_cli1 = srv1.handle()
+        handle1.release()
+        defer h_cli1.release()
+
+        let (ok1, err1) = scope {
+            let t_cli = fork {
+                defer h_cli1.shutdown()
+                let err_opt: Option<str> = try {
+                    let s1 = e2e_http_raw(port1, "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1:$port1\r\nConnection: close\r\n\r\n")?
+                    assert e2e_extract_body(s1) == "{\"hits\":1,\"resets\":0}"
+                    let s2 = e2e_http_raw(port1, "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1:$port1\r\nConnection: close\r\n\r\n")?
+                    assert e2e_extract_body(s2) == "{\"hits\":2,\"resets\":0}"
+                    let rst = e2e_http_raw(port1, "POST /e2e/reset HTTP/1.1\r\nHost: 127.0.0.1:$port1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    assert e2e_extract_body(rst) == "{\"reset\":true,\"resets\":1}"
+                    let s3 = e2e_http_raw(port1, "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1:$port1\r\nConnection: close\r\n\r\n")?
+                    assert e2e_extract_body(s3) == "{\"hits\":1,\"resets\":1}"
+                    .None
+                } catch {
+                    std.sys.IoError { kind, path } => .Some("io error: $kind $path")
+                    std.Malformed { .. } => .Some("malformed utf-8")
+                }
+                err_opt
+            }
+            let srv_opt: Option<()> = try srv1.run_with_http(ExtHttpCounter { hits: 0u64, resets: 0u64 }, ext_on_http_counter)
+            let cli_res: Option<str> = match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v
+                .Err { .. } => .Some("client task failed")
+            }
+            (srv_opt.is_some(), cli_res)
+        }
+        assert ok1
+        assert err1.is_none()
+
+        let cfg2 = SignalRServerConfig.new("/hub", HttpConnectionDispatcherOptions.new())
+        let mgr2 = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+        let (srv2, handle2) = BoundSignalRServer.bind(cfg2, .Echo, move mgr2)?
+        let shared_cell = std.sync.Shared.new_mutex<ExtSharedInner>(ExtSharedInner { value: 0u64 })
+        let obs_cell = std.sync.Shared.share(shared_cell)
+        defer std.sync.Shared.release_mutex(move obs_cell)
+        let port2 = srv2.port()
+        let h_cli2 = srv2.handle()
+        handle2.release()
+        defer h_cli2.release()
+
+        let (ok2, err2) = scope {
+            let t_cli = fork {
+                defer h_cli2.shutdown()
+                let err_opt: Option<str> = try {
+                    let b1 = e2e_http_raw(port2, "POST /e2e/bump HTTP/1.1\r\nHost: 127.0.0.1:$port2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    assert e2e_extract_body(b1) == "{\"value\":1}"
+                    let b2 = e2e_http_raw(port2, "POST /e2e/bump HTTP/1.1\r\nHost: 127.0.0.1:$port2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    assert e2e_extract_body(b2) == "{\"value\":2}"
+                    .None
+                } catch {
+                    std.sys.IoError { kind, path } => .Some("io error: $kind $path")
+                    std.Malformed { .. } => .Some("malformed utf-8")
+                }
+                err_opt
+            }
+            let srv_opt: Option<()> = try srv2.run_with_http_linear(
+                ExtSharedState { cell: shared_cell },
+                ext_on_http_shared,
+                ext_release_shared,
+            )
+            let cli_res: Option<str> = match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v
+                .Err { .. } => .Some("client task failed")
+            }
+            (srv_opt.is_some(), cli_res)
+        }
+        assert ok2
+        assert err2.is_none()
+        let final_val = std.sync.Shared.with_mutex(obs_cell, |mut inner: ExtSharedInner| -> u64 { inner.value })
+        assert final_val == 2u64
+    }
+}
+
+test "live_bind_routes_serves_two_isolated_hubs_health_and_http_fallback" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let key = e2e_sip_key()
+        let ba = bsignalr_server.HubBuilder.with_sip_key("HubA", key)
+        ba.method("Ping", ext_hub_a_method)?
+        let desc_a = ba.build()
+
+        let bb = bsignalr_server.HubBuilder.with_sip_key("HubB", key)
+        bb.method("Broadcast", ext_hub_b_broadcast_method)?
+        bb.method("Who", ext_hub_b_who_method)?
+        let desc_b = bb.build()
+
+        let mgr_a = HttpConnectionManager.new(ConnectionOptions.new())?
+        let host_a = LiveHubHost.with_sip_key(move desc_a, bsignalr_server.HubOptions.new(), bsignalr_server.ServiceProvider.with_sip_key(key), mgr_a.sip_key())
+        let route_a = SignalRRoute.new("/hub-a", HttpConnectionDispatcherOptions.new(), .Hub { host: host_a }, move mgr_a)
+
+        let mgr_b = match (try HttpConnectionManager.new(ConnectionOptions.new())) {
+            .Ok(m) => move m
+            .Err(err) => {
+                route_a.release()
+                fail err
+            }
+        }
+        let host_b = LiveHubHost.with_sip_key(move desc_b, bsignalr_server.HubOptions.new(), bsignalr_server.ServiceProvider.with_sip_key(key), mgr_b.sip_key())
+        let route_b = SignalRRoute.new("/hub-b", HttpConnectionDispatcherOptions.new(), .Hub { host: host_b }, move mgr_b)
+            .with_auth_hook(RequestAuthHook { extract: ext_hub_b_auth_hook })
+
+        let routes: Vec<SignalRRoute> = Vec.new_linear<SignalRRoute>()
+        routes.push(move route_a)
+        routes.push(move route_b)
+
+        let (srv, handle) = BoundSignalRServer.bind_routes(
+            http.LOOPBACK,
+            0u16,
+            move routes,
+            .Some("/health"),
+            500u64,
+            .Some(25u64),
+        )?
+        let port = srv.port()
+        let h_cli = srv.handle()
+        handle.release()
+        defer h_cli.release()
+
+        let (ok_srv, cli_err) = scope {
+            let t_cli = fork {
+                defer h_cli.shutdown()
+                let err_opt: Option<str> = try {
+                    let health = e2e_http_raw(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")?
+                    assert health.contains("200 OK")
+                    assert e2e_extract_body(health) == "{\"status\":\"ready\"}"
+
+                    let stats = e2e_http_raw(port, "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")?
+                    assert stats.contains("200 OK")
+                    assert e2e_extract_body(stats) == "{\"hits\":1,\"resets\":0}"
+
+                    let miss = e2e_http_raw(port, "GET /unknown HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")?
+                    assert miss.contains("404 Not Found")
+
+                    let neg_a = e2e_http_raw(port, "POST /hub-a/negotiate?negotiateVersion=1 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    let neg_a_bytes: [u8] = e2e_extract_body(neg_a)
+                    let neg_b1 = e2e_http_raw(port, "POST /hub-b/negotiate?negotiateVersion=1 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Hub-User: alice\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    let neg_b1_bytes: [u8] = e2e_extract_body(neg_b1)
+                    let neg_b2 = e2e_http_raw(port, "POST /hub-b/negotiate?negotiateVersion=1 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Hub-User: bob\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    let neg_b2_bytes: [u8] = e2e_extract_body(neg_b2)
+                    match (try bsignalr_protocol.parse_negotiate_response(neg_a_bytes), try bsignalr_protocol.parse_negotiate_response(neg_b1_bytes), try bsignalr_protocol.parse_negotiate_response(neg_b2_bytes)) {
+                        (.Ok(.V1 { response: resp_a }), .Ok(.V1 { response: resp_b1 }), .Ok(.V1 { response: resp_b2 })) => {
+                            let tok_a = resp_a.connection_token
+                            let (ws_a, head_a, tr_a) = e2e_ws_handshake(port, "/hub-a?id=$tok_a", "")?
+                            defer std.sys.Net.close_quiet(move ws_a)
+                            assert head_a.contains("101")
+                            e2e_ws_send_client_text(ws_a, "{\"protocol\":\"json\",\"version\":1}\x1e")?
+                            assert e2e_ws_read_text(ws_a, mut tr_a)? == "{}\x1e"
+
+                            let tok_b1 = resp_b1.connection_token
+                            let (ws_b1, head_b1, tr_b1) = e2e_ws_handshake(port, "/hub-b?id=$tok_b1", "X-Hub-User: alice\r\n")?
+                            defer std.sys.Net.close_quiet(move ws_b1)
+                            assert head_b1.contains("101")
+                            e2e_ws_send_client_text(ws_b1, "{\"protocol\":\"json\",\"version\":1}\x1e")?
+                            assert e2e_ws_read_text(ws_b1, mut tr_b1)? == "{}\x1e"
+
+                            let tok_b2 = resp_b2.connection_token
+                            let (ws_b2, head_b2, tr_b2) = e2e_ws_handshake(port, "/hub-b?id=$tok_b2", "X-Hub-User: bob\r\n")?
+                            defer std.sys.Net.close_quiet(move ws_b2)
+                            assert head_b2.contains("101")
+                            e2e_ws_send_client_text(ws_b2, "{\"protocol\":\"json\",\"version\":1}\x1e")?
+                            assert e2e_ws_read_text(ws_b2, mut tr_b2)? == "{}\x1e"
+
+                            // Per-route auth hook applies only to /hub-b.
+                            e2e_ws_send_client_text(ws_b1, "{\"type\":1,\"invocationId\":\"w1\",\"target\":\"Who\",\"arguments\":[]}\x1e")?
+                            let who_r = e2e_ws_read_text(ws_b1, mut tr_b1)?
+                            assert who_r.contains("who:alice")
+
+                            // Broadcast on /hub-b reaches ws_b1 and ws_b2; /hub-a stays isolated.
+                            e2e_ws_send_client_text(ws_b1, "{\"type\":1,\"invocationId\":\"b1\",\"target\":\"Broadcast\",\"arguments\":[\"hello-b\"]}\x1e")?
+                            let b1_f1 = e2e_ws_read_text(ws_b1, mut tr_b1)?
+                            let b1_f2 = e2e_ws_read_text(ws_b1, mut tr_b1)?
+                            assert b1_f1.contains("hello-b") || b1_f2.contains("hello-b")
+                            assert b1_f1.contains("hubB:ok") || b1_f2.contains("hubB:ok")
+                            let b2_f = e2e_ws_read_text(ws_b2, mut tr_b2)?
+                            assert b2_f.contains("Notify") && b2_f.contains("hello-b")
+
+                            // /hub-a replies directly with no stray /hub-b broadcast frames ahead of it.
+                            e2e_ws_send_client_text(ws_a, "{\"type\":1,\"invocationId\":\"a1\",\"target\":\"Ping\",\"arguments\":[\"x\"]}\x1e")?
+                            let a_reply = e2e_ws_read_text(ws_a, mut tr_a)?
+                            assert a_reply.contains("hubA:") && !a_reply.contains("Notify")
+
+                            // Cross-route token lookup returns 404.
+                            let cross = e2e_http_raw(port, "POST /hub-a?id=$tok_b1 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")?
+                            assert cross.contains("404")
+
+                            e2e_ws_send_client_close(ws_a)?
+                            e2e_ws_send_client_close(ws_b1)?
+                            e2e_ws_send_client_close(ws_b2)?
+                            .None
+                        }
+                        _ => .Some("expected V1 negotiate responses for hub-a and hub-b")
+                    }
+                } catch {
+                    std.sys.IoError { kind, path } => .Some("io error: $kind $path")
+                    std.Malformed { .. } => .Some("malformed utf-8")
+                }
+                err_opt
+            }
+            let srv_opt: Option<()> = try srv.run_with_http(ExtHttpCounter { hits: 0u64, resets: 0u64 }, ext_on_http_counter)
+            let cli_res: Option<str> = match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v
+                .Err { .. } => .Some("client task failed")
+            }
+            (srv_opt.is_some(), cli_res)
+        }
+        assert ok_srv
+        assert cli_err.is_none()
+    }
+}
