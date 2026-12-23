@@ -127,6 +127,22 @@ pub fn SignalRClient.is_stateful(client: SignalRClient) -> bool {
     client.stateful_enabled
 }
 
+/// Number of unacknowledged outbound frames currently buffered for stateful replay.
+pub fn SignalRClient.stateful_unacked_count(client: SignalRClient) -> u64 {
+    match client.stateful_buffer {
+        .Some(buf) => buf.unacknowledged_count()
+        .None => 0u64
+    }
+}
+
+/// Current stateful replay buffer transport generation counter (bumped on every disconnect).
+pub fn SignalRClient.stateful_transport_generation(client: SignalRClient) -> u64 {
+    match client.stateful_buffer {
+        .Some(buf) => buf.transport_generation()
+        .None => 0u64
+    }
+}
+
 /// Registers a callback target slot and returns its unique registration ID.
 pub fn SignalRClient.register_callback(
     mut client: SignalRClient,
@@ -274,15 +290,29 @@ priv fn send_serialized(
     needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { Error } {
     if client.stateful_enabled {
-        if client.stateful_buffer is .Some(buf) {
-            let track_res = try {
-                buf.track(mt, frame.duplicate())?
-            } catch {
-                err => fail from_protocol_error(err)
+        let held = false
+        let track_err: Option<bsignalr_protocol.ProtocolError> = .None
+        match std.mem.replace(mut client.stateful_buffer, .None) {
+            .Some(buf) => {
+                let res: Result<bsignalr_protocol.TrackResult, bsignalr_protocol.ProtocolError> = try {
+                    .Ok(buf.track(mt, frame.duplicate())?)
+                } catch {
+                    err => .Err(err)
+                }
+                client.stateful_buffer = .Some(move buf)
+                match res {
+                    .Ok(bsignalr_protocol.TrackResult.Held { .. }) => held = true
+                    .Ok(_) => ()
+                    .Err(err) => track_err = .Some(err.clone())
+                }
             }
-            if track_res is bsignalr_protocol.TrackResult.Held { .. } {
-                return
-            }
+            .None => ()
+        }
+        if track_err is .Some(err) {
+            fail from_protocol_error(err)
+        }
+        if held {
+            return
         }
     }
     let tf = transport_frame_from_serialized(frame)?
@@ -558,33 +588,73 @@ priv fn process_inbound_message(
     let should_process = true
     let ack_due: Option<u64> = .None
     if client.stateful_enabled {
-        if client.stateful_buffer is .Some(buf) {
-            match msg {
-                bsignalr_protocol.InboundMessage.Message {
-                    message: bsignalr_protocol.HubMessage.Ack { sequence_id }
-                } => {
-                    let _ = try { buf.receive_control(.Ack, sequence_id.to_u64())? } catch {
-                        err => fail from_protocol_error(err)
+        let consumed_control = false
+        let ctrl_err: Option<bsignalr_protocol.ProtocolError> = .None
+        match std.mem.replace(mut client.stateful_buffer, .None) {
+            .Some(buf) => {
+                match msg {
+                    bsignalr_protocol.InboundMessage.Message {
+                        message: bsignalr_protocol.HubMessage.Ack { sequence_id }
+                    } => {
+                        let res: Result<(), bsignalr_protocol.ProtocolError> = try {
+                            buf.receive_control(.Ack, sequence_id.to_u64())?
+                            .Ok(())
+                        } catch {
+                            err => .Err(err)
+                        }
+                        if res is .Err(err) {
+                            ctrl_err = .Some(err.clone())
+                        } else {
+                            consumed_control = true
+                        }
                     }
-                    return
+                    bsignalr_protocol.InboundMessage.Message {
+                        message: bsignalr_protocol.HubMessage.Sequence { sequence_id }
+                    } => {
+                        let res: Result<(), bsignalr_protocol.ProtocolError> = try {
+                            buf.receive_control(.Sequence, sequence_id.to_u64())?
+                            .Ok(())
+                        } catch {
+                            err => .Err(err)
+                        }
+                        if res is .Err(err) {
+                            ctrl_err = .Some(err.clone())
+                        } else {
+                            consumed_control = true
+                        }
+                    }
+                    _ => {
+                        let sp_res: Result<bool, bsignalr_protocol.ProtocolError> = try {
+                            .Ok(buf.should_process(mt)?)
+                        } catch {
+                            err => .Err(err)
+                        }
+                        match sp_res {
+                            .Ok(sp) => {
+                                should_process = sp
+                                let ack_res: Result<Option<u64>, bsignalr_protocol.ProtocolError> = try {
+                                    .Ok(buf.take_acknowledgement(ws_now_ms())?)
+                                } catch {
+                                    err => .Err(err)
+                                }
+                                match ack_res {
+                                    .Ok(opt) => ack_due = opt
+                                    .Err(err) => ctrl_err = .Some(err.clone())
+                                }
+                            }
+                            .Err(err) => ctrl_err = .Some(err.clone())
+                        }
+                    }
                 }
-                bsignalr_protocol.InboundMessage.Message {
-                    message: bsignalr_protocol.HubMessage.Sequence { sequence_id }
-                } => {
-                    let _ = try { buf.receive_control(.Sequence, sequence_id.to_u64())? } catch {
-                        err => fail from_protocol_error(err)
-                    }
-                    return
-                }
-                _ => {
-                    should_process = try { buf.should_process(mt)? } catch {
-                        err => fail from_protocol_error(err)
-                    }
-                    ack_due = try { buf.take_acknowledgement(ws_now_ms())? } catch {
-                        err => fail from_protocol_error(err)
-                    }
-                }
+                client.stateful_buffer = .Some(move buf)
             }
+            .None => ()
+        }
+        if ctrl_err is .Some(err) {
+            fail from_protocol_error(err)
+        }
+        if consumed_control {
+            return
         }
     }
     if should_process {
@@ -985,6 +1055,31 @@ priv fn abort_active_transport(move transport: ActiveTransport)
     }
 }
 
+priv fn mark_stateful_disconnected(mut client: SignalRClient) fails { Error } {
+    if !client.stateful_enabled {
+        return
+    }
+    let disc_err: Option<bsignalr_protocol.ProtocolError> = .None
+    match std.mem.replace(mut client.stateful_buffer, .None) {
+        .Some(buf) => {
+            let res: Result<(), bsignalr_protocol.ProtocolError> = try {
+                buf.disconnected()?
+                .Ok(())
+            } catch {
+                err => .Err(err)
+            }
+            client.stateful_buffer = .Some(move buf)
+            if res is .Err(err) {
+                disc_err = .Some(err.clone())
+            }
+        }
+        .None => ()
+    }
+    if disc_err is .Some(err) {
+        fail from_protocol_error(err)
+    }
+}
+
 /// Drops the active physical transport without sending a hub `Close` frame (or an RFC 6455
 /// `Close(1000)` frame on WebSockets), keeping `connection_token`, `last_socket_url`, and
 /// `StatefulMessageBuffer` intact so `resume_live()` can reconnect seamlessly on the same
@@ -995,13 +1090,7 @@ pub fn SignalRClient.drop_transport(mut client: SignalRClient)
     let old = std.mem.replace(mut client.transport, .None)
     abort_active_transport(move old)
     client.active_kind = .None
-    if client.stateful_enabled {
-        if client.stateful_buffer is .Some(buf) {
-            try { buf.disconnected()? } catch {
-                err => fail from_protocol_error(err)
-            }
-        }
-    }
+    mark_stateful_disconnected(mut client)?
     let _ = client.lifecycle.connection_lost()
 }
 
@@ -1019,11 +1108,7 @@ pub fn SignalRClient.resume_live(mut client: SignalRClient)
         let old = std.mem.replace(mut client.transport, .None)
         provide { NoopClientTransport } { abort_active_transport(move old) }
         client.active_kind = .None
-        if client.stateful_buffer is .Some(buf) {
-            try { buf.disconnected()? } catch {
-                err => fail from_protocol_error(err)
-            }
-        }
+        mark_stateful_disconnected(mut client)?
         client.lifecycle.begin_reconnect()?
     } else {
         let outcome = client.lifecycle.resume()?
@@ -1074,42 +1159,54 @@ pub fn SignalRClient.resume_live(mut client: SignalRClient)
     client.text_records.clear()
     client.binary_records.clear()
     client.pending_frames.clear()
-    if client.stateful_buffer is .Some(buf) {
-        let snap = try { buf.begin_resend()? } catch {
-            err => {
-                let _ = client.lifecycle.fail_attempt(gen)
-                fail from_protocol_error(err)
-            }
-        }
-        let seq_frame = encode_sequence_frame(client.config.protocol, snap.starting_sequence_id)?
-        provide { NoopClientTransport } {
-            try {
-                send_raw_frame(mut client.transport, transport_frame_from_serialized(seq_frame)?)?
-                for i in 0u64..snap.frames.len() {
-                    let tf = transport_frame_from_serialized(snap.frames[i].payload.duplicate())?
-                    send_raw_frame(mut client.transport, tf)?
-                }
+    let resend_err: Option<Error> = .None
+    match std.mem.replace(mut client.stateful_buffer, .None) {
+        .Some(buf) => {
+            let snap_res: Result<bsignalr_protocol.ResendSnapshot, bsignalr_protocol.ProtocolError> = try {
+                .Ok(buf.begin_resend()?)
             } catch {
-                err => {
-                    let _ = try { buf.finish_resend(false)?; true } catch {
-                        bsignalr_protocol.ProtocolError.Canceled { .. } => false
-                        bsignalr_protocol.ProtocolError.Protocol { .. } => false
-                        bsignalr_protocol.ProtocolError.Serialization { .. } => false
-                        bsignalr_protocol.ProtocolError.Handshake { .. } => false
-                        bsignalr_protocol.ProtocolError.Incomplete => false
-                        bsignalr_protocol.ProtocolError.Negotiate { .. } => false
-                        bsignalr_protocol.ProtocolError.Configuration { .. } => false
-                        bsignalr_protocol.ProtocolError.Hub { .. } => false
-                        bsignalr_protocol.ProtocolError.StaleTransport { .. } => false
+                err => .Err(err)
+            }
+            match snap_res {
+                .Err(err) => {
+                    client.stateful_buffer = .Some(move buf)
+                    resend_err = .Some(from_protocol_error(err))
+                }
+                .Ok(snap) => {
+                    let send_res: Result<(), Error> = try {
+                        let seq_frame = encode_sequence_frame(client.config.protocol, snap.starting_sequence_id)?
+                        provide { NoopClientTransport } {
+                            send_raw_frame(mut client.transport, transport_frame_from_serialized(seq_frame)?)?
+                            for i in 0u64..snap.frames.len() {
+                                let tf = transport_frame_from_serialized(snap.frames[i].payload.duplicate())?
+                                send_raw_frame(mut client.transport, tf)?
+                            }
+                        }
+                        .Ok(())
+                    } catch {
+                        err => .Err(err)
                     }
-                    let _ = client.lifecycle.fail_attempt(gen)
-                    fail err
+                    let fin_ok = send_res is .Ok(())
+                    let fin_res: Result<(), bsignalr_protocol.ProtocolError> = try {
+                        buf.finish_resend(fin_ok)?
+                        .Ok(())
+                    } catch {
+                        err => .Err(err)
+                    }
+                    client.stateful_buffer = .Some(move buf)
+                    match (send_res, fin_res) {
+                        (.Err(err), _) => resend_err = .Some(err.duplicate())
+                        (.Ok(()), .Err(perr)) => resend_err = .Some(from_protocol_error(perr))
+                        (.Ok(()), .Ok(())) => ()
+                    }
                 }
             }
         }
-        try { buf.finish_resend(true)? } catch {
-            err => fail from_protocol_error(err)
-        }
+        .None => ()
+    }
+    if resend_err is .Some(err) {
+        let _ = client.lifecycle.fail_attempt(gen)
+        fail err
     }
     if !client.lifecycle.complete(gen) {
         let old = std.mem.replace(mut client.transport, .None)

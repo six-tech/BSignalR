@@ -6,7 +6,7 @@ namespace bsignalr_client
 // - `service ClientHandler` + client-result `Completion` (`MISSING_RESULT_MESSAGE`)
 // - `HubEvent` + `EventStream` (`std.sync.Channel<HubEvent>`) pull API
 // - unary `invoke_json`/`send_raw`, `ServerStream` + `CancelInvocation`, `ClientStreamWriter`
-// - `pause`/`resume`/`disconnect` and stateful `Sequence`/`Ack` control handling.
+// - `pause`/`resume`/`disconnect` and persistent `StatefulMessageBuffer` mutations.
 
 priv struct MockWireState {
     priv neg_responses: Vec<HttpExchangeResponse>
@@ -147,7 +147,6 @@ priv fn ok_neg(body: str) -> HttpExchangeResponse {
 
 test "client preserves handshake trailing bytes, dispatches ClientHandler, and mirrors HubEvent channel" {
     let neg_body = "{\"negotiateVersion\":1,\"connectionId\":\"c-1\",\"connectionToken\":\"tok-1\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\",\"Binary\"]}]}"
-    // Coalesce handshake response + server invocation expecting a client result in one frame!
     let hs_and_inv = "{}\x1e{\"type\":1,\"invocationId\":\"srv-1\",\"target\":\"ask\",\"arguments\":[21]}\x1e"
     let st = std.sync.Shared.new_mutex<MockWireState>(MockWireState {
         neg_responses: [ok_neg(neg_body)]
@@ -172,11 +171,9 @@ test "client preserves handshake trailing bytes, dispatches ClientHandler, and m
         assert client.connection_id() == .Some("c-1")
         assert client.active_transport() == .Some(.WebSockets)
 
-        // Trailing server invocation is processed on first poll without another transport read.
         let count = client.poll_once(50u64) catch { e => { assert e.message == ""; 0u64 } }
         assert count == 1u64
 
-        // First sent frame = handshake JSON; second sent frame = client-result Completion(42).
         assert MockWireCtrl.sent_count() == 2u64
         let hs_sent = MockWireCtrl.sent_frame(0u64)
         assert hs_sent is .Text { text } && text.contains("\"protocol\":\"json\"")
@@ -190,13 +187,11 @@ test "client preserves handshake trailing bytes, dispatches ClientHandler, and m
             _ => assert false
         }
 
-        // Verify EventStream received Connected + Invocation events.
         let e1 = events.try_next()
         assert e1 is .Some(.Connected { connection_id: "c-1" })
         let e2 = events.try_next()
         assert e2 is .Some(.Invocation { target: "ask", .. })
 
-        // Verify missing-result server call emits MISSING_RESULT_MESSAGE.
         MockWireCtrl.push_recv(.Text { text: "{\"type\":1,\"invocationId\":\"srv-2\",\"target\":\"Unknown\",\"arguments\":[]}\x1e" })
         let _ = client.poll_once(50u64) catch { e => { assert e.message == ""; 0u64 } }
         match MockWireCtrl.sent_frame(2u64) {
@@ -299,6 +294,51 @@ test "client pause and resume re-negotiate and advance generation" {
         assert client.generation() > g1
         assert MockWireCtrl.opened_count() == 2u64
         client.disconnect()
+        SignalRClient.close(move client)
+    }
+    st.release_mutex()
+}
+
+test "client persists stateful_buffer across send_raw, Ack, and drop_transport" {
+    let neg_body = "{\"negotiateVersion\":1,\"connectionId\":\"sr-1\",\"connectionToken\":\"sr-tok\",\"useStatefulReconnect\":true,\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\"]}]}"
+    let st = std.sync.Shared.new_mutex<MockWireState>(MockWireState {
+        neg_responses: [ok_neg(neg_body)]
+        neg_calls: 0u64
+        fail_ws_open: false
+        opened_kinds: []
+        sent_frames: []
+        recv_queue: [
+            .Text { text: "{}\x1e" }
+            .Text { text: "{\"type\":8,\"sequenceId\":1}\x1e" }
+        ]
+        closed_count: 0u64
+    })
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    cfg.with_stateful_reconnect(StatefulReconnectConfig.default())
+    let client = provide { std.sys.Random.Live } {
+        SignalRClient.new(cfg) catch { e => { assert e.message == ""; st.release_mutex(); return } }
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, MockWire(st), NoTokenProvider, NoopClientHandler } {
+        client.start() catch { e => { assert e.message == ""; SignalRClient.close(move client); st.release_mutex(); return } }
+        assert client.is_stateful()
+        assert client.stateful_unacked_count() == 0u64
+        let gen0 = client.stateful_transport_generation()
+
+        // Outbound trackable frame must persist in client.stateful_buffer.
+        client.send_raw("Ping1", []) catch { e => { assert e.message == "" } }
+        assert client.stateful_unacked_count() == 1u64
+
+        // Inbound Ack(1) must persistently trim unacked count to 0.
+        let ack_count = client.poll_once(50u64) catch { e => { assert e.message == ""; 0u64 } }
+        assert ack_count == 1u64
+        assert client.stateful_unacked_count() == 0u64
+
+        // drop_transport must persistently bump transport_generation in client.stateful_buffer.
+        client.drop_transport() catch { e => { assert e.message == "" } }
+        assert client.status() is .Disconnected
+        assert client.stateful_transport_generation() > gen0
+
         SignalRClient.close(move client)
     }
     st.release_mutex()
