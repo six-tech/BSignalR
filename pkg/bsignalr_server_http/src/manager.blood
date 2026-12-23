@@ -554,6 +554,11 @@ pub fn HttpConnectionContext.user(c: HttpConnectionContext) -> Option<bsignalr_s
     })
 }
 
+/// Returns the monotonic principal refresh generation counter for this connection.
+pub fn HttpConnectionContext.user_version(c: HttpConnectionContext) -> u64 {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> u64 { st.user_version })
+}
+
 pub fn HttpConnectionContext.set_user(c: HttpConnectionContext, user: Option<bsignalr_server.ClaimsPrincipal>) {
     std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| {
         st.user = clone_opt_principal(user)
@@ -1209,6 +1214,25 @@ pub fn HttpConnectionContext.register_active_poll(c: HttpConnectionContext) -> u
         st.poll_cancelled = false
         st.poll_gen
     })
+}
+
+/// Attaches a cancel sink woken when the active poll is superseded or the connection is disposed.
+pub fn HttpConnectionContext.attach_poll_cancel_sink(
+    c: HttpConnectionContext,
+    move sink: std.sync.Sink<()>,
+) {
+    let slot_sink: Option<std.sync.Sink<()>> = .Some(move sink)
+    std.sync.Shared.with_mutex<HttpConnectionState, ()>(c.inner, |mut st: HttpConnectionState| {
+        if move std.mem.replace(mut slot_sink, .None) is .Some(new_s) {
+            let prev = std.mem.replace(mut st.poll_cancel_sink, .Some(move new_s))
+            if move prev is .Some(old_s) {
+                let _ = old_s.try_send(())
+                old_s.close()
+                old_s.release()
+            }
+        }
+    })
+    if move slot_sink is .Some(s) { s.close(); s.release() }
 }
 
 /// Checks whether `poll_gen` has been superseded by a newer poll or disposal.

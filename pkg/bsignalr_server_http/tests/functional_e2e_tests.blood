@@ -1097,3 +1097,373 @@ test "transport_kind_and_format_helpers_cover_all_variants" {
     assert supported_transfer_formats(.LongPolling) == [.Text, .Binary]
     assert compute_websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
 }
+
+// ── E2E Stop-Gate Regression Tests ─────────────────────────────────────────
+
+priv fn reg_custom_upper(frame: bsignalr_server.RawFrame) -> Vec<bsignalr_server.RawFrame> {
+    match frame {
+        .Text { text } => [.Text { text: "custom:$text" }]
+        .Binary { bytes } => [.Binary { bytes: bsignalr_server.copy_bytes(bytes.view_of()) }]
+    }
+}
+
+priv fn reg_role_method(
+    mut ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    match ctx.context.user().find_first("role") {
+        .Some(c) => .Ok(.Some(.from_str(c.value)))
+        .None => .Ok(.Some(.from_str("none")))
+    }
+}
+
+priv fn reg_sum_upload_method(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let total: i64 = 0i64
+    for i in 0..streams.len() {
+        let rx = streams[i]
+        loop {
+            match rx.try_recv() {
+                .Some(.Item { payload: .Json { raw } }) => {
+                    let parsed_opt: Option<i64> = try std.num.parse_i64(raw.trim())
+                    if parsed_opt is .Some(v) { total += v }
+                }
+                .Some(.Item { payload: .MessagePack { .. } }) => ()
+                .Some(.Error { .. }) => ()
+                .None => break
+            }
+        }
+    }
+    .Ok(.Some(.from_i64(total)))
+}
+
+priv fn reg_auth_hook(req: DispatchRequest) -> (Option<bsignalr_server.ClaimsPrincipal>, bool) {
+    match req.header("authorization") {
+        .Some(auth) if auth == "Bearer alice-v1" => {
+            let p = bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [
+                bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "alice")
+                bsignalr_server.Claim.new("role", "reader")
+            ])
+            (.Some(p), true)
+        }
+        .Some(auth) if auth == "Bearer alice-v2" => {
+            let p = bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [
+                bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "alice")
+                bsignalr_server.Claim.new("role", "writer")
+            ])
+            (.Some(p), true)
+        }
+        _ => (.None, false)
+    }
+}
+
+priv fn reg_build_hub() -> bsignalr_server.HubDescriptor fails { bsignalr_server.ServerError } {
+    let b = bsignalr_server.HubBuilder.with_sip_key("RegHub", e2e_sip_key())
+    b.method("Echo", e2e_echo_hub_method)?
+    b.method("Role", reg_role_method)?
+    b.descriptor(bsignalr_server.HubMethodDescriptor.unary("SumUpload", [], reg_sum_upload_method).with_upload_streams(1))?
+    b.build()
+}
+
+test "live_frame_handler_constructors_and_custom_handler" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+        let options = HttpConnectionDispatcherOptions.new()
+        let cfg = SignalRServerConfig.new("/custom", options)
+        let custom_handler = LiveFrameHandler.custom(CustomFrameHandlerFn { handle: reg_custom_upper })
+        let (srv, handle) = BoundSignalRServer.bind(cfg, move custom_handler, move mgr)?
+        let port = srv.port()
+        let h_cli = srv.handle()
+        handle.release()
+        defer h_cli.release()
+
+        let (ok_srv, cli_err) = scope {
+            let t_cli = fork {
+                defer h_cli.shutdown()
+                let err_opt: Option<str> = try {
+                    let (ws, head, tr) = e2e_ws_handshake(port, "/custom", "")?
+                    defer std.sys.Net.close_quiet(move ws)
+                    assert head.contains("101")
+                    e2e_ws_send_client_text(ws, "ping")?
+                    let reply = e2e_ws_read_text(ws, mut tr)?
+                    if reply != "custom:ping" {
+                        .Some("unexpected reply: $reply")
+                    } else {
+                        e2e_ws_send_client_close(ws)?
+                        .None
+                    }
+                } catch {
+                    std.sys.IoError { kind, path } => .Some("io error: $kind $path")
+                    std.Malformed { .. } => .Some("malformed utf-8")
+                }
+                err_opt
+            }
+            let srv_opt: Option<()> = try srv.run()
+            let cli_res: Option<str> = match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v
+                .Err { .. } => .Some("client task failed")
+            }
+            (srv_opt.is_some(), cli_res)
+        }
+        assert ok_srv
+        assert cli_err.is_none()
+
+        let hub_desc = reg_build_hub()?
+        let hub_host = LiveHubHost.with_sip_key(move hub_desc, bsignalr_server.HubOptions.new(), bsignalr_server.ServiceProvider.new(), e2e_sip_key())
+        let hub_handler = LiveFrameHandler.hub(move hub_host)
+        hub_handler.release()
+    }
+}
+
+test "live_post_refresh_updates_live_hub_host_principal" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let desc = reg_build_hub()?
+        let options = HttpConnectionDispatcherOptions.new()
+        options.enable_authentication_refresh = true
+        let cfg = SignalRServerConfig.new("/hub", options)
+        cfg.auth_hook = .Some(RequestAuthHook { extract: reg_auth_hook })
+        let (srv, handle) = BoundSignalRServer.bind_hub_with_config(
+            cfg,
+            move desc,
+            bsignalr_server.HubOptions.new(),
+            bsignalr_server.ServiceProvider.new(),
+        )?
+        let port = srv.port()
+        let h_cli = srv.handle()
+        handle.release()
+        defer h_cli.release()
+
+        let (ok_srv, cli_err) = scope {
+            let t_cli = fork {
+                defer h_cli.shutdown()
+                let err_opt: Option<str> = try {
+                    let neg_raw = e2e_http_raw(port, "POST /hub/negotiate?negotiateVersion=1 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: Bearer alice-v1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    let neg_bytes: [u8] = e2e_extract_body(neg_raw)
+                    match (try bsignalr_protocol.parse_negotiate_response(neg_bytes)) {
+                        .Err(pe) => .Some(bsignalr_protocol.protocol_error_message(pe))
+                        .Ok(.V1 { response }) => {
+                            let tok = response.connection_token
+                            let (ws, h1, tr) = e2e_ws_handshake(port, "/hub?id=$tok", "Authorization: Bearer alice-v1\r\n")?
+                            defer std.sys.Net.close_quiet(move ws)
+                            assert h1.contains("101")
+                            e2e_ws_send_client_text(ws, "{\"protocol\":\"json\",\"version\":1}\x1e")?
+                            let hs = e2e_ws_read_text(ws, mut tr)?
+                            assert hs == "{}\x1e"
+
+                            e2e_ws_send_client_text(ws, "{\"type\":1,\"invocationId\":\"1\",\"target\":\"Role\",\"arguments\":[]}\x1e")?
+                            let r1 = e2e_ws_read_text(ws, mut tr)?
+                            if !r1.contains("reader") {
+                                .Some("expected reader before refresh, got $r1")
+                            } else {
+                                let ref_resp = e2e_http_raw(port, "POST /hub/refresh HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: Bearer alice-v2\r\nX-SignalR-Connection-Token: $tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                                assert ref_resp.contains("200 OK")
+
+                                e2e_ws_send_client_text(ws, "{\"type\":1,\"invocationId\":\"2\",\"target\":\"Role\",\"arguments\":[]}\x1e")?
+                                let r2 = e2e_ws_read_text(ws, mut tr)?
+                                if !r2.contains("writer") {
+                                    .Some("expected writer after refresh, got $r2")
+                                } else {
+                                    e2e_ws_send_client_close(ws)?
+                                    .None
+                                }
+                            }
+                        }
+                        .Ok(_) => .Some("expected V1 negotiate response")
+                    }
+                } catch {
+                    std.sys.IoError { kind, path } => .Some("io error: $kind $path")
+                    std.Malformed { .. } => .Some("malformed utf-8")
+                }
+                err_opt
+            }
+            let srv_opt: Option<()> = try srv.run()
+            let cli_res: Option<str> = match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v
+                .Err { .. } => .Some("client task failed")
+            }
+            (srv_opt.is_some(), cli_res)
+        }
+        assert ok_srv
+        assert cli_err.is_none()
+    }
+}
+
+test "live_stateful_reconnect_emits_sequence_and_replays_unacked_frames" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let desc = reg_build_hub()?
+        let options = HttpConnectionDispatcherOptions.new()
+        options.allow_stateful_reconnects = true
+        let cfg = SignalRServerConfig.new("/hub", options)
+        let (srv, handle) = BoundSignalRServer.bind_hub_with_config(
+            cfg,
+            move desc,
+            bsignalr_server.HubOptions.new(),
+            bsignalr_server.ServiceProvider.new(),
+        )?
+        let port = srv.port()
+        let mgr_obs = srv.manager()
+        defer mgr_obs.release()
+        let h_cli = srv.handle()
+        handle.release()
+        defer h_cli.release()
+
+        let (ok_srv, cli_err) = scope {
+            let t_cli = fork {
+                defer h_cli.shutdown()
+                let err_opt: Option<str> = try {
+                    let neg_raw = e2e_http_raw(port, "POST /hub/negotiate?negotiateVersion=1&useStatefulReconnect=true HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    let neg_bytes: [u8] = e2e_extract_body(neg_raw)
+                    match (try bsignalr_protocol.parse_negotiate_response(neg_bytes)) {
+                        .Err(pe) => .Some(bsignalr_protocol.protocol_error_message(pe))
+                        .Ok(.V1 { response }) => {
+                            assert response.use_stateful_reconnect
+                            let tok = response.connection_token
+                            let (ws1, h1, tr1) = e2e_ws_handshake(port, "/hub?id=$tok", "")?
+                            let ws1_err: Option<str> = try {
+                                assert h1.contains("101")
+                                e2e_ws_send_client_text(ws1, "{\"protocol\":\"json\",\"version\":1}\x1e")?
+                                let hs = e2e_ws_read_text(ws1, mut tr1)?
+                                assert hs == "{}\x1e"
+                                e2e_ws_send_client_text(ws1, "{\"type\":1,\"invocationId\":\"1\",\"target\":\"Echo\",\"arguments\":[\"before\"]}\x1e")?
+                                let r1 = e2e_ws_read_text(ws1, mut tr1)?
+                                if !r1.contains("before") {
+                                    .Some("expected echo before, got $r1")
+                                } else {
+                                    .None
+                                }
+                            } catch {
+                                std.sys.IoError { kind, path } => .Some("ws1 io error: $kind $path")
+                                std.Malformed { .. } => .Some("ws1 malformed utf-8")
+                            }
+                            std.sys.Net.close_quiet(move ws1)
+                            assert ws1_err.is_none()
+
+                            let deadline = std.sys.Clock.now() + 1_000_000_000u64
+                            while std.sys.Clock.now() < deadline {
+                                if move mgr_obs.try_get_connection(tok) is .Some(c) {
+                                    let st = c.status()
+                                    c.release()
+                                    if st == .Inactive { break }
+                                }
+                            }
+
+                            let (ws2, h2, tr2) = e2e_ws_handshake(port, "/hub?id=$tok", "")?
+                            defer std.sys.Net.close_quiet(move ws2)
+                            assert h2.contains("101")
+                            let seq_frame = e2e_ws_read_text(ws2, mut tr2)?
+                            let replayed = e2e_ws_read_text(ws2, mut tr2)?
+                            if !seq_frame.contains("\"type\":9") {
+                                .Some("expected Sequence frame on WS2, got $seq_frame")
+                            } else if !replayed.contains("before") {
+                                .Some("expected unacked replay frame on WS2, got $replayed")
+                            } else {
+                                e2e_ws_send_client_text(ws2, "{\"type\":9,\"sequenceId\":1}\x1e")?
+                                e2e_ws_send_client_text(ws2, "{\"type\":8,\"sequenceId\":1}\x1e")?
+                                e2e_ws_send_client_close(ws2)?
+                                .None
+                            }
+                        }
+                        .Ok(_) => .Some("expected V1 negotiate response")
+                    }
+                } catch {
+                    std.sys.IoError { kind, path } => .Some("io error: $kind $path")
+                    std.Malformed { .. } => .Some("malformed utf-8")
+                }
+                err_opt
+            }
+            let srv_opt: Option<()> = try srv.run()
+            let cli_res: Option<str> = match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v
+                .Err { .. } => .Some("client task failed")
+            }
+            (srv_opt.is_some(), cli_res)
+        }
+        assert ok_srv
+        assert cli_err.is_none()
+    }
+}
+
+test "live_hub_host_start_invoke_connection_and_take_result" {
+    let desc = reg_build_hub()?
+    let host = LiveHubHost.with_sip_key(move desc, bsignalr_server.HubOptions.new(), bsignalr_server.ServiceProvider.new(), e2e_sip_key())
+    defer host.release()
+    let feats = bsignalr_server.FeatureCollection.with_sip_key(e2e_sip_key())
+    host.ensure_connected("c-inv", bsignalr_server.ClaimsPrincipal.anonymous(), feats, 100i64)
+    let (_, _) = host.step_frame("c-inv", .text("{\"protocol\":\"json\",\"version\":1}\x1e"), 101i64)
+    let inv_id = host.start_invoke_connection("c-inv", "GetAnswer", [.from_str("q")], bsignalr_server.CancellationToken.none())?
+    let out = host.drain_outbound("c-inv")
+    assert out.len() == 1u64
+    let wire_text = match out[0] { .Text { text } => text, .Binary { .. } => "" }
+    assert wire_text.contains(inv_id)
+    assert wire_text.contains("GetAnswer")
+
+    let (_, _) = host.step_frame("c-inv", .text("{\"type\":3,\"invocationId\":\"$inv_id\",\"result\":\"pong\"}\x1e"), 102i64)
+    let res = host.take_invocation_result(inv_id)
+    assert res is .Some(.Ok(bsignalr_protocol.Payload.Json { raw: "\"pong\"" }))
+}
+
+test "live_hub_host_upload_stream_waits_for_completion" {
+    let desc = reg_build_hub()?
+    let host = LiveHubHost.with_sip_key(move desc, bsignalr_server.HubOptions.new(), bsignalr_server.ServiceProvider.new(), e2e_sip_key())
+    defer host.release()
+    let feats = bsignalr_server.FeatureCollection.with_sip_key(e2e_sip_key())
+    host.ensure_connected("c-up", bsignalr_server.ClaimsPrincipal.anonymous(), feats, 100i64)
+    let (_, _) = host.step_frame("c-up", .text("{\"protocol\":\"json\",\"version\":1}\x1e"), 101i64)
+    let (e0, _) = host.step_frame("c-up", .text("{\"type\":1,\"invocationId\":\"1\",\"target\":\"SumUpload\",\"arguments\":[],\"streamIds\":[\"s1\"]}\x1e"), 102i64)
+    assert e0.is_empty()
+    let (e1, _) = host.step_frame("c-up", .text("{\"type\":2,\"invocationId\":\"s1\",\"item\":10}\x1e"), 103i64)
+    assert e1.is_empty()
+    let (e2, _) = host.step_frame("c-up", .text("{\"type\":2,\"invocationId\":\"s1\",\"item\":32}\x1e"), 104i64)
+    assert e2.is_empty()
+    let (e3, _) = host.step_frame("c-up", .text("{\"type\":3,\"invocationId\":\"s1\"}\x1e"), 105i64)
+    assert e3.len() == 1u64
+    let (_, rf) = e3[0]
+    let body = match rf { .Text { text } => text, .Binary { .. } => "" }
+    assert body.contains("42")
+}
+
+test "long_polling_delete_cancels_active_poll_with_204_and_returns_202" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Poll.Live, std.sys.Random.Live } {
+        let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+        let disp = HttpConnectionDispatcher.new(move mgr)
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let (_, tok) = e2e_negotiate_v1(disp, "/hub", options, .None)?
+        let m = disp.manager()
+        defer m.release()
+        let .Some(conn) = m.try_get_connection(tok) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer conn.release()
+        conn.set_transport_type(.LongPolling)
+        let data_ch = std.sync.Channel.new<bsignalr_server.RawFrame>(4u64)
+        let cancel_ch = std.sync.Channel.new<()>(4u64)
+        conn.attach_poll_cancel_sink(cancel_ch.sink())
+        let lp_opts = LongPollingOptions { poll_timeout_ms: 2_000u64 }
+        let lp = LongPollingTransport.new(lp_opts)
+        let del_req = DispatchRequest.new("DELETE", "/hub", "/hub")
+        del_req.query.insert("id", tok.clone())
+
+        let poll_status: u16 = scope {
+            let t_poll = fork {
+                let d_rx = data_ch.with_receiver(|r: std.sync.Receiver<bsignalr_server.RawFrame>| -> std.sync.Receiver<bsignalr_server.RawFrame> { r.share() })
+                let c_rx = cancel_ch.with_receiver(|r: std.sync.Receiver<()>| -> std.sync.Receiver<()> { r.share() })
+                lp.poll_raw_frames(move d_rx, move c_rx).status
+            }
+            let del_resp = disp.process_delete(del_req)
+            assert del_resp.status == 202u16
+            match std.tasks.Task.join<u16, std.tasks.NoError>(move t_poll) {
+                .Ok(st) => st
+                .Err { .. } => 0u16
+            }
+        }
+        data_ch.close()
+        data_ch.release()
+        cancel_ch.close()
+        cancel_ch.release()
+        assert poll_status == 204u16
+        match move m.try_get_connection(tok) { .Some(c) => { c.release(); assert false }, .None => () }
+    }
+}

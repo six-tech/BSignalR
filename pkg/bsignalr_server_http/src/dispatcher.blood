@@ -187,6 +187,14 @@ pub fn PreparedConnection.release(move p: PreparedConnection) {
     }
 }
 
+priv struct PendingLiveUpload {
+    priv invocation_id: Option<str>
+    priv target: str
+    priv arguments: Vec<bsignalr_protocol.Payload>
+    priv headers: Map<str, str>
+    priv stream_ids: Vec<str>
+}
+
 priv struct LiveHubSession {
     priv conn_id: str
     priv machine: bsignalr_server.ConnectionMachine
@@ -194,6 +202,210 @@ priv struct LiveHubSession {
     priv lifetime_connected: bool
     priv hub_connected: bool
     priv closed: bool
+    priv stateful_enabled: bool
+    priv stateful_buffer_limit: u64
+    priv msg_buf: Option<bsignalr_protocol.StatefulMessageBuffer>
+    priv awaiting_sequence: bool
+    priv pending_uploads: Vec<PendingLiveUpload>
+    priv upload_items: std.SecureMap<str, Vec<bsignalr_protocol.Payload>>
+    priv upload_errors: std.SecureMap<str, Option<str>>
+    priv upload_done: std.SecureMap<str, bool>
+}
+
+priv fn clone_payload_vec(xs: [bsignalr_protocol.Payload]) -> Vec<bsignalr_protocol.Payload> {
+    let out: Vec<bsignalr_protocol.Payload> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i].duplicate())
+    }
+    out
+}
+
+priv fn message_type_from_u8(v: u8) -> Option<bsignalr_protocol.MessageType> {
+    match v {
+        1u8 => .Some(.Invocation)
+        2u8 => .Some(.StreamItem)
+        3u8 => .Some(.Completion)
+        4u8 => .Some(.StreamInvocation)
+        5u8 => .Some(.CancelInvocation)
+        6u8 => .Some(.Ping)
+        7u8 => .Some(.Close)
+        8u8 => .Some(.Ack)
+        9u8 => .Some(.Sequence)
+        _ => .None
+    }
+}
+
+priv fn extract_hub_message_type(frame: bsignalr_server.RawFrame) -> Option<bsignalr_protocol.MessageType> {
+    match frame {
+        .Text { text } => {
+            let trimmed = text.trim()
+            let end: u64 = trimmed.len()
+            while end > 0u64 && trimmed.byte(end - 1u64) == 0x1Eu8 {
+                end -= 1u64
+            }
+            if end == 0u64 {
+                return .None
+            }
+            let slice: [u8] = trimmed[0u64..end]
+            let type_val: u64 = try {
+                let c = std.json.Cursor.new(slice)
+                let f = c.field("type")?
+                f.as_u64()?
+            } catch {
+                std.json.Bad { .. } => return .None
+            }
+            if type_val >= 1u64 && type_val <= 9u64 {
+                message_type_from_u8(type_val.to_u8())
+            } else {
+                .None
+            }
+        }
+        .Binary { bytes } => {
+            let bv = bytes.view_of()
+            let idx: u64 = 0u64
+            let shift: u64 = 0u64
+            let got_len = false
+            while idx < bv.len() && shift <= 28u64 {
+                let b = bv[idx]
+                idx += 1u64
+                if (b & 0x80u8) == 0u8 {
+                    got_len = true
+                    break
+                }
+                shift += 7u64
+            }
+            if !got_len || idx >= bv.len() {
+                return .None
+            }
+            let hdr = bv[idx]
+            let first_elem_idx: u64 = if hdr >= 0x91u8 && hdr <= 0x9fu8 {
+                idx + 1u64
+            } else if hdr == 0xdcu8 {
+                idx + 3u64
+            } else if hdr == 0xddu8 {
+                idx + 5u64
+            } else {
+                return .None
+            }
+            if first_elem_idx >= bv.len() {
+                return .None
+            }
+            let tag = bv[first_elem_idx]
+            if tag >= 1u8 && tag <= 9u8 {
+                message_type_from_u8(tag)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn track_raw_frame_in_session(mut sess: LiveHubSession, frame: bsignalr_server.RawFrame) {
+    let .Some(mt) = extract_hub_message_type(frame) else {
+        return
+    }
+    if !bsignalr_protocol.is_trackable(mt) {
+        return
+    }
+    let .Some(buf) = std.mem.replace(mut sess.msg_buf, .None) else {
+        return
+    }
+    let sf: bsignalr_protocol.SerializedFrame = match frame {
+        .Text { .. } => .Text { bytes: frame.to_bytes() }
+        .Binary { .. } => .Binary { bytes: frame.to_bytes() }
+    }
+    if (try buf.track(mt, sf)) is .Err(_) { () }
+    sess.msg_buf = .Some(move buf)
+}
+
+priv fn track_raw_frame_for_conn(mut st: LiveHubState, conn_id: str, frame: bsignalr_server.RawFrame) {
+    let .Some(idx) = st.index.get_cloned_str(conn_id) else {
+        return
+    }
+    let .Some(sess) = std.mem.replace(mut st.sessions[idx], .None) else {
+        return
+    }
+    track_raw_frame_in_session(mut sess, frame)
+    let _ = std.mem.replace(mut st.sessions[idx], .Some(sess))
+}
+
+priv fn session_should_process_inbound(
+    mut sess: LiveHubSession,
+    mt: bsignalr_protocol.MessageType,
+) -> bool {
+    let .Some(buf) = std.mem.replace(mut sess.msg_buf, .None) else {
+        return true
+    }
+    let allow = match (try buf.should_process(mt)) {
+        .Ok(b) => b
+        .Err(_) => true
+    }
+    sess.msg_buf = .Some(move buf)
+    allow
+}
+
+priv fn session_has_all_uploads_done(sess: LiveHubSession, stream_ids: [str]) -> bool {
+    for i in 0..stream_ids.len() {
+        match sess.upload_done.get_cloned_str(stream_ids[i]) {
+            .Some(done) => if !done { return false }
+            .None => return false
+        }
+    }
+    true
+}
+
+priv fn flush_ready_live_uploads(
+    mut sess: LiveHubSession,
+    mut disp: bsignalr_server.DefaultHubDispatcher,
+    ids: [str],
+    mut out: Vec<(str, bsignalr_server.RawFrame)>,
+) needs { bsignalr_server.AuthorizationPolicyProvider, bsignalr_server.HubAuthorizationService } {
+    let pending = std.mem.replace(mut sess.pending_uploads, [])
+    let still_pending: Vec<PendingLiveUpload> = []
+    for up in move pending {
+        if !session_has_all_uploads_done(sess, up.stream_ids.view_of()) {
+            still_pending.push(move up)
+            continue
+        }
+        let inv_action: bsignalr_server.ServerAction = .InvokeHub {
+            invocation_id: match up.invocation_id { .Some(s) => .Some(s.clone()), .None => .None }
+            target: up.target.clone()
+            arguments: clone_payload_vec(up.arguments.view_of())
+            headers: bsignalr_server.clone_str_map(up.headers)
+            stream_ids: bsignalr_server.clone_str_vec(up.stream_ids.view_of())
+        }
+        if (try disp.dispatch_action(sess.hub_conn.duplicate(), inv_action)) is .Err(_) { () }
+        for s_i in 0..up.stream_ids.len() {
+            let sid = up.stream_ids[s_i]
+            let items: Vec<bsignalr_protocol.Payload> = match sess.upload_items.remove(sid) {
+                .Some(xs) => xs
+                .None => []
+            }
+            for k in 0..items.len() {
+                let push_act: bsignalr_server.ServerAction = .PushClientStreamItem {
+                    stream_id: sid.clone()
+                    item: items[k].duplicate()
+                }
+                if (try disp.dispatch_action(sess.hub_conn.duplicate(), push_act)) is .Err(_) { () }
+            }
+            let err_opt: Option<str> = match sess.upload_errors.remove(sid) {
+                .Some(e) => e
+                .None => .None
+            }
+            let _ = sess.upload_done.remove(sid)
+            let comp_act: bsignalr_server.ServerAction = .CompleteClientStream {
+                stream_id: sid.clone()
+                error: err_opt
+            }
+            if (try disp.dispatch_action(sess.hub_conn.duplicate(), comp_act)) is .Err(_) { () }
+        }
+        let emitted = drain_all_lm_outbound(mut disp.lifetime_manager, ids)
+        for k in 0..emitted.len() {
+            let (ecid, ef) = emitted[k]
+            out.push((ecid.clone(), ef.duplicate()))
+        }
+    }
+    sess.pending_uploads = move still_pending
 }
 
 priv struct LiveHubState {
@@ -354,6 +566,17 @@ pub fn LiveHubHost.ensure_connected(
             st.options.duplicate(),
             st.sip_key,
         )
+        let (sr_enabled, sr_limit): (bool, u64) = match features.stateful_reconnect {
+            .Some(sr) if sr.enabled => {
+                let lim = if sr.buffer_size > 0u64 {
+                    sr.buffer_size
+                } else {
+                    st.options.stateful_reconnect_buffer_size
+                }
+                (true, lim)
+            }
+            _ => (false, 0u64)
+        }
         let sess = LiveHubSession {
             conn_id: conn_id.clone()
             machine
@@ -361,6 +584,14 @@ pub fn LiveHubHost.ensure_connected(
             lifetime_connected: false
             hub_connected: false
             closed: false
+            stateful_enabled: sr_enabled
+            stateful_buffer_limit: sr_limit
+            msg_buf: .None
+            awaiting_sequence: false
+            pending_uploads: []
+            upload_items: std.SecureMap.with_key(st.sip_key)
+            upload_errors: std.SecureMap.with_key(st.sip_key)
+            upload_done: std.SecureMap.with_key(st.sip_key)
         }
         let idx: u64 = if !st.free_slots.is_empty() {
             match (try st.free_slots.pop()) {
@@ -418,6 +649,11 @@ pub fn LiveHubHost.step_frame(
         if snap.protocol is .Some(kind) {
             sess.hub_conn.set_protocol(kind)
         }
+        if sess.stateful_enabled && sess.msg_buf.is_none() {
+            if (try bsignalr_protocol.StatefulMessageBuffer.new(sess.stateful_buffer_limit)) is .Ok(nb) {
+                sess.msg_buf = .Some(move nb)
+            }
+        }
     }
 
     provide {
@@ -431,6 +667,110 @@ pub fn LiveHubHost.step_frame(
             match actions[j] {
                 .SendFrame { frame: out_frame } => {
                     out.push((conn_id.clone(), out_frame.duplicate()))
+                }
+                .AckReceived { sequence_id } => {
+                    if move std.mem.replace(mut sess.msg_buf, .None) is .Some(buf) {
+                        if (try buf.acknowledge(sequence_id)) is .Err(_) { () }
+                        sess.msg_buf = .Some(move buf)
+                    }
+                }
+                .SequenceReceived { sequence_id } => {
+                    if move std.mem.replace(mut sess.msg_buf, .None) is .Some(buf) {
+                        if !sess.awaiting_sequence {
+                            if (try buf.disconnected()) is .Err(_) { () }
+                        }
+                        if (try buf.reset_incoming_sequence(sequence_id)) is .Ok(()) {
+                            sess.awaiting_sequence = false
+                        }
+                        sess.msg_buf = .Some(move buf)
+                    }
+                }
+                .InvokeHub { invocation_id, target, arguments, headers, stream_ids } => {
+                    if !session_should_process_inbound(mut sess, .Invocation) {
+                        continue
+                    }
+                    if !stream_ids.is_empty() {
+                        for si in 0..stream_ids.len() {
+                            let sid = stream_ids[si].clone()
+                            sess.upload_items.insert(sid.clone(), [])
+                            sess.upload_errors.insert(sid.clone(), .None)
+                            sess.upload_done.insert(sid, false)
+                        }
+                        sess.pending_uploads.push(PendingLiveUpload {
+                            invocation_id: match invocation_id { .Some(s) => .Some(s.clone()), .None => .None }
+                            target: target.clone()
+                            arguments: clone_payload_vec(arguments.view_of())
+                            headers: bsignalr_server.clone_str_map(headers)
+                            stream_ids: bsignalr_server.clone_str_vec(stream_ids.view_of())
+                        })
+                        continue
+                    }
+                    if (try disp.dispatch_action(sess.hub_conn.duplicate(), actions[j])) is .Err(_) { () }
+                    let emitted = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+                    for k in 0..emitted.len() {
+                        let (ecid, ef) = emitted[k]
+                        out.push((ecid.clone(), ef.duplicate()))
+                    }
+                }
+                .PushClientStreamItem { stream_id, item } => {
+                    if !session_should_process_inbound(mut sess, .StreamItem) {
+                        continue
+                    }
+                    if sess.upload_done.contains_str(stream_id.clone()) {
+                        let cur: Vec<bsignalr_protocol.Payload> = match sess.upload_items.remove(stream_id) {
+                            .Some(xs) => xs
+                            .None => []
+                        }
+                        cur.push(item.duplicate())
+                        sess.upload_items.insert(stream_id.clone(), cur)
+                        continue
+                    }
+                    if (try disp.dispatch_action(sess.hub_conn.duplicate(), actions[j])) is .Err(_) { () }
+                    let emitted = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+                    for k in 0..emitted.len() {
+                        let (ecid, ef) = emitted[k]
+                        out.push((ecid.clone(), ef.duplicate()))
+                    }
+                }
+                .CompleteClientStream { stream_id, error } => {
+                    if !session_should_process_inbound(mut sess, .Completion) {
+                        continue
+                    }
+                    if sess.upload_done.contains_str(stream_id.clone()) {
+                        let err_cp: Option<str> = match error { .Some(s) => .Some(s.clone()), .None => .None }
+                        sess.upload_errors.insert(stream_id.clone(), err_cp)
+                        sess.upload_done.insert(stream_id.clone(), true)
+                        flush_ready_live_uploads(mut sess, mut disp, ids.view_of(), mut out)
+                        continue
+                    }
+                    if (try disp.dispatch_action(sess.hub_conn.duplicate(), actions[j])) is .Err(_) { () }
+                    let emitted = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+                    for k in 0..emitted.len() {
+                        let (ecid, ef) = emitted[k]
+                        out.push((ecid.clone(), ef.duplicate()))
+                    }
+                }
+                .StartServerStream { .. } => {
+                    if !session_should_process_inbound(mut sess, .StreamInvocation) {
+                        continue
+                    }
+                    if (try disp.dispatch_action(sess.hub_conn.duplicate(), actions[j])) is .Err(_) { () }
+                    let emitted = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+                    for k in 0..emitted.len() {
+                        let (ecid, ef) = emitted[k]
+                        out.push((ecid.clone(), ef.duplicate()))
+                    }
+                }
+                .CancelInvocation { .. } => {
+                    if !session_should_process_inbound(mut sess, .CancelInvocation) {
+                        continue
+                    }
+                    if (try disp.dispatch_action(sess.hub_conn.duplicate(), actions[j])) is .Err(_) { () }
+                    let emitted = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+                    for k in 0..emitted.len() {
+                        let (ecid, ef) = emitted[k]
+                        out.push((ecid.clone(), ef.duplicate()))
+                    }
                 }
                 .CloseConnection { error, send_close_frame, .. } => {
                     if send_close_frame is .Some(cf) {
@@ -488,6 +828,16 @@ pub fn LiveHubHost.step_frame(
             out.push((ecid.clone(), ef.duplicate()))
         }
         sess.hub_connected = false
+    }
+
+    // Track outbound frames directed to `conn_id` in this session's stateful reconnect buffer.
+    if sess.msg_buf.is_some() {
+        for oi in 0..out.len() {
+            let (ocid, oframe) = out[oi]
+            if ocid == conn_id {
+                track_raw_frame_in_session(mut sess, oframe)
+            }
+        }
     }
 
     let slot_sess: Option<LiveHubSession> = .Some(sess)
@@ -633,6 +983,134 @@ pub fn LiveHubHost.refresh_user(
     updated
 }
 
+/// Marks the physical transport for `conn_id` detached before stateful reconnect (idempotent).
+pub fn LiveHubHost.mark_transport_disconnected(h: LiveHubHost, conn_id: str) {
+    std.sync.Shared.with_mutex(h.inner, |mut st: LiveHubState| {
+        let .Some(idx) = st.index.get_cloned_str(conn_id) else {
+            return
+        }
+        let .Some(sess) = std.mem.replace(mut st.sessions[idx], .None) else {
+            return
+        }
+        if !sess.awaiting_sequence {
+            if move std.mem.replace(mut sess.msg_buf, .None) is .Some(buf) {
+                if (try buf.disconnected()) is .Ok(()) {
+                    sess.awaiting_sequence = true
+                }
+                sess.msg_buf = .Some(move buf)
+            }
+        }
+        let _ = std.mem.replace(mut st.sessions[idx], .Some(sess))
+    })
+}
+
+/// Builds `[Sequence(starting_sequence_id), ...unacked_frames]` to send immediately upon
+/// attaching a resumed stateful reconnect transport without re-handshaking.
+pub fn LiveHubHost.prepare_stateful_reconnect(
+    h: LiveHubHost,
+    conn_id: str,
+) -> Vec<bsignalr_server.RawFrame> {
+    std.sync.Shared.with_mutex(h.inner, |mut st: LiveHubState| -> Vec<bsignalr_server.RawFrame> {
+        let out: Vec<bsignalr_server.RawFrame> = []
+        let .Some(idx) = st.index.get_cloned_str(conn_id) else {
+            return out
+        }
+        let .Some(sess) = std.mem.replace(mut st.sessions[idx], .None) else {
+            return out
+        }
+        let kind = sess.hub_conn.protocol ?? .Json
+        let tf = bsignalr_protocol.transfer_format_of(kind)
+        if move std.mem.replace(mut sess.msg_buf, .None) is .Some(buf) {
+            if !sess.awaiting_sequence {
+                if (try buf.disconnected()) is .Ok(()) {
+                    sess.awaiting_sequence = true
+                }
+            }
+            match (try buf.begin_resend()) {
+                .Ok(snap) => {
+                    if (try bsignalr_server.encode_server_hub_message(kind, .Sequence { sequence_id: snap.starting_sequence_id })) is .Ok(seq_bytes) {
+                        if (try bsignalr_server.bytes_to_raw_frame(seq_bytes.view_of(), tf)) is .Ok(rf) {
+                            out.push(rf)
+                        }
+                    }
+                    for fi in 0..snap.frames.len() {
+                        if (try bsignalr_server.bytes_to_raw_frame(snap.frames[fi].payload.bytes_view(), tf)) is .Ok(rf) {
+                            out.push(rf)
+                        }
+                    }
+                    if (try buf.finish_resend(true)) is .Err(_) { () }
+                }
+                .Err(_) => ()
+            }
+            sess.msg_buf = .Some(move buf)
+        }
+        let _ = std.mem.replace(mut st.sessions[idx], .Some(sess))
+        out
+    })
+}
+
+/// Records a trackable outbound frame emitted to `conn_id` (e.g. from a broadcast) inside its
+/// stateful reconnect buffer, if enabled.
+pub fn LiveHubHost.record_outbound_frame(
+    h: LiveHubHost,
+    conn_id: str,
+    frame: bsignalr_server.RawFrame,
+) {
+    let slot_frame: Option<bsignalr_server.RawFrame> = .Some(frame.duplicate())
+    std.sync.Shared.with_mutex(h.inner, |mut st: LiveHubState| {
+        if move std.mem.replace(mut slot_frame, .None) is .Some(rf) {
+            track_raw_frame_for_conn(mut st, conn_id, rf)
+        }
+    })
+}
+
+/// Starts a server-to-client invocation expecting a client return value on `conn_id`.
+/// Queues the encoded `Invocation` frame in `LiveHubHost` (retrieve via `drain_outbound`) and
+/// tracks it in `conn_id`'s stateful reconnect buffer when enabled.
+pub fn LiveHubHost.start_invoke_connection(
+    h: LiveHubHost,
+    conn_id: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+    cancel: bsignalr_server.CancellationToken,
+) -> str fails { bsignalr_server.ServerError } {
+    let method_owned = method.clone()
+    let args_owned: Vec<bsignalr_server.EncodedArg> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        args_owned.push(args[i].duplicate())
+    }
+    let slot_args: Option<Vec<bsignalr_server.EncodedArg>> = .Some(args_owned)
+    let res = std.sync.Shared.with_mutex(h.inner, |mut st: LiveHubState| -> Result<str, bsignalr_server.ServerError> {
+        let a_vec: Vec<bsignalr_server.EncodedArg> = std.mem.replace(mut slot_args, .None) ?? []
+        match (try st.lifetime_manager.start_invoke_connection(conn_id, method_owned, a_vec.view_of(), cancel)) {
+            .Ok(inv_id) => .Ok(inv_id)
+            .Err(err) => .Err(err)
+        }
+    })
+    res?
+}
+
+/// Drains queued outbound frames for `conn_id`, recording trackable frames in its stateful buffer.
+pub fn LiveHubHost.drain_outbound(h: LiveHubHost, conn_id: str) -> Vec<bsignalr_server.RawFrame> {
+    std.sync.Shared.with_mutex(h.inner, |mut st: LiveHubState| -> Vec<bsignalr_server.RawFrame> {
+        let frames = st.lifetime_manager.drain_outbound(conn_id)
+        for i in 0..frames.len() {
+            track_raw_frame_for_conn(mut st, conn_id, frames[i].duplicate())
+        }
+        frames
+    })
+}
+
+/// Retrieves and removes a completed client-result outcome by `invocation_id`.
+pub fn LiveHubHost.take_invocation_result(
+    h: LiveHubHost,
+    invocation_id: str,
+) -> Option<Result<bsignalr_protocol.Payload, bsignalr_server.ServerError>> {
+    std.sync.Shared.with_mutex(h.inner, |mut st: LiveHubState| -> Option<Result<bsignalr_protocol.Payload, bsignalr_server.ServerError>> {
+        st.lifetime_manager.take_invocation_result(invocation_id)
+    })
+}
+
 /// Custom frame handler wrapper for raw `ConnectionHandler` / echo servers.
 @derive(Copy)
 pub struct CustomFrameHandlerFn {
@@ -647,6 +1125,16 @@ pub linear enum LiveFrameHandler {
     Custom { handler: CustomFrameHandlerFn }
     /// Live SignalR Hub session host driven by `bsignalr_server.ConnectionMachine`.
     Hub { host: LiveHubHost }
+}
+
+/// Constructs a `LiveFrameHandler` backed by a custom frame callback.
+pub fn LiveFrameHandler.custom(handler: CustomFrameHandlerFn) -> LiveFrameHandler {
+    .Custom { handler }
+}
+
+/// Constructs a `LiveFrameHandler` backed by a live SignalR hub host.
+pub fn LiveFrameHandler.hub(move host: LiveHubHost) -> LiveFrameHandler {
+    .Hub { host }
 }
 
 /// Mints another owned handle to `h`.
@@ -707,6 +1195,7 @@ pub fn dispatch_live_frame(
                     if (try connection.send_outbound_frame(out_frame)) is .Err(_) { () }
                 } else {
                     // Deliver broadcasts to other connections matching `connection_id`.
+                    host.record_outbound_frame(target_cid, out_frame.duplicate())
                     let all_conns = snapshot_all_connections(manager)
                     for c in move all_conns {
                         if c.connection_id() == target_cid {
@@ -735,7 +1224,13 @@ pub fn ensure_live_app_started(
             .Some(u) => u
             .None => bsignalr_server.ClaimsPrincipal.anonymous()
         }
-        host.ensure_connected(connection.connection_id(), user, connection.features(), now_ms)
+        let feats = connection.features()
+        if connection.is_stateful_reconnect_enabled() && feats.stateful_reconnect.is_none() {
+            feats.stateful_reconnect = .Some(bsignalr_server.StatefulReconnectFeature.new(
+                bsignalr_server.DEFAULT_STATEFUL_RECONNECT_BUFFER_SIZE,
+            ))
+        }
+        host.ensure_connected(connection.connection_id(), user, feats, now_ms)
     }
 }
 

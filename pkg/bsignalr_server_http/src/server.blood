@@ -995,8 +995,26 @@ priv fn handle_stream_request(
     }
 
     if path_str == h.refresh_path {
+        let token_hdr = dreq.header(HEADER_CONNECTION_TOKEN)
         let resp = match (try h.dispatcher.execute_refresh(dreq, h.options, now_ms)) {
             .Ok(rf) => {
+                if rf.status == 200u16 {
+                    if token_hdr is .Some(tok) {
+                        if h.handler is .Hub { host } {
+                            let mgr = h.dispatcher.manager()
+                            if move mgr.try_get_connection(tok) is .Some(conn) {
+                                let cid = conn.connection_id()
+                                let ver = conn.user_version()
+                                let u_opt = conn.user()
+                                conn.release()
+                                if u_opt is .Some(new_user) {
+                                    let _ = host.refresh_user(cid, new_user, ver)
+                                }
+                            }
+                            mgr.release()
+                        }
+                    }
+                }
                 let headers: Map<str, str> = Map.new()
                 if !rf.body.is_empty() {
                     headers.insert("content-type", "application/json")
@@ -1351,6 +1369,28 @@ impl http.StreamHandler for SignalRStreamHandler {
         let cancel_ch = std.sync.Channel.new<()>(4u64)
         let out_sink = out_ch.sink()
         let cancel_sink = cancel_ch.sink()
+        if connection.is_stateful_reconnect_enabled() && poll_gen > 1u64 {
+            if h.handler is .Hub { host } {
+                let cid = connection.connection_id()
+                host.mark_transport_disconnected(cid)
+                let replay_frames = host.prepare_stateful_reconnect(cid)
+                let tf = connection.transfer_format()
+                for ri in 0..replay_frames.len() {
+                    let rf = replay_frames[ri]
+                    let cmd: WsOutboundCmd = match tf {
+                        .Text => match rf {
+                            .Text { text } => .Text { text: text.clone() }
+                            .Binary { bytes } => match (try std.bytes.to_str(bytes.view_of())) {
+                                .Ok(text) => .Text { text }
+                                .Err(_) => .Binary { data: bsignalr_server.copy_bytes(bytes.view_of()) }
+                            }
+                        }
+                        .Binary => .Binary { data: rf.to_bytes() }
+                    }
+                    let _ = out_sink.try_send(cmd)
+                }
+            }
+        }
         connection.attach_ws_channels(move out_sink, move cancel_sink)
         let conn_token = connection.connection_token()
         connection.release()
@@ -1401,6 +1441,9 @@ priv fn drain_ws_events(mut h: SignalRStreamHandler, now_ms: i64) {
                             }
                             if (try mgr.dispose_and_remove(conn, true)) is .Err(_) { () }
                         } else {
+                            if h.handler is .Hub { host } {
+                                host.mark_transport_disconnected(conn.connection_id())
+                            }
                             conn.mark_inactive(now_ms)
                         }
                     }
@@ -1670,6 +1713,18 @@ pub fn BoundSignalRServer.bind_hub(
     let host = LiveHubHost.with_sip_key(move descriptor, hub_options, services, manager.sip_key())
     let cfg = SignalRServerConfig.new(pattern, options.duplicate())
     BoundSignalRServer.bind(cfg, .Hub { host }, move manager)?
+}
+
+/// Convenience constructor binding a live SignalR Hub server with full `SignalRServerConfig`.
+pub fn BoundSignalRServer.bind_hub_with_config(
+    config: SignalRServerConfig,
+    move descriptor: bsignalr_server.HubDescriptor,
+    hub_options: bsignalr_server.HubOptions,
+    move services: bsignalr_server.ServiceProvider,
+) -> (BoundSignalRServer, SignalRServerHandle) needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError, bsignalr_server.ServerError } {
+    let manager = HttpConnectionManager.new(config.connection_options)?
+    let host = LiveHubHost.with_sip_key(move descriptor, hub_options, services, manager.sip_key())
+    BoundSignalRServer.bind(config, .Hub { host }, move manager)?
 }
 
 /// Returns the resolved TCP port of this bound server.
