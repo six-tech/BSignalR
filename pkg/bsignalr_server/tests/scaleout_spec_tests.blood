@@ -1,0 +1,309 @@
+namespace bsignalr_server_tests
+
+priv fn assert_hello_world(mut bp: bsignalr_server.InMemoryBackplane, conn_id: str) {
+    let .Some(frame) = bp.try_read(conn_id) else {
+        assert false
+        return
+    }
+    let inv = bsignalr_server.decode_json_invocation(frame) ?? bsignalr_server.DecodedJsonInvocation {
+        invocation_id: .None
+        target: ""
+        arguments: []
+    }
+    assert inv.target == "Hello"
+    assert inv.arguments.len() == 1
+    let arg: str = inv.arguments[0].decode_json<str>() ?? ""
+    assert arg == "World"
+}
+
+test "scaleout 01 invoke all multiple servers writes to all connections" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let m2 = bp.add_server()
+    let c1 = bsignalr_server.TestClient.with_id("s1-c1")
+    let c2 = bsignalr_server.TestClient.with_id("s2-c2")
+    bp.on_connected(m1, c1.connection)
+    bp.on_connected(m2, c2.connection)
+    bp.send_all(m1, "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    assert_hello_world(mut bp, "s1-c1")
+    assert_hello_world(mut bp, "s2-c2")
+}
+
+test "scaleout 02 invoke all skips disconnected" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let m2 = bp.add_server()
+    let c1 = bsignalr_server.TestClient.with_id("s1-c1")
+    let c2 = bsignalr_server.TestClient.with_id("s2-c2")
+    bp.on_connected(m1, c1.connection)
+    bp.on_connected(m2, c2.connection)
+    bp.on_disconnected(m2, "s2-c2")
+    bp.send_all(m2, "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    assert_hello_world(mut bp, "s1-c1")
+    assert bp.try_read("s2-c2").is_none()
+}
+
+test "scaleout 03 invoke connection across servers" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let m2 = bp.add_server()
+    let c = bsignalr_server.TestClient.with_id("s1-c1")
+    bp.on_connected(m1, c.connection)
+    bp.send_connection(m2, "s1-c1", "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    assert_hello_world(mut bp, "s1-c1")
+}
+
+test "scaleout 04 invoke group across servers" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let m2 = bp.add_server()
+    let c = bsignalr_server.TestClient.with_id("s1-c1")
+    bp.on_connected(m1, c.connection)
+    bp.add_to_group(m1, "s1-c1", "name")
+    bp.send_group(m2, "name", "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    assert_hello_world(mut bp, "s1-c1")
+}
+
+test "scaleout 05 disconnect removes from group" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m = bp.add_server()
+    let c = bsignalr_server.TestClient.with_id("c1")
+    bp.on_connected(m, c.connection)
+    bp.add_to_group(m, "c1", "name")
+    bp.on_disconnected(m, "c1")
+    bp.send_group(m, "name", "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    assert bp.try_read("c1").is_none()
+}
+
+test "scaleout 06 remove group local not in group noop" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m = bp.add_server()
+    let c = bsignalr_server.TestClient.with_id("c1")
+    bp.on_connected(m, c.connection)
+    bp.remove_from_group(m, "c1", "name")
+    assert bp.try_read("c1").is_none()
+}
+
+test "scaleout 07 remove group remote not in group noop" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let m2 = bp.add_server()
+    let c = bsignalr_server.TestClient.with_id("c1")
+    bp.on_connected(m1, c.connection)
+    bp.remove_from_group(m2, "c1", "name")
+    assert bp.try_read("c1").is_none()
+}
+
+test "scaleout 08 add group remote connection" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let m2 = bp.add_server()
+    let c = bsignalr_server.TestClient.with_id("c1")
+    bp.on_connected(m1, c.connection)
+    bp.add_to_group(m2, "c1", "name")
+    bp.send_group(m2, "name", "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    assert_hello_world(mut bp, "c1")
+}
+
+test "scaleout 09 add group local idempotent" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m = bp.add_server()
+    let c = bsignalr_server.TestClient.with_id("c1")
+    bp.on_connected(m, c.connection)
+    bp.add_to_group(m, "c1", "name")
+    bp.add_to_group(m, "c1", "name")
+    bp.send_group(m, "name", "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    assert_hello_world(mut bp, "c1")
+    assert bp.try_read("c1").is_none()
+}
+
+test "scaleout 10 add group remote idempotent" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let m2 = bp.add_server()
+    let c = bsignalr_server.TestClient.with_id("c1")
+    bp.on_connected(m1, c.connection)
+    bp.add_to_group(m1, "c1", "name")
+    bp.add_to_group(m2, "c1", "name")
+    bp.send_group(m2, "name", "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    assert_hello_world(mut bp, "c1")
+    assert bp.try_read("c1").is_none()
+}
+
+test "scaleout 11 remove group remote connection" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let m2 = bp.add_server()
+    let c = bsignalr_server.TestClient.with_id("c1")
+    bp.on_connected(m1, c.connection)
+    bp.add_to_group(m1, "c1", "name")
+    bp.remove_from_group(m2, "c1", "name")
+    assert bp.try_read("c1").is_none()
+    bp.send_group(m2, "name", "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    assert bp.try_read("c1").is_none()
+}
+
+test "scaleout 12 local connection does not publish to backplane" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let c = bsignalr_server.TestClient.with_id("c1")
+    bp.on_connected(m1, c.connection)
+    let before = bp.published_messages()
+    bp.send_connection(m1, "c1", "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    assert_hello_world(mut bp, "c1")
+    assert bp.published_messages() == before
+}
+
+test "scaleout 13 failing remote connection does not throw" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let m2 = bp.add_server()
+    let c = bsignalr_server.TestClient.with_id("c1")
+    bp.on_connected(m1, c.connection)
+    bp.fail_writes_for(m1, "c1", "simulated write failure")
+    bp.send_connection(m2, "c1", "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    assert bp.try_read("c1").is_none()
+}
+
+test "scaleout 14 group one failing second receives" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let m2 = bp.add_server()
+    let c1 = bsignalr_server.TestClient.with_id("c1")
+    let c2 = bsignalr_server.TestClient.with_id("c2")
+    bp.on_connected(m1, c1.connection)
+    bp.on_connected(m1, c2.connection)
+    bp.fail_writes_for(m1, "c1", "simulated write failure")
+    bp.add_to_group(m1, "c1", "name")
+    bp.add_to_group(m1, "c2", "name")
+    bp.send_group(m2, "name", "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    assert_hello_world(mut bp, "c2")
+}
+
+test "scaleout 15 invoke user sends to all connections" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let m2 = bp.add_server()
+    let c1 = bsignalr_server.TestClient.with_id("c1").with_user("userA")
+    let c2 = bsignalr_server.TestClient.with_id("c2").with_user("userA")
+    bp.on_connected(m1, c1.connection)
+    bp.on_connected(m2, c2.connection)
+    bp.send_user(m1, "userA", "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    assert_hello_world(mut bp, "c1")
+    assert_hello_world(mut bp, "c2")
+}
+
+test "scaleout 16 user stays subscribed after one disconnects" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let m2 = bp.add_server()
+    let c1 = bsignalr_server.TestClient.with_id("c1").with_user("userA")
+    let c2 = bsignalr_server.TestClient.with_id("c2").with_user("userA")
+    bp.on_connected(m1, c1.connection)
+    bp.on_connected(m1, c2.connection)
+    bp.on_disconnected(m1, "c1")
+    bp.send_user(m2, "userA", "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    assert bp.try_read("c1").is_none()
+    assert_hello_world(mut bp, "c2")
+}
+
+test "scaleout 17 client return result across servers" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let m2 = bp.add_server()
+    let c = bsignalr_server.TestClient.with_id("c1")
+    bp.on_connected(m1, c.connection)
+    let inv_id = bp.start_invoke_connection(m2, "c1", "Result", [bsignalr_server.EncodedArg.from_str("test")])?
+    let .Some(frame) = bp.try_read("c1") else { assert false; return }
+    let decoded = bsignalr_server.decode_json_invocation(frame)?
+    assert decoded.invocation_id == .Some(inv_id.clone())
+    bp.set_connection_result(m1, "c1", inv_id, .Value { value: bsignalr_server.json_payload<i64>(10) })?
+    let .Some(.Ok(payload)) = bp.take_invocation_result(m2, inv_id) else { assert false; return }
+    assert (payload.decode_json<i64>()?) == 10
+}
+
+test "scaleout 18 client return error across servers" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let m2 = bp.add_server()
+    let c = bsignalr_server.TestClient.with_id("c1")
+    bp.on_connected(m1, c.connection)
+    let inv_id = bp.start_invoke_connection(m2, "c1", "Result", [bsignalr_server.EncodedArg.from_str("test")])?
+    let .Some(frame) = bp.try_read("c1") else { assert false; return }
+    let decoded = bsignalr_server.decode_json_invocation(frame)?
+    assert decoded.invocation_id == .Some(inv_id.clone())
+    bp.set_connection_result(m1, "c1", inv_id, .Error { message: "Error from client" })?
+    let .Some(.Err(.Hub { exception })) = bp.take_invocation_result(m2, inv_id) else { assert false; return }
+    assert exception.message == "Error from client"
+}
+
+test "scaleout 19 connection id not present multi server" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let _ = bp.add_server()
+    let res: Result<str, bsignalr_server.ServerError> = try {
+        let id = bp.start_invoke_connection(m1, "missing-id", "Result", [bsignalr_server.EncodedArg.from_str("test")])?
+        Result.Ok(id)
+    } catch {
+        e => Result.Err(e)
+    }
+    assert res is .Err(.Io { .. } | .ConnectionNotFound { .. } | .ConnectionClosed { .. })
+}
+
+test "scaleout 20 client disconnects on second server" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let m2 = bp.add_server()
+    let c = bsignalr_server.TestClient.with_id("c1")
+    bp.on_connected(m1, c.connection)
+    let inv_id = bp.start_invoke_connection(m2, "c1", "Result", [bsignalr_server.EncodedArg.from_str("test")])?
+    bp.on_disconnected(m1, "c1")
+    assert bp.take_invocation_result(m2, inv_id) is .Some(.Err(.ConnectionClosed { connection_id: "c1" }))
+}
+
+test "scaleout 21 invocations from different servers unique ids" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let m2 = bp.add_server()
+    let c = bsignalr_server.TestClient.with_id("c1")
+    bp.on_connected(m1, c.connection)
+    let id1 = bp.start_invoke_connection(m1, "c1", "Result", [bsignalr_server.EncodedArg.from_str("test")])?
+    let id2 = bp.start_invoke_connection(m2, "c1", "Result", [bsignalr_server.EncodedArg.from_str("test")])?
+    assert id1 != id2
+    bp.set_connection_result(m1, "c1", id1, .Value { value: bsignalr_server.json_payload<i64>(1) })?
+    bp.set_connection_result(m1, "c1", id2, .Value { value: bsignalr_server.json_payload<i64>(2) })?
+    let .Some(.Ok(p1)) = bp.take_invocation_result(m1, id1) else { assert false; return }
+    let .Some(.Ok(p2)) = bp.take_invocation_result(m2, id2) else { assert false; return }
+    assert (p1.decode_json<i64>()?) == 1
+    assert (p2.decode_json<i64>()?) == 2
+}
+
+test "scaleout 22 connection does not exist fails invoke" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let res: Result<str, bsignalr_server.ServerError> = try {
+        let id = bp.start_invoke_connection(m1, "non-existent", "Result", [bsignalr_server.EncodedArg.from_str("test")])?
+        Result.Ok(id)
+    } catch {
+        e => Result.Err(e)
+    }
+    assert res is .Err(.Io { .. } | .ConnectionNotFound { .. } | .ConnectionClosed { .. })
+}
+
+test "scaleout 23 client return wrong type errors" {
+    let bp = bsignalr_server.InMemoryBackplane.new()
+    let m1 = bp.add_server()
+    let m2 = bp.add_server()
+    let c = bsignalr_server.TestClient.with_id("c1")
+    bp.on_connected(m1, c.connection)
+    let inv_id = bp.start_invoke_connection(m2, "c1", "Result", [bsignalr_server.EncodedArg.from_str("test")])?
+    bp.set_connection_result(m1, "c1", inv_id, .Value { value: bsignalr_server.json_payload("not-an-int") })?
+    let .Some(.Ok(payload)) = bp.take_invocation_result(m2, inv_id) else { assert false; return }
+    let dec: Result<i64, bsignalr_protocol.ProtocolError> = try {
+        let n = payload.decode_json<i64>()?
+        Result.Ok(n)
+    } catch {
+        e => Result.Err(e)
+    }
+    assert dec.is_err()
+}

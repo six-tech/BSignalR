@@ -1,0 +1,35 @@
+namespace bsignalr_server_tests
+
+pub fn decode_json_frame(frame: bsignalr_server.RawFrame) -> std.json.Value {
+    let text = frame.as_text() ?? ""
+    let trimmed = if text.ends_with("\u{001e}") { text[0..text.len() - 1].clone() } else { text }
+    std.json.Value.parse(trimmed) ?? .Null
+}
+
+pub fn json_field_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => x.as_str()
+        .None => .None
+    }
+}
+
+pub fn json_field_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64()
+        .None => .None
+    }
+}
+
+pub fn json_field_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(x) => x.as_i64()
+        .None => .None
+    }
+}
+
+pub fn json_field_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool()
+        .None => .None
+    }
+}

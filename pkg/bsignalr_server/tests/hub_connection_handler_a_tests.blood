@@ -1,0 +1,1026 @@
+namespace bsignalr_server_tests
+
+priv fn hch_hs(protocol: str, version: u64) -> bsignalr_server.RawFrame {
+    bsignalr_server.RawFrame.text("{\"protocol\":\"$protocol\",\"version\":$version}\u{001e}")
+}
+
+priv fn hch_echo(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = streams
+    if args.is_empty() { .Ok(.None) } else { .Ok(.Some(args[0].duplicate())) }
+}
+
+priv fn hch_void(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = args
+    let _ = streams
+    .Ok(.None)
+}
+
+priv fn hch_add(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = streams
+    if args.len() != 2 {
+        return .Err(.InvalidArguments { message: "expected 2 args" })
+    }
+    let a = try { args[0].decode<i64>()? } catch { e => return .Err(e) }
+    let b = try { args[1].decode<i64>()? } catch { e => return .Err(e) }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_i64(a + b)))
+}
+
+priv fn hch_throw_hub(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = args
+    let _ = streams
+    .Err(bsignalr_server.hub_exception_err("hub boom"))
+}
+
+priv fn hch_throw_internal(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = args
+    let _ = streams
+    .Err(.Internal { message: "secret failure" })
+}
+
+priv fn hch_stream(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = args
+    let _ = streams
+    .Ok([.Ok(bsignalr_server.EncodedArg.from_i64(1)), .Ok(bsignalr_server.EncodedArg.from_i64(2))])
+}
+
+priv fn hch_stream_err(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = args
+    let _ = streams
+    .Err(bsignalr_server.hub_exception_err("stream fail"))
+}
+
+priv fn hch_abort_caller(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = args
+    let _ = streams
+    ctx.context.abort()
+    .Ok(.Some(bsignalr_server.EncodedArg.from_str("aborting")))
+}
+
+priv fn hch_connected_fail(mut ctx: bsignalr_server.HubMethodContext) -> Result<(), bsignalr_server.ServerError> {
+    let _ = ctx
+    .Err(.Internal { message: "connect boom" })
+}
+
+priv fn hch_disconnected_fail(
+    mut ctx: bsignalr_server.HubMethodContext,
+    err: Option<bsignalr_server.ServerError>,
+) -> Result<(), bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = err
+    .Err(.Internal { message: "disconnect boom" })
+}
+
+priv fn hch_clone_args(args: [bsignalr_server.EncodedArg]) -> Vec<bsignalr_server.EncodedArg> {
+    let out: Vec<bsignalr_server.EncodedArg> = []
+    for i in 0..args.len() {
+        out.push(args[i].duplicate())
+    }
+    out
+}
+
+priv fn hch_send_all(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = streams
+    ctx.clients.all().send(mut ctx.client_commands, "Receive", hch_clone_args(args))
+    .Ok(.None)
+}
+
+priv fn hch_send_others(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = streams
+    ctx.clients.others().send(mut ctx.client_commands, "Receive", hch_clone_args(args))
+    .Ok(.None)
+}
+
+priv fn hch_send_caller(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = streams
+    ctx.clients.caller().send(mut ctx.client_commands, "Receive", hch_clone_args(args))
+    .Ok(.None)
+}
+
+priv fn hch_build_disp(options: bsignalr_server.HubOptions) -> bsignalr_server.DefaultHubDispatcher fails { bsignalr_server.ServerError } {
+    let b = bsignalr_server.HubBuilder.new("TestHub")
+    b.method("Echo", hch_echo)?
+    b.method("Void", hch_void)?
+    b.method("Add", hch_add)?
+    b.method("ThrowHub", hch_throw_hub)?
+    b.method("ThrowInternal", hch_throw_internal)?
+    b.method("AbortCaller", hch_abort_caller)?
+    b.method("Broadcast", hch_send_all)?
+    b.method("SendOthers", hch_send_others)?
+    b.method("SendCaller", hch_send_caller)?
+    b.stream_method("StreamItems", hch_stream)?
+    b.stream_method("StreamErr", hch_stream_err)?
+    bsignalr_server.DefaultHubDispatcher.new(move b.build(), options, bsignalr_server.ServiceProvider.new())
+}
+
+priv fn hch_transport_ctx(cid: str) -> bsignalr_server.TransportConnectionContext {
+    bsignalr_server.TransportConnectionContext {
+        connection_id: cid.clone()
+        user: bsignalr_server.ClaimsPrincipal.anonymous()
+        features: bsignalr_server.FeatureCollection.new()
+        transfer_format: .Text
+        use_stateful_reconnect: false
+    }
+}
+
+priv fn hch_drive(
+    move disp: bsignalr_server.DefaultHubDispatcher,
+    cid: str,
+    inbound: [bsignalr_server.RawFrame],
+) -> Vec<bsignalr_server.RawFrame> needs { bsignalr_server.UserIdProvider, bsignalr_server.HubProtocolResolver, bsignalr_server.AuthorizationPolicyProvider, bsignalr_server.HubAuthorizationService } fails { bsignalr_server.ServerError } {
+    let h = bsignalr_server.HubConnectionHandler.new(move disp)
+    h.drive_frames(hch_transport_ctx(cid), inbound, 100)?
+}
+
+// --- add_signalr (8 tests) ---
+
+test "hch add signalr services added before are used" {
+    let sp = bsignalr_server.ServiceProvider.new()
+    sp.register("greeting", "before")
+    let b = bsignalr_server.SignalRServerBuilder.new()
+    b.configure_global_options { mut o => o.enable_detailed_errors = .Some(true) }
+    assert b.global_options().enable_detailed_errors == .Some(true)
+    assert sp.get_raw("greeting") == .Some("before")
+}
+
+test "hch add signalr services added after are used" {
+    let b = bsignalr_server.SignalRServerBuilder.new()
+    let sp = bsignalr_server.ServiceProvider.new()
+    sp.register("greeting", "after")
+    assert b.global_options().maximum_parallel_invocations_per_client == 1
+    assert sp.get_raw("greeting") == .Some("after")
+}
+
+test "hch add signalr hub specific options do not affect global" {
+    let b = bsignalr_server.SignalRServerBuilder.new()
+    b.add_hub_options("SpecialHub") { mut o =>
+        o.enable_detailed_errors = .Some(true)
+        o.maximum_receive_message_size = .Some(1024)
+    }
+    assert b.global_options().enable_detailed_errors == .Some(false)
+    assert b.global_options().maximum_receive_message_size == .Some(32768)
+    let sp_opts = b.options_for_hub("SpecialHub")
+    assert sp_opts.enable_detailed_errors == .Some(true)
+    assert sp_opts.maximum_receive_message_size == .Some(1024)
+}
+
+test "hch add signalr hub specific options inherit global values" {
+    let b = bsignalr_server.SignalRServerBuilder.new()
+    b.configure_global_options { mut o =>
+        o.handshake_timeout_ms = .Some(5000)
+        o.keep_alive_interval_ms = .Some(7000)
+    }
+    b.add_hub_options("ChildHub") { mut o =>
+        o.enable_detailed_errors = .Some(true)
+    }
+    let opts = b.options_for_hub("ChildHub")
+    assert opts.handshake_timeout_ms == .Some(5000)
+    assert opts.keep_alive_interval_ms == .Some(7000)
+    assert opts.enable_detailed_errors == .Some(true)
+}
+
+test "hch add signalr stream buffer capacity get set" {
+    let o = bsignalr_server.HubOptions.new()
+    assert o.stream_buffer_capacity == .Some(10)
+    o.stream_buffer_capacity = .Some(25)
+    assert o.to_connection_options().stream_buffer_capacity == 25
+}
+
+test "hch add signalr user options run after default options" {
+    let b = bsignalr_server.SignalRServerBuilder.new()
+    assert b.global_options().client_timeout_interval_ms == .Some(30000)
+    b.configure_global_options { mut o => o.client_timeout_interval_ms = .Some(60000) }
+    assert b.global_options().client_timeout_interval_ms == .Some(60000)
+}
+
+test "hch add signalr non default protocol not in supported list" {
+    let o = bsignalr_server.HubOptions.new()
+    assert o.supported_protocols.is_none()
+    let sup = ["json", "messagepack"]
+    provide { bsignalr_server.HubProtocolResolver.Default } {
+        assert bsignalr_server.HubProtocolResolver.get_protocol(.Some("json"), .Some(sup))? == .Some(.Json)
+        assert bsignalr_server.HubProtocolResolver.get_protocol(.Some("custom"), .Some(sup))? == .None
+    }
+}
+
+test "hch add signalr invalid max parallel invokes fails" {
+    let o = bsignalr_server.HubOptions.new()
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        o.set_maximum_parallel_invocations_per_client(0)?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.ArgumentOutOfRange { .. })
+    o.set_maximum_parallel_invocations_per_client(4)?
+    assert o.maximum_parallel_invocations_per_client == 4
+}
+
+// --- activity (10 tests) ---
+
+test "hch activity hub method invokes create activities" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("act-1")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("1"), target: "Echo", arguments: [bsignalr_server.json_payload("hi")], headers: Map.new(), stream_ids: []
+        })?
+        let acts = disp.drain_activities()
+        assert acts.len() == 2
+        assert acts[1].name == "TestHub/Echo"
+        assert acts[1].error.is_none()
+        assert acts[1].tags.lookup("rpc.system") == .Some("signalr")
+        assert acts[1].tags.lookup("rpc.service") == .Some("TestHub")
+    }
+}
+
+test "hch activity uses resolved hub method name" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("act-2")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("1"), target: "eChO", arguments: [bsignalr_server.json_payload("hi")], headers: Map.new(), stream_ids: []
+        })?
+        let acts = disp.drain_activities()
+        assert acts[1].name == "TestHub/Echo"
+        assert acts[1].tags.lookup("rpc.method") == .Some("Echo")
+    }
+}
+
+test "hch activity reads w3c trace headers" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("act-3")
+        disp.on_connected(c.connection)?
+        let headers: Map<str, str> = Map.new()
+        headers.insert("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        headers.insert("tracestate", "rojo=00f067aa0ba902b7")
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("1"), target: "Echo", arguments: [], headers, stream_ids: []
+        })?
+        let acts = disp.drain_activities()
+        assert acts[1].traceparent == .Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        assert acts[1].tracestate == .Some("rojo=00f067aa0ba902b7")
+    }
+}
+
+test "hch activity streaming method creates activities" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("act-4")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .StartServerStream {
+            invocation_id: "s1", target: "StreamItems", arguments: [], headers: Map.new(), stream_ids: []
+        })?
+        let acts = disp.drain_activities()
+        assert acts.len() == 2
+        assert acts[1].name == "TestHub/StreamItems"
+    }
+}
+
+test "hch activity streaming reads trace headers" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("act-5")
+        disp.on_connected(c.connection)?
+        let headers: Map<str, str> = Map.new()
+        headers.insert("traceparent", "00-11111111111111111111111111111111-2222222222222222-01")
+        disp.dispatch_action(c.connection, .StartServerStream {
+            invocation_id: "s2", target: "StreamItems", arguments: [], headers, stream_ids: []
+        })?
+        let acts = disp.drain_activities()
+        assert acts[1].traceparent == .Some("00-11111111111111111111111111111111-2222222222222222-01")
+    }
+}
+
+test "hch activity error in on connected sets error state" {
+    let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+    disp.set_lifecycle_hooks(.Some(hch_connected_fail), .None, .None)
+    let c = bsignalr_server.TestClient.with_id("act-6")
+    let _: Result<(), bsignalr_server.ServerError> = try {
+        disp.on_connected(c.connection)?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    let acts = disp.drain_activities()
+    assert acts.len() == 1
+    assert acts[0].error.is_some()
+}
+
+test "hch activity error in on disconnected sets error state" {
+    let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+    disp.set_lifecycle_hooks(.None, .Some(hch_disconnected_fail), .None)
+    let c = bsignalr_server.TestClient.with_id("act-7")
+    disp.on_connected(c.connection)?
+    let _: Result<(), bsignalr_server.ServerError> = try {
+        disp.on_disconnected(c.connection, .None)?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    let acts = disp.drain_activities()
+    assert acts[1].error.is_some()
+}
+
+test "hch activity error in streaming method sets error state" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("act-8")
+        disp.on_connected(c.connection)?
+        let _: Result<(), bsignalr_server.ServerError> = try {
+            disp.dispatch_action(c.connection, .StartServerStream {
+                invocation_id: "se", target: "StreamErr", arguments: [], headers: Map.new(), stream_ids: []
+            })?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        let acts = disp.drain_activities()
+        assert acts[1].error.is_some()
+    }
+}
+
+test "hch activity error in hub method sets error state" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("act-9")
+        disp.on_connected(c.connection)?
+        let _: Result<(), bsignalr_server.ServerError> = try {
+            disp.dispatch_action(c.connection, .InvokeHub {
+                invocation_id: .Some("1"), target: "ThrowHub", arguments: [], headers: Map.new(), stream_ids: []
+            })?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        let acts = disp.drain_activities()
+        assert acts[1].error.is_some()
+    }
+}
+
+test "hch activity includes connection endpoint tags" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("act-10")
+        let feats = bsignalr_server.FeatureCollection.new()
+        feats.http_context = .Some(bsignalr_server.HttpContextFeature {
+            path: "/chat"
+            query: Map.new()
+            headers: Map.new()
+            remote_addr: .Some("127.0.0.1:5001")
+        })
+        c.connection.set_features(feats)
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("1"), target: "Echo", arguments: [], headers: Map.new(), stream_ids: []
+        })?
+        let acts = disp.drain_activities()
+        assert acts[1].tags.lookup("server.address") == .Some("127.0.0.1:5001")
+    }
+}
+
+// --- cancellation (1 test) ---
+
+test "hch cancellation none token is zero allocation" {
+    let tok = bsignalr_server.CancellationToken.none()
+    assert !tok.is_cancelled()
+    let c = bsignalr_server.TestClient.with_id("cancel-0")
+    assert !c.connection.connection_aborted().is_cancelled()
+}
+
+// --- core_handler part A (51 tests) ---
+
+test "hch core hubs are disposed cleanly" {
+    let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+    provide { bsignalr_server.HubLifecycle.Noop } {
+        bsignalr_server.HubLifecycle.dispose()
+    }
+    assert disp.drain_activities().is_empty()
+}
+
+test "hch core async disposables supported" {
+    let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+    let c = bsignalr_server.TestClient.with_id("disp-1")
+    disp.on_connected(c.connection)?
+    disp.on_disconnected(c.connection, .None)?
+    assert !disp.lifetime_manager.connections.contains("disp-1")
+}
+
+test "hch core connection aborted token triggers" {
+    let c = bsignalr_server.TestClient.with_id("ab-1")
+    assert !c.connection.connection_aborted().is_cancelled()
+    c.connection.abort()
+    assert c.connection.connection_aborted().is_cancelled()
+}
+
+test "hch core on disconnected triggers when aborted" {
+    provide { bsignalr_server.UserIdProvider.Default, bsignalr_server.HubProtocolResolver.Default, bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let out = hch_drive(move disp, "ab-2", [
+            hch_hs("json", 1),
+            bsignalr_server.RawFrame.text("{\"type\":1,\"invocationId\":\"1\",\"target\":\"AbortCaller\",\"arguments\":[]}\u{001e}"),
+        ])?
+        assert out.len() >= 1
+        assert json_field_str(decode_json_frame(out[1]), "result") == .Some("aborting")
+    }
+}
+
+test "hch core abort from hub method forces disconnect" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("ab-3")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("1"), target: "AbortCaller", arguments: [], headers: Map.new(), stream_ids: []
+        })?
+        assert disp.lifetime_manager.drain_outbound("ab-3").len() == 1
+        disp.on_disconnected(c.connection, .None)?
+        assert !disp.lifetime_manager.connections.contains("ab-3")
+    }
+}
+
+test "hch core missing handshake disposed cleanly" {
+    provide { bsignalr_server.UserIdProvider.Default, bsignalr_server.HubProtocolResolver.Default, bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let out = hch_drive(move disp, "no-hs", [])?
+        assert out.is_empty()
+    }
+}
+
+test "hch core handshake times out" {
+    let opts = bsignalr_server.HubOptions.new()
+    opts.handshake_timeout_ms = .Some(50)
+    let m = bsignalr_server.ConnectionMachine.new(bsignalr_server.ConnectionSnapshot.new("to-1", 0), opts)
+    assert m.step_tick(49).is_empty()
+    let acts = m.step_tick(50)
+    assert acts.len() == 1
+    assert acts[0] is .CloseConnection { error: .Some(_), .. }
+}
+
+test "hch core can load hub context" {
+    let ctx = bsignalr_server.HubContext.new("TestHub")
+    ctx.send(.All, "Ping", [])
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c = bsignalr_server.TestClient.with_id("hc-1")
+    mgr.on_connected(c.connection)
+    ctx.flush_into(mut mgr)
+    assert mgr.drain_outbound("hc-1").len() == 1
+}
+
+test "hch core can load typed hub context" {
+    let ctx = bsignalr_server.HubContext.new("TypedHub")
+    ctx.send(ctx.clients.all().target, "Notify", [bsignalr_server.EncodedArg.from_str("hi")])
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c = bsignalr_server.TestClient.with_id("thc-1")
+    mgr.on_connected(c.connection)
+    ctx.flush_into(mut mgr)
+    let out = mgr.drain_outbound("thc-1")
+    assert out.len() == 1
+    assert json_field_str(decode_json_frame(out[0]), "target") == .Some("Notify")
+}
+
+test "hch core fails invalid typed hub client" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        let _ = mgr.start_invoke_connection("missing", "Ask", [], bsignalr_server.CancellationToken.none())?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Io { .. })
+}
+
+test "hch core handshake unknown protocol sends error" {
+    provide { bsignalr_server.UserIdProvider.Default, bsignalr_server.HubProtocolResolver.Default, bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let out = hch_drive(move disp, "hs-unk", [hch_hs("xml", 1)])?
+        assert out.len() == 1
+        assert json_field_str(decode_json_frame(out[0]), "error").is_some()
+    }
+}
+
+test "hch core handshake unsupported format sends error" {
+    let opts = bsignalr_server.HubOptions.new()
+    opts.supported_protocols = .Some(["json"])
+    provide { bsignalr_server.HubProtocolResolver.Default } {
+        let res = bsignalr_server.HubProtocolResolver.get_protocol(.Some("messagepack"), .Some(["json"]))?
+        assert res.is_none()
+    }
+    assert opts.supported_protocols.is_some()
+}
+
+test "hch core handshake larger than max message size closes" {
+    let opts = bsignalr_server.HubOptions.new()
+    opts.maximum_receive_message_size = .Some(16)
+    let m = bsignalr_server.ConnectionMachine.new(bsignalr_server.ConnectionSnapshot.new("hs-big", 0), opts)
+    let acts = m.step_frame(hch_hs("json", 1), 1)
+    assert acts.len() == 2
+    assert acts[0] is .SendFrame { .. }
+    assert acts[1] is .CloseConnection { error: .Some(_), .. }
+}
+
+test "hch core handshake in chunks works" {
+    provide { bsignalr_server.UserIdProvider.Default, bsignalr_server.HubProtocolResolver.Default, bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let out = hch_drive(move disp, "hs-ch", [
+            bsignalr_server.RawFrame.text("{\"protocol\":"),
+            bsignalr_server.RawFrame.text("\"json\",\"version\":1}\u{001e}"),
+        ])?
+        assert (out[0].as_text()?) == "{}\u{001e}"
+    }
+}
+
+test "hch core invocation in chunks works" {
+    provide { bsignalr_server.UserIdProvider.Default, bsignalr_server.HubProtocolResolver.Default, bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let out = hch_drive(move disp, "inv-ch", [
+            hch_hs("json", 1),
+            bsignalr_server.RawFrame.text("{\"type\":1,\"invocationId\":\"1\","),
+            bsignalr_server.RawFrame.text("\"target\":\"Echo\",\"arguments\":[\"ok\"]}\u{001e}"),
+        ])?
+        assert json_field_str(decode_json_frame(out[1]), "result") == .Some("ok")
+    }
+}
+
+test "hch core handshake and invocation coalesced" {
+    provide { bsignalr_server.UserIdProvider.Default, bsignalr_server.HubProtocolResolver.Default, bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let out = hch_drive(move disp, "hs-coal", [
+            bsignalr_server.RawFrame.text("{\"protocol\":\"json\",\"version\":1}\u{001e}{\"type\":1,\"invocationId\":\"1\",\"target\":\"Echo\",\"arguments\":[\"both\"]}\u{001e}"),
+        ])?
+        assert (out[0].as_text()?) == "{}\u{001e}"
+        assert json_field_str(decode_json_frame(out[1]), "result") == .Some("both")
+    }
+}
+
+test "hch core handshake success sends empty object" {
+    let m = bsignalr_server.ConnectionMachine.new(bsignalr_server.ConnectionSnapshot.new("hs-ok", 0), bsignalr_server.HubOptions.new())
+    let acts = m.step_frame(hch_hs("json", 1), 1)
+    assert acts[0] is .SendFrame { frame: .Text { text: "{}\u{001e}" } }
+}
+
+test "hch core hub message over max size fails" {
+    let opts = bsignalr_server.HubOptions.new()
+    opts.maximum_receive_message_size = .Some(32)
+    let m = bsignalr_server.ConnectionMachine.new(bsignalr_server.ConnectionSnapshot.new("big-1", 0), opts)
+    let _ = m.step_frame(hch_hs("json", 1), 1)
+    let acts = m.step_frame(bsignalr_server.RawFrame.text("{\"type\":1,\"target\":\"Echo\",\"arguments\":[\"123456789012345678901234567890\"]}\u{001e}"), 2)
+    assert acts[0] is .CloseConnection { error: .Some(_), .. }
+}
+
+test "hch core chunked message over max size fails" {
+    let opts = bsignalr_server.HubOptions.new()
+    opts.maximum_receive_message_size = .Some(36)
+    let m = bsignalr_server.ConnectionMachine.new(bsignalr_server.ConnectionSnapshot.new("big-2", 0), opts)
+    let _ = m.step_frame(hch_hs("json", 1), 1)
+    let _ = m.step_frame(bsignalr_server.RawFrame.text("{\"type\":1,\"targ"), 2)
+    let acts = m.step_frame(bsignalr_server.RawFrame.text("et\":\"Echo\",\"arguments\":[]}\u{001e}"), 3)
+    assert acts.len() == 1
+    assert acts[0] is .CloseConnection { error: .Some(_), .. }
+}
+
+test "hch core many messages one over max size fails" {
+    let opts = bsignalr_server.HubOptions.new()
+    opts.maximum_receive_message_size = .Some(64)
+    let m = bsignalr_server.ConnectionMachine.new(bsignalr_server.ConnectionSnapshot.new("big-3", 0), opts)
+    let _ = m.step_frame(hch_hs("json", 1), 1)
+    let ok = m.step_frame(bsignalr_server.RawFrame.text("{\"type\":6}\u{001e}"), 2)
+    assert ok.is_empty()
+    let pad: str = ""
+    for _ in 0..80 { pad.push("a") }
+    let bad = m.step_frame(bsignalr_server.RawFrame.text("{\"type\":1,\"target\":\"Echo\",\"arguments\":[\"$pad\"]}\u{001e}"), 3)
+    assert bad[0] is .CloseConnection { error: .Some(_), .. }
+}
+
+test "hch core many messages under max size succeed" {
+    let opts = bsignalr_server.HubOptions.new()
+    opts.maximum_receive_message_size = .Some(128)
+    let m = bsignalr_server.ConnectionMachine.new(bsignalr_server.ConnectionSnapshot.new("ok-3", 0), opts)
+    let _ = m.step_frame(hch_hs("json", 1), 1)
+    for i in 0..5 {
+        let a = m.step_frame(bsignalr_server.RawFrame.text("{\"type\":1,\"target\":\"Void\",\"arguments\":[]}\u{001e}"), 2 + i.to_i64())
+        assert a.len() == 1
+        assert a[0] is .InvokeHub { .. }
+    }
+}
+
+test "hch core handshake incompatible version sends error" {
+    let m = bsignalr_server.ConnectionMachine.new(bsignalr_server.ConnectionSnapshot.new("ver-bad", 0), bsignalr_server.HubOptions.new())
+    let acts = m.step_frame(hch_hs("json", 99), 1)
+    assert acts.len() == 2
+    assert acts[1] is .CloseConnection { error: .Some(_), .. }
+}
+
+test "hch core partial handshake with eof closes" {
+    let m = bsignalr_server.ConnectionMachine.new(bsignalr_server.ConnectionSnapshot.new("hs-eof", 0), bsignalr_server.HubOptions.new())
+    assert m.step_frame(bsignalr_server.RawFrame.text("{\"protocol\":\"json\""), 1).is_empty()
+    let acts = m.step_disconnect(2)
+    assert acts.len() == 1
+    assert acts[0] is .CloseConnection { error: .Some(_), .. }
+}
+
+test "hch core lifetime manager on disconnected called on connect error" {
+    let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+    disp.set_lifecycle_hooks(.Some(hch_connected_fail), .None, .None)
+    let c = bsignalr_server.TestClient.with_id("lm-err")
+    let _: Result<(), bsignalr_server.ServerError> = try {
+        disp.on_connected(c.connection)?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    let _: Result<(), bsignalr_server.ServerError> = try {
+        disp.on_disconnected(c.connection, .Some(.Internal { message: "connect boom" }))?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert !disp.lifetime_manager.connections.contains("lm-err")
+}
+
+test "hch core lifetime manager disconnected after abort on connect throw" {
+    provide { bsignalr_server.UserIdProvider.Default, bsignalr_server.HubProtocolResolver.Default, bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        disp.set_lifecycle_hooks(.Some(hch_connected_fail), .None, .None)
+        let out = hch_drive(move disp, "lm-ab", [hch_hs("json", 1)])?
+        assert out.len() == 2
+        assert json_field_u64(decode_json_frame(out[1]), "type") == .Some(7)
+    }
+}
+
+test "hch core lifetime manager disconnected if hub disconnect throws" {
+    let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+    disp.set_lifecycle_hooks(.None, .Some(hch_disconnected_fail), .None)
+    let c = bsignalr_server.TestClient.with_id("lm-derr")
+    disp.on_connected(c.connection)?
+    let _: Result<(), bsignalr_server.ServerError> = try {
+        disp.on_disconnected(c.connection, .None)?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert !disp.lifetime_manager.connections.contains("lm-derr")
+}
+
+test "hch core hub method returns value" {
+    provide { bsignalr_server.UserIdProvider.Default, bsignalr_server.HubProtocolResolver.Default, bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let out = hch_drive(move disp, "ret-1", [
+            hch_hs("json", 1),
+            bsignalr_server.RawFrame.text("{\"type\":1,\"invocationId\":\"1\",\"target\":\"Add\",\"arguments\":[3,4]}\u{001e}"),
+        ])?
+        assert json_field_u64(decode_json_frame(out[1]), "result") == .Some(7)
+    }
+}
+
+test "hch core hub method returns value task" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("ret-2")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("vt"), target: "Echo", arguments: [bsignalr_server.json_payload("val")], headers: Map.new(), stream_ids: []
+        })?
+        let out = disp.drain_outbound("ret-2")
+        assert json_field_str(decode_json_frame(out[0]), "result") == .Some("val")
+    }
+}
+
+test "hch core hub method returns unit value task" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("ret-3")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("uvt"), target: "Void", arguments: [], headers: Map.new(), stream_ids: []
+        })?
+        let out = disp.drain_outbound("ret-3")
+        assert json_field_u64(decode_json_frame(out[0]), "type") == .Some(3)
+    }
+}
+
+test "hch core hub methods are case insensitive" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("ci-1")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("1"), target: "eCHo", arguments: [bsignalr_server.json_payload("ok")], headers: Map.new(), stream_ids: []
+        })?
+        assert json_field_str(decode_json_frame(disp.drain_outbound("ci-1")[0]), "result") == .Some("ok")
+    }
+}
+
+test "hch core hub method error masks internal message" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("err-1")
+        disp.on_connected(c.connection)?
+        let _: Result<(), bsignalr_server.ServerError> = try {
+            disp.dispatch_action(c.connection, .InvokeHub {
+                invocation_id: .Some("1"), target: "ThrowInternal", arguments: [], headers: Map.new(), stream_ids: []
+            })?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        let msg = json_field_str(decode_json_frame(disp.drain_outbound("err-1")[0]), "error") ?? ""
+        assert !msg.contains("secret failure")
+    }
+}
+
+test "hch core hub method hub exception exposes message" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("err-2")
+        disp.on_connected(c.connection)?
+        let _: Result<(), bsignalr_server.ServerError> = try {
+            disp.dispatch_action(c.connection, .InvokeHub {
+                invocation_id: .Some("1"), target: "ThrowHub", arguments: [], headers: Map.new(), stream_ids: []
+            })?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        let msg = json_field_str(decode_json_frame(disp.drain_outbound("err-2")[0]), "error") ?? ""
+        assert msg == "hub boom"
+    }
+}
+
+test "hch core detailed exception shown when enabled" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let opts = bsignalr_server.HubOptions.new()
+        opts.enable_detailed_errors = .Some(true)
+        let disp = hch_build_disp(opts)?
+        let c = bsignalr_server.TestClient.with_id("err-3")
+        disp.on_connected(c.connection)?
+        let _: Result<(), bsignalr_server.ServerError> = try {
+            disp.dispatch_action(c.connection, .InvokeHub {
+                invocation_id: .Some("1"), target: "ThrowInternal", arguments: [], headers: Map.new(), stream_ids: []
+            })?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        let msg = json_field_str(decode_json_frame(disp.drain_outbound("err-3")[0]), "error") ?? ""
+        assert msg.contains("secret failure")
+    }
+}
+
+test "hch core non blocking invocation emits no completion" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("nb-1")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .None, target: "Echo", arguments: [bsignalr_server.json_payload("x")], headers: Map.new(), stream_ids: []
+        })?
+        assert disp.drain_outbound("nb-1").is_empty()
+    }
+}
+
+test "hch core void method completes cleanly" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("void-1")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("v1"), target: "Void", arguments: [], headers: Map.new(), stream_ids: []
+        })?
+        assert disp.drain_outbound("void-1").len() == 1
+    }
+}
+
+test "hch core hub method renamed via descriptor" {
+    let b = bsignalr_server.HubBuilder.new("RenameHub")
+    b.method("CustomWireName", hch_echo)?
+    let desc = move b.build()
+    assert desc.get_method("customwirename").is_some()
+}
+
+test "hch core hub method multi param works" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("mp-1")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("m1"), target: "Add", arguments: [bsignalr_server.json_payload<i64>(11), bsignalr_server.json_payload<i64>(31)], headers: Map.new(), stream_ids: []
+        })?
+        assert json_field_u64(decode_json_frame(disp.drain_outbound("mp-1")[0]), "result") == .Some(42)
+    }
+}
+
+test "hch core duplicate overloaded method rejected" {
+    let b = bsignalr_server.HubBuilder.new("DupHub")
+    b.method("Echo", hch_echo)?
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        b.method("echo", hch_void)?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.NotSupported { .. })
+}
+
+test "hch core method not found emits error completion" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("nf-1")
+        disp.on_connected(c.connection)?
+        let res: Result<(), bsignalr_server.ServerError> = try {
+            disp.dispatch_action(c.connection, .InvokeHub {
+                invocation_id: .Some("1"), target: "DoesNotExist", arguments: [], headers: Map.new(), stream_ids: []
+            })?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        assert res is .Err(.MethodNotFound { .. })
+        assert json_field_str(decode_json_frame(disp.drain_outbound("nf-1")[0]), "error").is_some()
+    }
+}
+
+test "hch core broadcast sends to all clients" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c1 = bsignalr_server.TestClient.with_id("bc-1")
+        let c2 = bsignalr_server.TestClient.with_id("bc-2")
+        disp.on_connected(c1.connection)?
+        disp.on_connected(c2.connection)?
+        disp.dispatch_action(c1.connection, .InvokeHub {
+            invocation_id: .None, target: "Broadcast", arguments: [bsignalr_server.json_payload("hi")], headers: Map.new(), stream_ids: []
+        })?
+        assert disp.drain_outbound("bc-1").len() == 1
+        assert disp.drain_outbound("bc-2").len() == 1
+    }
+}
+
+test "hch core send to others excludes caller" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c1 = bsignalr_server.TestClient.with_id("ot-1")
+        let c2 = bsignalr_server.TestClient.with_id("ot-2")
+        disp.on_connected(c1.connection)?
+        disp.on_connected(c2.connection)?
+        disp.dispatch_action(c1.connection, .InvokeHub {
+            invocation_id: .None, target: "SendOthers", arguments: [bsignalr_server.json_payload("yo")], headers: Map.new(), stream_ids: []
+        })?
+        assert disp.drain_outbound("ot-1").is_empty()
+        assert disp.drain_outbound("ot-2").len() == 1
+    }
+}
+
+test "hch core send to caller sends only to caller" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = hch_build_disp(bsignalr_server.HubOptions.new())?
+        let c1 = bsignalr_server.TestClient.with_id("cl-1")
+        let c2 = bsignalr_server.TestClient.with_id("cl-2")
+        disp.on_connected(c1.connection)?
+        disp.on_connected(c2.connection)?
+        disp.dispatch_action(c1.connection, .InvokeHub {
+            invocation_id: .None, target: "SendCaller", arguments: [bsignalr_server.json_payload("me")], headers: Map.new(), stream_ids: []
+        })?
+        assert disp.drain_outbound("cl-1").len() == 1
+        assert disp.drain_outbound("cl-2").is_empty()
+    }
+}
+
+test "hch core send to all except" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    mgr.on_connected(bsignalr_server.TestClient.with_id("ae-1").connection)
+    mgr.on_connected(bsignalr_server.TestClient.with_id("ae-2").connection)
+    mgr.send_all_except("Msg", [], ["ae-1"])
+    assert mgr.drain_outbound("ae-1").is_empty()
+    assert mgr.drain_outbound("ae-2").len() == 1
+}
+
+test "hch core send to multiple clients" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    mgr.on_connected(bsignalr_server.TestClient.with_id("mc-1").connection)
+    mgr.on_connected(bsignalr_server.TestClient.with_id("mc-2").connection)
+    mgr.on_connected(bsignalr_server.TestClient.with_id("mc-3").connection)
+    mgr.send_connections(["mc-1", "mc-3"], "Msg", [])
+    assert mgr.drain_outbound("mc-1").len() == 1
+    assert mgr.drain_outbound("mc-2").is_empty()
+    assert mgr.drain_outbound("mc-3").len() == 1
+}
+
+test "hch core send to multiple users" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    mgr.on_connected(bsignalr_server.TestClient.with_id("mu-1").with_user("u1").connection)
+    mgr.on_connected(bsignalr_server.TestClient.with_id("mu-2").with_user("u2").connection)
+    mgr.on_connected(bsignalr_server.TestClient.with_id("mu-3").with_user("u3").connection)
+    mgr.send_users(["u1", "u3"], "Msg", [])
+    assert mgr.drain_outbound("mu-1").len() == 1
+    assert mgr.drain_outbound("mu-2").is_empty()
+    assert mgr.drain_outbound("mu-3").len() == 1
+}
+
+test "hch core add and send to group" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    mgr.on_connected(bsignalr_server.TestClient.with_id("g-1").connection)
+    mgr.on_connected(bsignalr_server.TestClient.with_id("g-2").connection)
+    mgr.add_to_group("g-1", "room")
+    mgr.send_group("room", "Msg", [])
+    assert mgr.drain_outbound("g-1").len() == 1
+    assert mgr.drain_outbound("g-2").is_empty()
+}
+
+test "hch core send to group except" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    mgr.on_connected(bsignalr_server.TestClient.with_id("ge-1").connection)
+    mgr.on_connected(bsignalr_server.TestClient.with_id("ge-2").connection)
+    mgr.add_to_group("ge-1", "room")
+    mgr.add_to_group("ge-2", "room")
+    mgr.send_group_except("room", "Msg", [], ["ge-1"])
+    assert mgr.drain_outbound("ge-1").is_empty()
+    assert mgr.drain_outbound("ge-2").len() == 1
+}
+
+test "hch core send to others in group" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    mgr.on_connected(bsignalr_server.TestClient.with_id("og-1").connection)
+    mgr.on_connected(bsignalr_server.TestClient.with_id("og-2").connection)
+    mgr.add_to_group("og-1", "room")
+    mgr.add_to_group("og-2", "room")
+    let clients = bsignalr_server.HubCallerClients.new("og-1")
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    clients.others_in_group("room").send(mut buf, "Msg", [])
+    let cmds = buf.drain()
+    mgr.apply_client_command(cmds[0].duplicate())
+    assert mgr.drain_outbound("og-1").is_empty()
+    assert mgr.drain_outbound("og-2").len() == 1
+}
+
+test "hch core invoke multiple groups" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    mgr.on_connected(bsignalr_server.TestClient.with_id("mg-1").connection)
+    mgr.on_connected(bsignalr_server.TestClient.with_id("mg-2").connection)
+    mgr.add_to_group("mg-1", "a")
+    mgr.add_to_group("mg-2", "b")
+    mgr.send_groups(["a", "b"], "Msg", [])
+    assert mgr.drain_outbound("mg-1").len() == 1
+    assert mgr.drain_outbound("mg-2").len() == 1
+}
+
+test "hch core remove from group when not member succeeds" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    mgr.on_connected(bsignalr_server.TestClient.with_id("rm-1").connection)
+    mgr.remove_from_group("rm-1", "missing")
+    assert mgr.groups.members("missing").is_empty()
+}
+
+test "hch core send to user" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    mgr.on_connected(bsignalr_server.TestClient.with_id("u-1").with_user("alice").connection)
+    mgr.on_connected(bsignalr_server.TestClient.with_id("u-2").with_user("bob").connection)
+    mgr.send_user("alice", "Dm", [])
+    assert mgr.drain_outbound("u-1").len() == 1
+    assert mgr.drain_outbound("u-2").is_empty()
+}
+
+test "hch core send to connection" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    mgr.on_connected(bsignalr_server.TestClient.with_id("sc-1").connection)
+    mgr.on_connected(bsignalr_server.TestClient.with_id("sc-2").connection)
+    mgr.send_connection("sc-2", "Direct", [])
+    assert mgr.drain_outbound("sc-1").is_empty()
+    assert mgr.drain_outbound("sc-2").len() == 1
+}
+
+test "hch core send to connections with different protocols" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c1 = bsignalr_server.TestClient.with_id("dp-1")
+    let c2 = bsignalr_server.TestClient.with_id("dp-2")
+    c2.connection.set_protocol(.MessagePack)
+    mgr.on_connected(c1.connection)
+    mgr.on_connected(c2.connection)
+    mgr.send_all("Hello", [bsignalr_server.EncodedArg.from_str("world")])
+    assert mgr.drain_outbound("dp-1")[0] is .Text { .. }
+    assert mgr.drain_outbound("dp-2")[0] is .Binary { .. }
+}

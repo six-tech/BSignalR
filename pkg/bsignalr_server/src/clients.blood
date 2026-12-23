@@ -1,0 +1,331 @@
+namespace bsignalr_server
+
+/// Closed target selector for outbound client proxy commands.
+@derive(Eq, Show)
+pub enum ClientTarget {
+    /// All connected clients.
+    All
+    /// All connected clients except `excluded_connection_ids`.
+    AllExcept { excluded: Vec<str> }
+    /// A single connection (supports both `send` and `invoke` client results).
+    Single { connection_id: str }
+    /// Multiple specific connections.
+    Multiple { connection_ids: Vec<str> }
+    /// All connections in `group_name`.
+    Group { group_name: str }
+    /// All connections in `group_name` except `excluded`.
+    GroupExcept { group_name: str, excluded: Vec<str> }
+    /// All connections in any of `group_names`.
+    Groups { group_names: Vec<str> }
+    /// All connections associated with `user_id`.
+    User { user_id: str }
+    /// All connections associated with any of `user_ids`.
+    Users { user_ids: Vec<str> }
+}
+
+/// Clones a `ClientTarget`.
+pub fn ClientTarget.duplicate(t: ClientTarget) -> ClientTarget {
+    match t {
+        .All => .All
+        .AllExcept { excluded } => .AllExcept { excluded: clone_str_vec(excluded.view_of()) }
+        .Single { connection_id } => .Single { connection_id: connection_id.clone() }
+        .Multiple { connection_ids } => .Multiple { connection_ids: clone_str_vec(connection_ids.view_of()) }
+        .Group { group_name } => .Group { group_name: group_name.clone() }
+        .GroupExcept { group_name, excluded } => .GroupExcept {
+            group_name: group_name.clone()
+            excluded: clone_str_vec(excluded.view_of())
+        }
+        .Groups { group_names } => .Groups { group_names: clone_str_vec(group_names.view_of()) }
+        .User { user_id } => .User { user_id: user_id.clone() }
+        .Users { user_ids } => .Users { user_ids: clone_str_vec(user_ids.view_of()) }
+    }
+}
+
+/// Queued outbound client invocation command emitted by pure hub methods and flushed against
+/// `DefaultHubLifetimeManager` by `DefaultHubDispatcher`.
+@derive(Eq, Show)
+pub struct ClientSendCommand {
+    pub target: ClientTarget
+    pub method: str
+    pub args: Vec<EncodedArg>
+}
+
+/// Clones a `ClientSendCommand`.
+pub fn ClientSendCommand.duplicate(cmd: ClientSendCommand) -> ClientSendCommand {
+    ClientSendCommand {
+        target: cmd.target.duplicate()
+        method: cmd.method.clone()
+        args: clone_encoded_args(cmd.args.view_of())
+    }
+}
+
+/// Service seam for sending fire-and-forget invocations to targeted SignalR clients (`IClientProxy`).
+pub service ClientProxy {
+    /// Sends `method(args)` to the targeted client(s).
+    fn send_core(target: ClientTarget, method: str, args: [EncodedArg]) fails { ServerError }
+}
+
+/// Service seam for invoking a single client and awaiting its result (`ISingleClientProxy`).
+pub service SingleClientProxy {
+    /// Starts an invocation on `connection_id` expecting a return value, returning its invocation ID.
+    fn start_invoke(
+        connection_id: str,
+        method: str,
+        args: [EncodedArg],
+        return_type: ReturnTypeDescriptor,
+    ) -> str fails { ServerError }
+}
+
+/// Hand-writable multi-client proxy handle collecting outbound commands onto a buffer.
+pub struct ClientProxyHandle {
+    pub target: ClientTarget
+}
+
+/// Hand-writable single-client proxy handle enforcing a single connection ID target at compile time
+/// (prevents invoking broadcast targets for client results).
+pub struct SingleClientProxyHandle {
+    pub connection_id: str
+}
+
+/// Converts a `SingleClientProxyHandle` into a `ClientProxyHandle`.
+pub fn SingleClientProxyHandle.as_client_proxy(p: SingleClientProxyHandle) -> ClientProxyHandle {
+    ClientProxyHandle { target: .Single { connection_id: p.connection_id.clone() } }
+}
+
+/// Queues a `send` command on a `ClientProxyHandle`.
+pub fn ClientProxyHandle.send(
+    p: ClientProxyHandle,
+    mut buf: ClientCommandBuffer,
+    method: str,
+    args: Vec<EncodedArg>,
+) {
+    buf.push_send(p.target.duplicate(), method, args)
+}
+
+/// Queues a `send` command on a `ClientProxyHandle`, failing with `ServerError.Cancelled` if
+/// `cancel` is already cancelled.
+pub fn ClientProxyHandle.send_with_cancellation(
+    p: ClientProxyHandle,
+    mut buf: ClientCommandBuffer,
+    method: str,
+    args: Vec<EncodedArg>,
+    cancel: CancellationToken,
+) fails { ServerError } {
+    if cancel.is_cancelled() {
+        fail .Cancelled
+    }
+    buf.push_send(p.target.duplicate(), method, args)
+}
+
+/// Queues a `send` command on a `SingleClientProxyHandle`.
+pub fn SingleClientProxyHandle.send(
+    p: SingleClientProxyHandle,
+    mut buf: ClientCommandBuffer,
+    method: str,
+    args: Vec<EncodedArg>,
+) {
+    buf.push_send(.Single { connection_id: p.connection_id.clone() }, method, args)
+}
+
+/// Pure Sans-I/O client command collector attached to `HubMethodContext.clients`.
+pub struct ClientCommandBuffer {
+    priv commands: Vec<ClientSendCommand>
+}
+
+/// Creates an empty `ClientCommandBuffer`.
+pub fn ClientCommandBuffer.new() -> ClientCommandBuffer {
+    ClientCommandBuffer { commands: [] }
+}
+
+/// Appends a targeted `ClientSendCommand` to this buffer.
+pub fn ClientCommandBuffer.push_send(
+    mut b: ClientCommandBuffer,
+    target: ClientTarget,
+    method: str,
+    args: Vec<EncodedArg>,
+) {
+    b.commands.push(ClientSendCommand {
+        target: target.duplicate()
+        method: method.clone()
+        args: args.clone()
+    })
+}
+
+/// Drains all queued client commands.
+pub fn ClientCommandBuffer.drain(mut b: ClientCommandBuffer) -> Vec<ClientSendCommand> {
+    std.mem.take(mut b.commands)
+}
+
+/// Returns the number of queued commands.
+pub fn ClientCommandBuffer.len(b: ClientCommandBuffer) -> u64 {
+    b.commands.len()
+}
+
+/// Hand-writable `HubClients` selector builder (ASP.NET Core `IHubClients`).
+@derive(Copy, Eq, Show)
+pub struct HubClients {}
+
+/// Creates a `HubClients` selector.
+pub fn HubClients.new() -> HubClients {
+    HubClients {}
+}
+
+/// Targets all connected clients.
+pub fn HubClients.all(c: HubClients) -> ClientProxyHandle {
+    let _ = c
+    ClientProxyHandle { target: .All }
+}
+
+/// Targets all connected clients except `excluded`.
+pub fn HubClients.all_except(c: HubClients, excluded: Vec<str>) -> ClientProxyHandle {
+    let _ = c
+    ClientProxyHandle { target: .AllExcept { excluded: excluded.clone() } }
+}
+
+/// Targets a single connection (supporting `send` and client-result `invoke`).
+pub fn HubClients.client(c: HubClients, connection_id: str) -> SingleClientProxyHandle {
+    let _ = c
+    SingleClientProxyHandle { connection_id: connection_id.clone() }
+}
+
+/// Targets multiple specific connections.
+pub fn HubClients.clients(c: HubClients, connection_ids: Vec<str>) -> ClientProxyHandle {
+    let _ = c
+    ClientProxyHandle { target: .Multiple { connection_ids: connection_ids.clone() } }
+}
+
+/// Targets all connections in `group_name`.
+pub fn HubClients.group(c: HubClients, group_name: str) -> ClientProxyHandle {
+    let _ = c
+    ClientProxyHandle { target: .Group { group_name: group_name.clone() } }
+}
+
+/// Targets all connections in `group_name` except `excluded`.
+pub fn HubClients.group_except(
+    c: HubClients,
+    group_name: str,
+    excluded: Vec<str>,
+) -> ClientProxyHandle {
+    let _ = c
+    ClientProxyHandle {
+        target: .GroupExcept {
+            group_name: group_name.clone()
+            excluded: excluded.clone()
+        }
+    }
+}
+
+/// Targets all connections in any of `group_names`.
+pub fn HubClients.groups(c: HubClients, group_names: Vec<str>) -> ClientProxyHandle {
+    let _ = c
+    ClientProxyHandle { target: .Groups { group_names: group_names.clone() } }
+}
+
+/// Targets all connections belonging to `user_id`.
+pub fn HubClients.user(c: HubClients, user_id: str) -> ClientProxyHandle {
+    let _ = c
+    ClientProxyHandle { target: .User { user_id: user_id.clone() } }
+}
+
+/// Targets all connections belonging to any of `user_ids`.
+pub fn HubClients.users(c: HubClients, user_ids: Vec<str>) -> ClientProxyHandle {
+    let _ = c
+    ClientProxyHandle { target: .Users { user_ids: user_ids.clone() } }
+}
+
+/// Caller-relative `HubCallerClients` selector (ASP.NET Core `IHubCallerClients`).
+@derive(Eq, Show)
+pub struct HubCallerClients {
+    pub connection_id: str
+}
+
+/// Creates a `HubCallerClients` scoped to `connection_id`.
+pub fn HubCallerClients.new(connection_id: str) -> HubCallerClients {
+    HubCallerClients { connection_id: connection_id.clone() }
+}
+
+/// Targets the invoking caller (supporting client-result `invoke`).
+pub fn HubCallerClients.caller(c: HubCallerClients) -> SingleClientProxyHandle {
+    SingleClientProxyHandle { connection_id: c.connection_id.clone() }
+}
+
+/// Targets all connected clients except the invoking caller.
+pub fn HubCallerClients.others(c: HubCallerClients) -> ClientProxyHandle {
+    ClientProxyHandle { target: .AllExcept { excluded: [c.connection_id.clone()] } }
+}
+
+/// Targets all connections in `group_name` except the invoking caller.
+pub fn HubCallerClients.others_in_group(
+    c: HubCallerClients,
+    group_name: str,
+) -> ClientProxyHandle {
+    ClientProxyHandle {
+        target: .GroupExcept {
+            group_name: group_name.clone()
+            excluded: [c.connection_id.clone()]
+        }
+    }
+}
+
+/// Targets all connected clients.
+pub fn HubCallerClients.all(c: HubCallerClients) -> ClientProxyHandle {
+    let _ = c
+    ClientProxyHandle { target: .All }
+}
+
+/// Targets all connected clients except `excluded`.
+pub fn HubCallerClients.all_except(c: HubCallerClients, excluded: Vec<str>) -> ClientProxyHandle {
+    let _ = c
+    ClientProxyHandle { target: .AllExcept { excluded: excluded.clone() } }
+}
+
+/// Targets a single connection.
+pub fn HubCallerClients.client(c: HubCallerClients, connection_id: str) -> SingleClientProxyHandle {
+    let _ = c
+    SingleClientProxyHandle { connection_id: connection_id.clone() }
+}
+
+/// Targets multiple specific connections.
+pub fn HubCallerClients.clients(c: HubCallerClients, connection_ids: Vec<str>) -> ClientProxyHandle {
+    let _ = c
+    ClientProxyHandle { target: .Multiple { connection_ids: connection_ids.clone() } }
+}
+
+/// Targets a single group.
+pub fn HubCallerClients.group(c: HubCallerClients, group_name: str) -> ClientProxyHandle {
+    let _ = c
+    ClientProxyHandle { target: .Group { group_name: group_name.clone() } }
+}
+
+/// Targets a group excluding `excluded`.
+pub fn HubCallerClients.group_except(
+    c: HubCallerClients,
+    group_name: str,
+    excluded: Vec<str>,
+) -> ClientProxyHandle {
+    let _ = c
+    ClientProxyHandle {
+        target: .GroupExcept {
+            group_name: group_name.clone()
+            excluded: excluded.clone()
+        }
+    }
+}
+
+/// Targets multiple groups.
+pub fn HubCallerClients.groups(c: HubCallerClients, group_names: Vec<str>) -> ClientProxyHandle {
+    let _ = c
+    ClientProxyHandle { target: .Groups { group_names: group_names.clone() } }
+}
+
+/// Targets a single user.
+pub fn HubCallerClients.user(c: HubCallerClients, user_id: str) -> ClientProxyHandle {
+    let _ = c
+    ClientProxyHandle { target: .User { user_id: user_id.clone() } }
+}
+
+/// Targets multiple users.
+pub fn HubCallerClients.users(c: HubCallerClients, user_ids: Vec<str>) -> ClientProxyHandle {
+    let _ = c
+    ClientProxyHandle { target: .Users { user_ids: user_ids.clone() } }
+}

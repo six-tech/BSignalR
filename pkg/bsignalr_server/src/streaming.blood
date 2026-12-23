@@ -1,0 +1,285 @@
+namespace bsignalr_server
+
+/// Describes the expected item type and target receiver kind of a client-to-server upload stream.
+@derive(Eq, Show)
+pub struct StreamItemDescriptor {
+    /// Human-readable item type name (e.g. `"i64"`, `"str"`, `"Payload"`).
+    pub item_type_name: str
+    /// Expected target receiver kind (e.g. `"ChannelReader"` vs `"Stream"`).
+    pub target_type_name: str
+}
+
+/// Creates a `StreamItemDescriptor`.
+pub fn StreamItemDescriptor.new(item_type_name: str, target_type_name: str) -> StreamItemDescriptor {
+    StreamItemDescriptor {
+        item_type_name: item_type_name.clone()
+        target_type_name: target_type_name.clone()
+    }
+}
+
+/// Clones a `StreamItemDescriptor`.
+pub fn StreamItemDescriptor.duplicate(d: StreamItemDescriptor) -> StreamItemDescriptor {
+    StreamItemDescriptor {
+        item_type_name: d.item_type_name.clone()
+        target_type_name: d.target_type_name.clone()
+    }
+}
+
+/// One queued entry in a pure Sans-I/O upload stream receiver.
+@derive(Eq, Show)
+pub enum UploadStreamEntry {
+    Item { payload: bsignalr_protocol.Payload }
+    Error { error: ServerError }
+}
+
+/// Clones an `UploadStreamEntry`.
+pub fn UploadStreamEntry.duplicate(e: UploadStreamEntry) -> UploadStreamEntry {
+    match e {
+        .Item { payload } => .Item { payload: payload.duplicate() }
+        .Error { error } => .Error { error: error.clone() }
+    }
+}
+
+/// Pure Sans-I/O receiver snapshot for a client-to-server upload stream handed to a hub method.
+pub struct ClientStreamReceiver {
+    pub stream_id: str
+    priv items: Vec<UploadStreamEntry>
+    priv head: u64
+    priv closed: bool
+}
+
+/// Creates a new `ClientStreamReceiver` for `stream_id`.
+pub fn ClientStreamReceiver.new(stream_id: str) -> ClientStreamReceiver {
+    ClientStreamReceiver {
+        stream_id: stream_id.clone()
+        items: []
+        head: 0
+        closed: false
+    }
+}
+
+/// Creates a `ClientStreamReceiver` pre-populated with buffered entries.
+pub fn ClientStreamReceiver.from_entries(
+    stream_id: str,
+    items: Vec<UploadStreamEntry>,
+    closed: bool,
+) -> ClientStreamReceiver {
+    ClientStreamReceiver {
+        stream_id: stream_id.clone()
+        items: items.clone()
+        head: 0
+        closed
+    }
+}
+
+/// Returns whether this stream has been closed by the client or server.
+pub fn ClientStreamReceiver.is_closed(r: ClientStreamReceiver) -> bool {
+    r.closed
+}
+
+/// Returns the number of unread buffered items remaining.
+pub fn ClientStreamReceiver.len(r: ClientStreamReceiver) -> u64 {
+    r.items.len() - r.head
+}
+
+/// Pops the oldest buffered entry, or `.None` if empty.
+pub fn ClientStreamReceiver.try_recv(mut r: ClientStreamReceiver) -> Option<UploadStreamEntry> {
+    if r.head >= r.items.len() {
+        return .None
+    }
+    let entry = r.items[r.head].duplicate()
+    r.head += 1
+    .Some(move entry)
+}
+
+/// Drains all remaining entries from this receiver into a `Vec`.
+pub fn ClientStreamReceiver.drain_all(mut r: ClientStreamReceiver) -> Vec<UploadStreamEntry> {
+    let out: Vec<UploadStreamEntry> = []
+    while r.head < r.items.len() {
+        out.push(r.items[r.head].duplicate())
+        r.head += 1
+    }
+    out
+}
+
+priv struct TrackedStream {
+    descriptor: StreamItemDescriptor
+    items: Vec<UploadStreamEntry>
+    head: u64
+    closed: bool
+}
+
+/// Tracks active client-to-server upload streams for a single connection using `std.SecureMap`.
+/// Enforces bounded buffer capacity, backpressure, and unique stream IDs.
+pub struct StreamTracker {
+    priv stream_buffer_capacity: u64
+    priv streams: std.SecureMap<str, TrackedStream>
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates a new `StreamTracker` using the deterministic fallback `SipKey`.
+pub fn StreamTracker.new(stream_buffer_capacity: u64) -> StreamTracker {
+    StreamTracker.with_sip_key(stream_buffer_capacity, default_sip_key())
+}
+
+/// Creates a new `StreamTracker` with an explicit `SipKey` for untrusted stream IDs.
+pub fn StreamTracker.with_sip_key(
+    stream_buffer_capacity: u64,
+    sip_key: std.crypto.SipKey,
+) -> StreamTracker {
+    let cap: u64 = if stream_buffer_capacity < 1 { 1 } else { stream_buffer_capacity }
+    StreamTracker {
+        stream_buffer_capacity: cap
+        streams: std.SecureMap.with_key(sip_key)
+        sip_key
+    }
+}
+
+/// Returns the configured per-stream buffer capacity.
+pub fn StreamTracker.stream_buffer_capacity(t: StreamTracker) -> u64 {
+    t.stream_buffer_capacity
+}
+
+/// Registers a new upload stream with `stream_id`, rejecting duplicates with
+/// `ServerError.DuplicateStreamId`.
+pub fn StreamTracker.add_stream(
+    mut t: StreamTracker,
+    stream_id: str,
+    descriptor: StreamItemDescriptor,
+) fails { ServerError } {
+    if t.streams.contains_str(stream_id.clone()) {
+        fail .DuplicateStreamId { stream_id: stream_id.clone() }
+    }
+    t.streams.insert(
+        stream_id.clone(),
+        TrackedStream {
+            descriptor: descriptor.duplicate()
+            items: []
+            head: 0
+            closed: false
+        },
+    )
+}
+
+/// Pushes an incoming `Payload` item into `stream_id`, failing with `ServerError.Io` when the
+/// bounded buffer is full (backpressure) or `InvalidOperation` when the stream ID is unknown.
+pub fn StreamTracker.write_item(
+    mut t: StreamTracker,
+    stream_id: str,
+    item: bsignalr_protocol.Payload,
+) fails { ServerError } {
+    let .Some(idx) = t.streams.index_of_str_opt(stream_id.clone()) else {
+        fail .InvalidOperation { message: "Unknown upload stream ID '$stream_id'." }
+    }
+    let full = false
+    let is_closed = false
+    let cap: u64 = t.stream_buffer_capacity
+    t.streams.with_value_mut(idx) { mut ts =>
+        if ts.closed {
+            is_closed = true
+        } else if (ts.items.len() - ts.head) >= cap {
+            full = true
+        } else {
+            ts.items.push(.Item { payload: item.duplicate() })
+        }
+    }
+    if is_closed {
+        fail .InvalidOperation { message: "Upload stream ID '$stream_id' is already closed." }
+    }
+    if full {
+        fail .Io { message: "Upload stream '$stream_id' buffer capacity (${t.stream_buffer_capacity}) reached." }
+    }
+}
+
+/// Pops the oldest buffered item from `stream_id`, freeing buffer capacity for backpressured writers.
+pub fn StreamTracker.read_item(
+    mut t: StreamTracker,
+    stream_id: str,
+) -> Option<UploadStreamEntry> {
+    let .Some(idx) = t.streams.index_of_str_opt(stream_id) else {
+        return .None
+    }
+    let out: Option<UploadStreamEntry> = .None
+    t.streams.with_value_mut(idx) { mut ts =>
+        if ts.head < ts.items.len() {
+            out = .Some(ts.items[ts.head].duplicate())
+            ts.head += 1
+        }
+    }
+    out
+}
+
+/// Takes a snapshot `ClientStreamReceiver` of all currently buffered items for `stream_id`.
+pub fn StreamTracker.snapshot_receiver(
+    t: StreamTracker,
+    stream_id: str,
+) -> Option<ClientStreamReceiver> {
+    let .Some(ts) = t.streams.get_view_str(stream_id.clone()) else {
+        return .None
+    }
+    let entries: Vec<UploadStreamEntry> = []
+    for i in ts.head..ts.items.len() {
+        entries.push(ts.items[i].duplicate())
+    }
+    .Some(ClientStreamReceiver.from_entries(stream_id, entries, ts.closed))
+}
+
+/// Completes and removes `stream_id`, returning any unread entries (plus an optional trailing
+/// error entry if `error` is `.Some`).
+pub fn StreamTracker.complete(
+    mut t: StreamTracker,
+    stream_id: str,
+    error: Option<str>,
+) -> ClientStreamReceiver fails { ServerError } {
+    let .Some(ts) = t.streams.remove(stream_id.clone()) else {
+        fail .InvalidOperation { message: "Unknown upload stream ID '$stream_id'." }
+    }
+    let entries: Vec<UploadStreamEntry> = []
+    for i in ts.head..ts.items.len() {
+        entries.push(ts.items[i].duplicate())
+    }
+    if error is .Some(err_msg) {
+        entries.push(.Error { error: hub_exception_err(err_msg) })
+    }
+    ClientStreamReceiver.from_entries(stream_id, entries, true)
+}
+
+/// Completes and clears all active upload streams (e.g. on connection close).
+pub fn StreamTracker.complete_all(
+    mut t: StreamTracker,
+    error: Option<str>,
+) -> Vec<ClientStreamReceiver> {
+    let out: Vec<ClientStreamReceiver> = []
+    let keys = t.streams.keys_view()
+    let owned_keys = clone_str_vec(keys)
+    for i in 0..owned_keys.len() {
+        let sid = owned_keys[i].clone()
+        if t.streams.remove(sid.clone()) is .Some(ts) {
+            let entries: Vec<UploadStreamEntry> = []
+            for j in ts.head..ts.items.len() {
+                entries.push(ts.items[j].duplicate())
+            }
+            if error is .Some(err_msg) {
+                entries.push(.Error { error: hub_exception_err(err_msg) })
+            }
+            out.push(ClientStreamReceiver.from_entries(sid, entries, true))
+        }
+    }
+    out
+}
+
+/// Returns the `StreamItemDescriptor` for an active `stream_id`, if present.
+pub fn StreamTracker.get_item_descriptor(
+    t: StreamTracker,
+    stream_id: str,
+) -> Option<StreamItemDescriptor> {
+    match t.streams.get_view_str(stream_id) {
+        .Some(ts) => .Some(ts.descriptor.duplicate())
+        .None => .None
+    }
+}
+
+/// Returns the number of currently active upload streams.
+pub fn StreamTracker.active_count(t: StreamTracker) -> u64 {
+    t.streams.len()
+}

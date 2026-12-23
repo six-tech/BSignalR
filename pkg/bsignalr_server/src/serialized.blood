@@ -1,0 +1,573 @@
+namespace bsignalr_server
+
+/// A dynamically-typed SignalR hub method argument or return value ready for multi-protocol
+/// serialization (JSON and MessagePack). Byte buffers stay a single opaque argument element.
+@derive(Eq, Show)
+pub enum EncodedArg {
+    /// Raw valid JSON value text.
+    Json { raw: str }
+    /// Raw binary byte array (encoded as base64 in JSON or binary bin-ext in MessagePack).
+    Bytes { bytes: Vec<u8> }
+}
+
+/// Clones an `EncodedArg`.
+pub fn EncodedArg.duplicate(a: EncodedArg) -> EncodedArg {
+    match a {
+        .Json { raw } => .Json { raw: raw.clone() }
+        .Bytes { bytes } => .Bytes { bytes: copy_bytes(bytes.view_of()) }
+    }
+}
+
+/// Clones a slice of `EncodedArg`.
+pub fn clone_encoded_args(args: [EncodedArg]) -> Vec<EncodedArg> {
+    let out: Vec<EncodedArg> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        out.push(args[i].duplicate())
+    }
+    out
+}
+
+/// Wraps raw JSON text as an `EncodedArg`.
+pub fn EncodedArg.from_raw_json(raw: str) -> EncodedArg {
+    .Json { raw: raw.clone() }
+}
+
+/// Serializes any `std.Json` value into an `EncodedArg.Json`.
+pub fn EncodedArg.from_json<T: std.Json>(value: T) -> EncodedArg {
+    .Json { raw: std.json.encode(value) }
+}
+
+/// Wraps a `str` as a JSON string `EncodedArg`.
+pub fn EncodedArg.from_str(value: str) -> EncodedArg {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(value.len() + 2)
+    std.json.push_str(mut buf, value)
+    .Json { raw: buf.to_str() ?? "\"\"" }
+}
+
+/// Wraps an `i64` as a JSON number `EncodedArg`.
+pub fn EncodedArg.from_i64(value: i64) -> EncodedArg {
+    let s: str = ""
+    std.text.push_i64(mut s, value)
+    .Json { raw: s }
+}
+
+/// Wraps a `u64` as a JSON number `EncodedArg`.
+pub fn EncodedArg.from_u64(value: u64) -> EncodedArg {
+    let s: str = ""
+    std.text.push_u64(mut s, value)
+    .Json { raw: s }
+}
+
+/// Wraps a `bool` as a JSON boolean `EncodedArg`.
+pub fn EncodedArg.from_bool(value: bool) -> EncodedArg {
+    .Json { raw: if value { "true" } else { "false" } }
+}
+
+/// Wraps JSON `null`.
+pub fn EncodedArg.null() -> EncodedArg {
+    .Json { raw: "null" }
+}
+
+/// Wraps raw bytes as a single opaque binary argument (never expanded into multiple args).
+pub fn EncodedArg.from_bytes(bytes: [u8]) -> EncodedArg {
+    .Bytes { bytes: copy_bytes(bytes) }
+}
+
+priv fn write_msgpack_value_json(v: msgpack.Value, mut w: std.json.Writer) fails { ServerError } {
+    match v {
+        .Nil => w.null()
+        .Bool(b) => w.bool(b)
+        .Int(n) => w.i64(n)
+        .Uint(u) => w.u64(u)
+        .F32(f) => w.f32(f)
+        .F64(f) => w.f64(f)
+        .Str(s) => w.str(s)
+        .Bin(bs) => w.str(std.enc.base64_str(bs.view_of(), .Standard))
+        .Array(items) => {
+            w.array { mut aw =>
+                for i in 0..items.len() {
+                    write_msgpack_value_json(items[i], mut aw)?
+                }
+            }
+        }
+        .Map(entries) => {
+            w.object { mut ow =>
+                for i in 0..entries.len() {
+                    match entries[i].key {
+                        .Str(k) => ow.key(k)
+                        .Int(n) => ow.key("$n")
+                        .Uint(u) => ow.key("$u")
+                        .Bool(b) => ow.key("$b")
+                        _ => fail .Protocol { error: bsignalr_protocol.protocol_err("unsupported MessagePack map key") }
+                    }
+                    write_msgpack_value_json(entries[i].value, mut ow)?
+                }
+            }
+        }
+        .Ext(ext) => {
+            w.object { mut ow =>
+                ow.field_i64("extKind", ext.kind.to_i64())
+                ow.field_str("data", std.enc.base64_str(ext.data.view_of(), .Standard))
+            }
+        }
+        .Timestamp(ts) => {
+            w.object { mut ow =>
+                ow.field_i64("seconds", ts.seconds())
+                ow.field_u64("nanoseconds", ts.nanoseconds().to_u64())
+            }
+        }
+    }
+}
+
+/// Converts a `bsignalr_protocol.Payload` into an `EncodedArg`.
+pub fn EncodedArg.from_payload(p: bsignalr_protocol.Payload) -> EncodedArg fails { ServerError } {
+    match p {
+        .Json { raw } => .Json { raw: raw.clone() }
+        .MessagePack { bytes } => {
+            let val = try {
+                bsignalr_msgpack.decode_value(bytes.view_of())?
+            } catch {
+                e => fail from_protocol_err(e)
+            }
+            match val {
+                .Bin(b) => .Bytes { bytes: copy_bytes(b.view_of()) }
+                other => {
+                    let w = std.json.Writer.with_capacity(64)
+                    write_msgpack_value_json(other, mut w)?
+                    .Json { raw: w.finish() }
+                }
+            }
+        }
+    }
+}
+
+/// Decodes this `EncodedArg` into `T` via `std.json.decode`.
+pub fn EncodedArg.decode<T: std.Json>(a: EncodedArg) -> T fails { ServerError } {
+    match a {
+        .Json { raw } => {
+            try {
+                std.json.decode<T>(raw)?
+            } catch {
+                e => fail .InvalidArguments { message: e.format() }
+            }
+        }
+        .Bytes { bytes } => {
+            let w = std.json.Writer.with_capacity(bytes.len() * 4 + 2)
+            w.begin_array()
+            for i in 0..bytes.len() {
+                w.u64(bytes[i].to_u64())
+            }
+            w.end_array()
+            let arr_json = w.finish()
+            try {
+                std.json.decode<T>(arr_json)?
+            } catch {
+                e => fail .InvalidArguments { message: e.format() }
+            }
+        }
+    }
+}
+
+priv fn json_cursor_to_msgpack(c: std.json.Cursor) -> msgpack.Value fails { ServerError } {
+    let k = try {
+        c.kind()?
+    } catch {
+        e => fail .Internal { message: "JSON cursor error: ${e.format()}" }
+    }
+    match k {
+        .Null => .Nil
+        .Bool => {
+            let b = try { c.as_bool()? } catch { e => fail .Internal { message: e.format() } }
+            .Bool(b)
+        }
+        .Number => {
+            let raw_bytes = try { c.raw()? } catch { e => fail .Internal { message: e.format() } }
+            let raw_str = try { std.text.from_utf8_slice(raw_bytes)? } catch { std.Malformed { .. } => fail .Internal { message: "invalid UTF-8 in JSON number" } }
+            if raw_str.contains(".") || raw_str.contains("e") || raw_str.contains("E") {
+                let f = try { std.num.parse_f64(raw_str)? } catch { std.Malformed { .. } => fail .Internal { message: "invalid float JSON number" } }
+                .F64(f)
+            } else if raw_str.starts_with("-") {
+                let n = try { std.num.parse_i64(raw_str)? } catch {
+                    std.Malformed { .. } => fail .Internal { message: "invalid i64 JSON number" }
+                    std.Overflow { .. } => fail .Internal { message: "i64 JSON number overflow" }
+                }
+                if n < 0 { .Int(n) } else { .Uint(n.to_u64()) }
+            } else {
+                let u = try { std.num.parse_u64(raw_str)? } catch {
+                    std.Malformed { .. } => fail .Internal { message: "invalid u64 JSON number" }
+                    std.Overflow { .. } => fail .Internal { message: "u64 JSON number overflow" }
+                }
+                .Uint(u)
+            }
+        }
+        .Str => {
+            let s = try { c.as_str()? } catch { e => fail .Internal { message: e.format() } }
+            .Str(s)
+        }
+        .Array => {
+            let items: Vec<msgpack.Value> = []
+            let cur = c
+            while true {
+                let next = try { cur.next_elem()? } catch { e => fail .Internal { message: e.format() } }
+                let .Some(elem) = next else { break }
+                items.push(json_cursor_to_msgpack(elem)?)
+            }
+            .Array(move items)
+        }
+        .Object => {
+            let entries: Vec<msgpack.Entry> = []
+            let cur = c
+            while true {
+                let next = try { cur.next_field()? } catch { e => fail .Internal { message: e.format() } }
+                let .Some(f) = next else { break }
+                let key = try { std.json.key_str(f.key_raw)? } catch { e => fail .Internal { message: e.format() } }
+                let val = json_cursor_to_msgpack(f.value)?
+                entries.push(msgpack.Entry { key: .Str(key), value: val })
+            }
+            .Map(move entries)
+        }
+    }
+}
+
+/// Converts an `EncodedArg` into a protocol-specific `bsignalr_protocol.Payload`.
+pub fn EncodedArg.to_payload(
+    a: EncodedArg,
+    kind: bsignalr_protocol.HubProtocolKind,
+) -> bsignalr_protocol.Payload fails { ServerError } {
+    match (kind, a) {
+        (.Json, .Json { raw }) => .Json { raw: raw.clone() }
+        (.Json, .Bytes { bytes }) => {
+            let b64 = std.enc.base64_str(bytes.view_of(), .Standard)
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b64.len() + 2)
+            std.json.push_str(mut buf, b64)
+            .Json { raw: buf.to_str() ?? "\"\"" }
+        }
+        (.MessagePack, .Bytes { bytes }) => {
+            let raw_mp = try {
+                bsignalr_msgpack.encode_value(.Bin(copy_bytes(bytes.view_of())))?
+            } catch {
+                e => fail from_protocol_err(e)
+            }
+            .MessagePack { bytes: raw_mp }
+        }
+        (.MessagePack, .Json { raw }) => {
+            let jbytes = std.bytes.of_str(raw)
+            let outer = std.json.Cursor.new(jbytes.view_of())
+            let doc_opt = try {
+                outer.next_doc()?
+            } catch {
+                e => fail .Internal { message: "invalid JSON argument: ${e.format()}" }
+            }
+            let .Some(doc) = doc_opt else {
+                fail .Internal { message: "empty JSON argument" }
+            }
+            let mp_val = json_cursor_to_msgpack(doc)?
+            let mp_bytes = try {
+                bsignalr_msgpack.encode_value(mp_val)?
+            } catch {
+                e => fail from_protocol_err(e)
+            }
+            .MessagePack { bytes: mp_bytes }
+        }
+    }
+}
+
+/// High-level server outbound hub message before protocol-specific framing.
+@derive(Eq, Show)
+pub enum ServerHubMessage {
+    /// Hub invocation (`type: 1`).
+    Invocation {
+        invocation_id: Option<str>
+        target: str
+        arguments: Vec<EncodedArg>
+    }
+    /// Stream item (`type: 2`).
+    StreamItem {
+        invocation_id: str
+        item: EncodedArg
+    }
+    /// Completion (`type: 3`).
+    Completion {
+        invocation_id: str
+        error: Option<str>
+        result: Option<EncodedArg>
+    }
+    /// Keep-alive ping (`type: 6`).
+    Ping
+    /// Graceful or error close (`type: 7`).
+    Close {
+        error: Option<str>
+        allow_reconnect: bool
+    }
+    /// Stateful reconnect ack (`type: 8`).
+    Ack {
+        sequence_id: u64
+    }
+    /// Stateful reconnect sequence reset (`type: 9`).
+    Sequence {
+        sequence_id: u64
+    }
+}
+
+/// Clones a `ServerHubMessage`.
+pub fn ServerHubMessage.duplicate(m: ServerHubMessage) -> ServerHubMessage {
+    match m {
+        .Invocation { invocation_id, target, arguments } => .Invocation {
+            invocation_id: match invocation_id { .Some(s) => .Some(s.clone()), .None => .None }
+            target: target.clone()
+            arguments: clone_encoded_args(arguments.view_of())
+        }
+        .StreamItem { invocation_id, item } => .StreamItem {
+            invocation_id: invocation_id.clone()
+            item: item.duplicate()
+        }
+        .Completion { invocation_id, error, result } => .Completion {
+            invocation_id: invocation_id.clone()
+            error: match error { .Some(s) => .Some(s.clone()), .None => .None }
+            result: match result { .Some(v) => .Some(v.duplicate()), .None => .None }
+        }
+        .Ping => .Ping
+        .Close { error, allow_reconnect } => .Close {
+            error: match error { .Some(s) => .Some(s.clone()), .None => .None }
+            allow_reconnect
+        }
+        .Ack { sequence_id } => .Ack { sequence_id }
+        .Sequence { sequence_id } => .Sequence { sequence_id }
+    }
+}
+
+/// Returns the `bsignalr_protocol.MessageType` discriminator for a `ServerHubMessage`.
+pub fn ServerHubMessage.message_type(m: ServerHubMessage) -> bsignalr_protocol.MessageType {
+    match m {
+        .Invocation { .. } => .Invocation
+        .StreamItem { .. } => .StreamItem
+        .Completion { .. } => .Completion
+        .Ping => .Ping
+        .Close { .. } => .Close
+        .Ack { .. } => .Ack
+        .Sequence { .. } => .Sequence
+    }
+}
+
+/// Encodes a `ServerHubMessage` into framed wire bytes for the given `HubProtocolKind`.
+pub fn encode_server_hub_message(
+    kind: bsignalr_protocol.HubProtocolKind,
+    message: ServerHubMessage,
+) -> Vec<u8> fails { ServerError } {
+    let wire_msg: bsignalr_protocol.HubMessage = match message {
+        .Invocation { invocation_id, target, arguments } => {
+            let wire_args: Vec<bsignalr_protocol.Payload> = Vec.with_capacity(arguments.len())
+            for i in 0..arguments.len() {
+                wire_args.push(arguments[i].to_payload(kind)?)
+            }
+            .Invocation {
+                headers: Map.new()
+                invocation_id: match invocation_id { .Some(s) => .Some(s.clone()), .None => .None }
+                target: target.clone()
+                arguments: move wire_args
+                stream_ids: []
+            }
+        }
+        .StreamItem { invocation_id, item } => .StreamItem {
+            headers: Map.new()
+            invocation_id: invocation_id.clone()
+            item: item.to_payload(kind)?
+        }
+        .Completion { invocation_id, error, result } => {
+            let outcome: bsignalr_protocol.CompletionOutcome = match error {
+                .Some(err_msg) => .Error { message: err_msg.clone() }
+                .None => match result {
+                    .Some(res) => .Value { value: res.to_payload(kind)? }
+                    .None => .Void
+                }
+            }
+            .Completion {
+                headers: Map.new()
+                invocation_id: invocation_id.clone()
+                outcome
+            }
+        }
+        .Ping => .Ping
+        .Close { error, allow_reconnect } => .Close {
+            error: match error { .Some(s) => .Some(s.clone()), .None => .None }
+            allow_reconnect: .Some(allow_reconnect)
+        }
+        .Ack { sequence_id } => {
+            if sequence_id > std.i64.MAX.to_u64() {
+                fail .InvalidArguments { message: "Ack sequenceId overflows i64" }
+            }
+            .Ack { sequence_id: sequence_id.to_i64() }
+        }
+        .Sequence { sequence_id } => {
+            if sequence_id > std.i64.MAX.to_u64() {
+                fail .InvalidArguments { message: "Sequence sequenceId overflows i64" }
+            }
+            .Sequence { sequence_id: sequence_id.to_i64() }
+        }
+    }
+    match kind {
+        .Json => {
+            try {
+                bsignalr_protocol.encode_json_hub_message(wire_msg)?
+            } catch {
+                e => fail from_protocol_err(e)
+            }
+        }
+        .MessagePack => {
+            try {
+                bsignalr_msgpack.encode_hub_message(wire_msg)?
+            } catch {
+                e => fail from_protocol_err(e)
+            }
+        }
+    }
+}
+
+/// Service seam matching ASP.NET Core's `IHubProtocol` for server outbound encoding.
+pub service ServerHubProtocol {
+    fn name() -> str
+    fn version() -> u8
+    fn transfer_format() -> bsignalr_protocol.TransferFormat
+    fn is_version_supported(version: u8) -> bool
+    fn get_message_bytes(message: ServerHubMessage) -> Vec<u8> fails { ServerError }
+}
+
+/// JSON `ServerHubProtocol` layer.
+pub layer JsonServerProtocol: ServerHubProtocol {
+    fn name() -> str { "json" }
+    fn version() -> u8 { bsignalr_protocol.hub_protocol_version(.Json) }
+    fn transfer_format() -> bsignalr_protocol.TransferFormat { .Text }
+    fn is_version_supported(version: u8) -> bool {
+        bsignalr_protocol.hub_protocol_supports_version(.Json, version)
+    }
+    fn get_message_bytes(message: ServerHubMessage) -> Vec<u8> fails { ServerError } {
+        encode_server_hub_message(.Json, message)?
+    }
+}
+
+/// MessagePack `ServerHubProtocol` layer.
+pub layer MessagePackServerProtocol: ServerHubProtocol {
+    fn name() -> str { "messagepack" }
+    fn version() -> u8 { bsignalr_protocol.hub_protocol_version(.MessagePack) }
+    fn transfer_format() -> bsignalr_protocol.TransferFormat { .Binary }
+    fn is_version_supported(version: u8) -> bool {
+        bsignalr_protocol.hub_protocol_supports_version(.MessagePack, version)
+    }
+    fn get_message_bytes(message: ServerHubMessage) -> Vec<u8> fails { ServerError } {
+        encode_server_hub_message(.MessagePack, message)?
+    }
+}
+
+/// Pre-serialized hub message paired with its protocol name (`SerializedMessage`).
+@derive(Eq, Show)
+pub struct SerializedMessage {
+    pub protocol_name: str
+    pub serialized: Vec<u8>
+}
+
+/// Creates a `SerializedMessage`.
+pub fn SerializedMessage.new(protocol_name: str, serialized: [u8]) -> SerializedMessage {
+    SerializedMessage {
+        protocol_name: protocol_name.clone()
+        serialized: copy_bytes(serialized)
+    }
+}
+
+/// Clones a `SerializedMessage`.
+pub fn SerializedMessage.duplicate(m: SerializedMessage) -> SerializedMessage {
+    SerializedMessage {
+        protocol_name: m.protocol_name.clone()
+        serialized: copy_bytes(m.serialized.view_of())
+    }
+}
+
+/// Caches per-protocol serializations of a single `ServerHubMessage` across fan-out writes,
+/// matching ASP.NET Core's `SerializedHubMessage`.
+pub struct SerializedHubMessage {
+    priv message: Option<ServerHubMessage>
+    priv cached: Vec<SerializedMessage>
+}
+
+/// Creates a lazily-serialized wrapper around `message`.
+pub fn SerializedHubMessage.from_message(message: ServerHubMessage) -> SerializedHubMessage {
+    SerializedHubMessage {
+        message: .Some(message.duplicate())
+        cached: []
+    }
+}
+
+/// Creates a wrapper pre-populated with already-serialized protocol payloads.
+pub fn SerializedHubMessage.from_serialized(messages: Vec<SerializedMessage>) -> SerializedHubMessage {
+    SerializedHubMessage {
+        message: .None
+        cached: messages.clone()
+    }
+}
+
+/// Returns the original message's discriminator, if available.
+pub fn SerializedHubMessage.message_type(s: SerializedHubMessage) -> Option<bsignalr_protocol.MessageType> {
+    match s.message {
+        .Some(m) => .Some(m.message_type())
+        .None => .None
+    }
+}
+
+/// Returns the cached serialized bytes for `kind`, serializing once on cache miss.
+pub fn SerializedHubMessage.get_serialized_message(
+    mut s: SerializedHubMessage,
+    kind: bsignalr_protocol.HubProtocolKind,
+) -> Vec<u8> fails { ServerError } {
+    let pname = bsignalr_protocol.protocol_name(kind)
+    for i in 0..s.cached.len() {
+        if eq_ignore_ascii_case(s.cached[i].protocol_name, pname) {
+            return copy_bytes(s.cached[i].serialized.view_of())
+        }
+    }
+    let .Some(msg) = s.message else {
+        fail .UnsupportedProtocol {
+            protocol: "no pre-serialized payload available for protocol '$pname'"
+        }
+    }
+    let bytes = encode_server_hub_message(kind, msg)?
+    s.cached.push(SerializedMessage { protocol_name: pname, serialized: copy_bytes(bytes.view_of()) })
+    bytes
+}
+
+/// Returns all currently cached `SerializedMessage` entries.
+pub fn SerializedHubMessage.get_all_serializations(s: SerializedHubMessage) -> Vec<SerializedMessage> {
+    let out: Vec<SerializedMessage> = Vec.with_capacity(s.cached.len())
+    for i in 0..s.cached.len() {
+        out.push(s.cached[i].duplicate())
+    }
+    out
+}
+
+/// Service seam resolving hub protocols by name (`IHubProtocolResolver`).
+pub service HubProtocolResolver default HubProtocolResolver.Default {
+    fn all_protocols() -> Vec<bsignalr_protocol.HubProtocolKind>
+    fn get_protocol(
+        protocol_name: Option<str>,
+        supported_protocols: Option<[str]>,
+    ) -> Option<bsignalr_protocol.HubProtocolKind> fails { ServerError }
+}
+
+/// Default `HubProtocolResolver` supporting `json` and `messagepack`.
+pub layer HubProtocolResolver.Default: HubProtocolResolver {
+    fn all_protocols() -> Vec<bsignalr_protocol.HubProtocolKind> {
+        [.Json, .MessagePack]
+    }
+    fn get_protocol(
+        protocol_name: Option<str>,
+        supported_protocols: Option<[str]>,
+    ) -> Option<bsignalr_protocol.HubProtocolKind> fails { ServerError } {
+        let .Some(name) = protocol_name else {
+            fail .ArgumentNull { param: "protocolName" }
+        }
+        if supported_protocols is .Some(supported) {
+            if !str_vec_contains_ci(supported, name) {
+                return .None
+            }
+        }
+        bsignalr_protocol.hub_protocol_from_name(name)
+    }
+}

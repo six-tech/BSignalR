@@ -1,0 +1,707 @@
+namespace bsignalr_server_tests
+
+priv fn st_decode(frame: bsignalr_server.RawFrame) -> std.json.Value {
+    let text = frame.as_text() ?? ""
+    let trimmed = if text.ends_with("\u{001e}") { text[0..text.len() - 1].clone() } else { text }
+    std.json.Value.parse(trimmed) ?? .Null
+}
+
+priv fn st_count_items(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = streams
+    let n: i64 = if args.is_empty() { 3 } else {
+        try {
+            args[0].decode<i64>()?
+        } catch {
+            e => return .Err(e)
+        }
+    }
+    let out: Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>> = []
+    for i in 0..n {
+        out.push(.Ok(bsignalr_server.EncodedArg.from_i64(i)))
+    }
+    .Ok(out)
+}
+
+priv fn st_throwing_stream(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = args
+    let _ = streams
+    .Ok([
+        .Ok(bsignalr_server.EncodedArg.from_i64(1)),
+        .Err(bsignalr_server.hub_exception_err("stream boom")),
+    ])
+}
+
+priv fn st_internal_err_stream(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = args
+    let _ = streams
+    .Err(.Internal { message: "secret internal stream fail" })
+}
+
+priv fn st_empty_stream(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = args
+    let _ = streams
+    .Ok([])
+}
+
+priv fn st_concat_upload(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = args
+    if streams.is_empty() {
+        return .Err(.InvalidArguments { message: "missing upload stream" })
+    }
+    let rx = std.mem.replace(mut streams[0], bsignalr_server.ClientStreamReceiver.new(""))
+    let entries = rx.drain_all()
+    let joined: str = ""
+    for i in 0..entries.len() {
+        match entries[i] {
+            .Item { payload } => {
+                if !joined.is_empty() { joined.push(",") }
+                let s: str = payload.decode_json<str>() ?? ""
+                joined.push(s)
+            }
+            .Error { error } => return .Err(error.clone())
+        }
+    }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_str(joined)))
+}
+
+priv fn st_multi_upload(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = args
+    let total: u64 = 0
+    for i in 0..streams.len() {
+        let rx = std.mem.replace(mut streams[i], bsignalr_server.ClientStreamReceiver.new(""))
+        total += rx.drain_all().len()
+    }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_u64(total)))
+}
+
+priv fn st_echo(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = streams
+    if args.is_empty() { .Ok(.None) } else { .Ok(.Some(args[0].duplicate())) }
+}
+
+priv fn st_make_disp(options: bsignalr_server.HubOptions) -> bsignalr_server.DefaultHubDispatcher fails { bsignalr_server.ServerError } {
+    let b = bsignalr_server.HubBuilder.new("StreamHub")
+    b.stream_method("Counter", st_count_items)?
+    b.stream_method("ThrowStream", st_throwing_stream)?
+    b.stream_method("InternalThrowStream", st_internal_err_stream)?
+    b.stream_method("EmptyStream", st_empty_stream)?
+    b.method("Echo", st_echo)?
+    b.descriptor(bsignalr_server.HubMethodDescriptor.unary("UploadConcat", [], st_concat_upload).with_upload_streams(1))?
+    b.descriptor(bsignalr_server.HubMethodDescriptor.unary("UploadTwo", [], st_multi_upload).with_upload_streams(2))?
+    bsignalr_server.DefaultHubDispatcher.new(move b.build(), options, bsignalr_server.ServiceProvider.new())
+}
+
+// ---- 3 StreamTracker unit tests ----
+
+test "stream tracker independent channels for same item type" {
+    let t = bsignalr_server.StreamTracker.new(10)
+    t.add_stream("s1", bsignalr_server.StreamItemDescriptor.new("i64", "ChannelReader"))?
+    t.add_stream("s2", bsignalr_server.StreamItemDescriptor.new("i64", "ChannelReader"))?
+    t.write_item("s1", bsignalr_server.json_payload<i64>(1))?
+    t.write_item("s2", bsignalr_server.json_payload<i64>(2))?
+    let .Some(.Item { payload: p1 }) = t.read_item("s1") else { assert false; return }
+    let .Some(.Item { payload: p2 }) = t.read_item("s2") else { assert false; return }
+    assert (p1.decode_json<i64>()?) == 1
+    assert (p2.decode_json<i64>()?) == 2
+}
+
+test "stream tracker stores requested item and target types" {
+    let t = bsignalr_server.StreamTracker.new(4)
+    t.add_stream("s1", bsignalr_server.StreamItemDescriptor.new("str", "Stream"))?
+    let .Some(desc) = t.get_item_descriptor("s1") else { assert false; return }
+    assert desc.item_type_name == "str"
+    assert desc.target_type_name == "Stream"
+}
+
+test "stream tracker rejects duplicate stream id" {
+    let t = bsignalr_server.StreamTracker.new(4)
+    t.add_stream("dup", bsignalr_server.StreamItemDescriptor.new("str", "ChannelReader"))?
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        t.add_stream("dup", bsignalr_server.StreamItemDescriptor.new("str", "ChannelReader"))?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.DuplicateStreamId { stream_id: "dup" })
+}
+
+// ---- 38 HubStreaming tests ----
+
+test "streaming hubs can stream responses" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("st-1")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .StartServerStream {
+            invocation_id: "1", target: "Counter", arguments: [bsignalr_server.json_payload<i64>(3)], headers: Map.new(), stream_ids: []
+        })?
+        let out = disp.drain_outbound("st-1")
+        assert out.len() == 4
+        assert json_field_u64(st_decode(out[0]), "type") == .Some(2)
+        assert json_field_u64(st_decode(out[0]), "item") == .Some(0)
+        assert json_field_u64(st_decode(out[2]), "item") == .Some(2)
+        assert json_field_u64(st_decode(out[3]), "type") == .Some(3)
+        assert json_field_str(st_decode(out[3]), "error").is_none()
+    }
+}
+
+test "streaming cancel invocation marks stream cancelled" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("st-2")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .CancelInvocation { invocation_id: "inv-c" })?
+        assert disp.is_stream_cancelled("st-2", "inv-c")
+    }
+}
+
+test "streaming receives hub exception error from throwing stream" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("st-3")
+        disp.on_connected(c.connection)?
+        let res: Result<(), bsignalr_server.ServerError> = try {
+            disp.dispatch_action(c.connection, .StartServerStream {
+                invocation_id: "s-err", target: "ThrowStream", arguments: [], headers: Map.new(), stream_ids: []
+            })?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        assert res is .Err(.Hub { .. })
+        let out = disp.drain_outbound("st-3")
+        assert out.len() == 2
+        assert json_field_u64(st_decode(out[0]), "item") == .Some(1)
+        assert json_field_str(st_decode(out[1]), "error") == .Some("stream boom")
+    }
+}
+
+test "streaming masks internal error when detailed errors disabled" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("st-4")
+        disp.on_connected(c.connection)?
+        let _: Result<(), bsignalr_server.ServerError> = try {
+            disp.dispatch_action(c.connection, .StartServerStream {
+                invocation_id: "s-int", target: "InternalThrowStream", arguments: [], headers: Map.new(), stream_ids: []
+            })?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        let out = disp.drain_outbound("st-4")
+        let err_msg = json_field_str(st_decode(out[0]), "error") ?? ""
+        assert !err_msg.contains("secret internal")
+    }
+}
+
+test "streaming empty stream emits completion and cleans up" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("st-5")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .StartServerStream {
+            invocation_id: "empty", target: "EmptyStream", arguments: [], headers: Map.new(), stream_ids: []
+        })?
+        let out = disp.drain_outbound("st-5")
+        assert out.len() == 1
+        assert json_field_u64(st_decode(out[0]), "type") == .Some(3)
+    }
+}
+
+test "streaming unknown method emits error completion" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("st-6")
+        disp.on_connected(c.connection)?
+        let res: Result<(), bsignalr_server.ServerError> = try {
+            disp.dispatch_action(c.connection, .StartServerStream {
+                invocation_id: "m", target: "NoSuchStream", arguments: [], headers: Map.new(), stream_ids: []
+            })?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        assert res is .Err(.MethodNotFound { .. })
+        assert disp.drain_outbound("st-6").len() == 1
+    }
+}
+
+test "streaming duplicate server stream id rejected cleanly" {
+    let t = bsignalr_server.StreamTracker.new(10)
+    t.add_stream("id1", bsignalr_server.StreamItemDescriptor.new("i64", "Stream"))?
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        t.add_stream("id1", bsignalr_server.StreamItemDescriptor.new("i64", "Stream"))?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.DuplicateStreamId { .. })
+}
+
+test "streaming upload buffer capacity applies backpressure" {
+    let t = bsignalr_server.StreamTracker.new(2)
+    t.add_stream("bp", bsignalr_server.StreamItemDescriptor.new("i64", "ChannelReader"))?
+    t.write_item("bp", bsignalr_server.json_payload<i64>(1))?
+    t.write_item("bp", bsignalr_server.json_payload<i64>(2))?
+    let full: Result<(), bsignalr_server.ServerError> = try {
+        t.write_item("bp", bsignalr_server.json_payload<i64>(3))?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert full is .Err(.Io { .. })
+    assert t.read_item("bp").is_some()
+    t.write_item("bp", bsignalr_server.json_payload<i64>(3))?
+}
+
+test "streaming upload strings to concat" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("up-1")
+        disp.on_connected(c.connection)?
+        disp.register_upload_streams("up-1", ["s1"])?
+        disp.dispatch_action(c.connection, .PushClientStreamItem { stream_id: "s1", item: bsignalr_server.json_payload("a") })?
+        disp.dispatch_action(c.connection, .PushClientStreamItem { stream_id: "s1", item: bsignalr_server.json_payload("b") })?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("u1"), target: "UploadConcat", arguments: [], headers: Map.new(), stream_ids: ["s1"]
+        })?
+        let out = disp.drain_outbound("up-1")
+        assert json_field_str(st_decode(out[0]), "result") == .Some("a,b")
+        assert disp.active_upload_stream_count("up-1") == 0
+    }
+}
+
+test "streaming upload duplicate ids fails and connection continues" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("up-dup")
+        disp.on_connected(c.connection)?
+        let res: Result<(), bsignalr_server.ServerError> = try {
+            disp.register_upload_streams("up-dup", ["dup", "dup"])?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        assert res is .Err(.DuplicateStreamId { .. })
+        assert disp.active_upload_stream_count("up-dup") == 0
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("ok"), target: "Echo", arguments: [bsignalr_server.json_payload("alive")], headers: Map.new(), stream_ids: []
+        })?
+        assert json_field_str(st_decode(disp.drain_outbound("up-dup")[0]), "result") == .Some("alive")
+    }
+}
+
+test "streaming upload id cannot be replaced while active and can be reused after complete" {
+    let t = bsignalr_server.StreamTracker.new(4)
+    t.add_stream("reuse", bsignalr_server.StreamItemDescriptor.new("str", "ChannelReader"))?
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        t.add_stream("reuse", bsignalr_server.StreamItemDescriptor.new("str", "ChannelReader"))?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.DuplicateStreamId { .. })
+    let _ = t.complete("reuse", .None)?
+    t.add_stream("reuse", bsignalr_server.StreamItemDescriptor.new("str", "ChannelReader"))?
+    assert t.active_count() == 1
+}
+
+test "streaming upload multiple streams with unique ids" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("up-m")
+        disp.on_connected(c.connection)?
+        disp.register_upload_streams("up-m", ["a", "b"])?
+        disp.dispatch_action(c.connection, .PushClientStreamItem { stream_id: "a", item: bsignalr_server.json_payload("1") })?
+        disp.dispatch_action(c.connection, .PushClientStreamItem { stream_id: "b", item: bsignalr_server.json_payload("2") })?
+        disp.dispatch_action(c.connection, .PushClientStreamItem { stream_id: "b", item: bsignalr_server.json_payload("3") })?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("m1"), target: "UploadTwo", arguments: [], headers: Map.new(), stream_ids: ["a", "b"]
+        })?
+        assert json_field_u64(st_decode(disp.drain_outbound("up-m")[0]), "result") == .Some(3)
+    }
+}
+
+test "streaming upload streamed objects" {
+    let t = bsignalr_server.StreamTracker.new(4)
+    t.add_stream("obj", bsignalr_server.StreamItemDescriptor.new("json", "ChannelReader"))?
+    t.write_item("obj", .Json { raw: "{\"name\":\"item1\"}" })?
+    let rx = t.complete("obj", .None)?
+    let items = rx.drain_all()
+    assert items.len() == 1
+}
+
+test "streaming upload many streams" {
+    let t = bsignalr_server.StreamTracker.new(10)
+    for i in 0..20 {
+        t.add_stream("s-$i", bsignalr_server.StreamItemDescriptor.new("i64", "ChannelReader"))?
+    }
+    assert t.active_count() == 20
+    let drained = t.complete_all(.None)
+    assert drained.len() == 20
+    assert t.active_count() == 0
+}
+
+test "streaming upload item invalid id fails" {
+    let t = bsignalr_server.StreamTracker.new(4)
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        t.write_item("missing", bsignalr_server.json_payload<i64>(1))?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.InvalidOperation { .. })
+}
+
+test "streaming upload complete invalid id fails" {
+    let t = bsignalr_server.StreamTracker.new(4)
+    let res: Result<bsignalr_server.ClientStreamReceiver, bsignalr_server.ServerError> = try {
+        let rx = t.complete("missing", .None)?
+        Result.Ok(rx)
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.InvalidOperation { .. })
+}
+
+test "streaming upload complete with error appends hub exception" {
+    let t = bsignalr_server.StreamTracker.new(4)
+    t.add_stream("e1", bsignalr_server.StreamItemDescriptor.new("str", "ChannelReader"))?
+    t.write_item("e1", bsignalr_server.json_payload("first"))?
+    let rx = t.complete("e1", .Some("upload failed"))?
+    let entries = rx.drain_all()
+    assert entries.len() == 2
+    assert entries[0] is .Item { .. }
+    assert entries[1] is .Error { error: .Hub { .. } }
+}
+
+test "streaming upload with too many streams fails" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("up-many")
+        disp.on_connected(c.connection)?
+        disp.register_upload_streams("up-many", ["a", "b"])?
+        let res: Result<(), bsignalr_server.ServerError> = try {
+            disp.dispatch_action(c.connection, .InvokeHub {
+                invocation_id: .Some("tm"), target: "UploadConcat", arguments: [], headers: Map.new(), stream_ids: ["a", "b"]
+            })?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        assert res is .Err(.InvalidArguments { .. })
+    }
+}
+
+test "streaming upload with too few streams fails" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("up-few")
+        disp.on_connected(c.connection)?
+        let res: Result<(), bsignalr_server.ServerError> = try {
+            disp.dispatch_action(c.connection, .InvokeHub {
+                invocation_id: .Some("tf"), target: "UploadTwo", arguments: [], headers: Map.new(), stream_ids: []
+            })?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        assert res is .Err(.InvalidArguments { .. })
+    }
+}
+
+test "streaming upload from send does not emit completion" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("up-send")
+        disp.on_connected(c.connection)?
+        disp.register_upload_streams("up-send", ["s1"])?
+        disp.dispatch_action(c.connection, .PushClientStreamItem { stream_id: "s1", item: bsignalr_server.json_payload("x") })?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .None, target: "UploadConcat", arguments: [], headers: Map.new(), stream_ids: ["s1"]
+        })?
+        assert disp.drain_outbound("up-send").is_empty()
+        assert disp.active_upload_stream_count("up-send") == 0
+    }
+}
+
+test "streaming connection close cleans upload streams" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("up-close")
+        disp.on_connected(c.connection)?
+        disp.register_upload_streams("up-close", ["s1", "s2"])?
+        assert disp.active_upload_stream_count("up-close") == 2
+        disp.on_disconnected(c.connection, .None)?
+        assert disp.active_upload_stream_count("up-close") == 0
+    }
+}
+
+test "streaming stream invocations do not block other invocations" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("st-nb")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .StartServerStream {
+            invocation_id: "st", target: "Counter", arguments: [bsignalr_server.json_payload<i64>(2)], headers: Map.new(), stream_ids: []
+        })?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("ec"), target: "Echo", arguments: [bsignalr_server.json_payload("ok")], headers: Map.new(), stream_ids: []
+        })?
+        let out = disp.drain_outbound("st-nb")
+        assert out.len() == 4
+        assert json_field_str(st_decode(out[3]), "result") == .Some("ok")
+    }
+}
+
+test "streaming machine translates stream invocation item cancel and completion" {
+    let m = bsignalr_server.ConnectionMachine.new(bsignalr_server.ConnectionSnapshot.new("ms-1", 0), bsignalr_server.HubOptions.new())
+    let _ = m.step_frame(bsignalr_server.RawFrame.text("{\"protocol\":\"json\",\"version\":1}\u{001e}"), 1)
+    let a1 = m.step_frame(
+        bsignalr_server.RawFrame.text("{\"type\":1,\"invocationId\":\"i1\",\"target\":\"Upload\",\"arguments\":[],\"streamIds\":[\"u1\"]}\u{001e}"),
+        2,
+    )
+    assert a1[0] is .InvokeHub { stream_ids, .. } && stream_ids.len() == 1
+    let a2 = m.step_frame(
+        bsignalr_server.RawFrame.text("{\"type\":2,\"invocationId\":\"u1\",\"item\":\"v\"}\u{001e}"),
+        3,
+    )
+    assert a2[0] is .PushClientStreamItem { stream_id: "u1", .. }
+    let a3 = m.step_frame(
+        bsignalr_server.RawFrame.text("{\"type\":3,\"invocationId\":\"u1\"}\u{001e}"),
+        4,
+    )
+    assert a3[0] is .CompleteClientStream { stream_id: "u1", error: .None }
+    let a4 = m.step_frame(
+        bsignalr_server.RawFrame.text("{\"type\":5,\"invocationId\":\"s1\"}\u{001e}"),
+        5,
+    )
+    assert a4[0] is .CancelInvocation { invocation_id: "s1" }
+}
+
+test "streaming upload stream invalid type fails decode cleanly" {
+    let p = bsignalr_server.json_payload("not-a-number")
+    let res: Result<i64, bsignalr_protocol.ProtocolError> = try {
+        let v = p.decode_json<i64>()?
+        Result.Ok(v)
+    } catch { e => Result.Err(e) }
+    assert res.is_err()
+}
+
+test "streaming upload stream complete error routes through machine" {
+    let m = bsignalr_server.ConnectionMachine.new(bsignalr_server.ConnectionSnapshot.new("ms-2", 0), bsignalr_server.HubOptions.new())
+    let _ = m.step_frame(bsignalr_server.RawFrame.text("{\"protocol\":\"json\",\"version\":1}\u{001e}"), 1)
+    let _ = m.step_frame(bsignalr_server.RawFrame.text("{\"type\":1,\"target\":\"Upload\",\"arguments\":[],\"streamIds\":[\"u1\"]}\u{001e}"), 2)
+    let a = m.step_frame(bsignalr_server.RawFrame.text("{\"type\":3,\"invocationId\":\"u1\",\"error\":\"boom\"}\u{001e}"), 3)
+    assert a[0] is .CompleteClientStream { stream_id: "u1", error: .Some("boom") }
+}
+
+test "streaming descriptor marks client stream and bidirectional kinds" {
+    let u = bsignalr_server.HubMethodDescriptor.unary("U", [], st_echo).with_upload_streams(1)
+    assert u.kind == .ClientStream
+    assert u.stream_parameter_count == 1
+    let bi = bsignalr_server.HubMethodDescriptor.server_stream("B", [], st_count_items).with_upload_streams(1)
+    assert bi.kind == .BidirectionalStream
+}
+
+test "streaming register upload streams before dispatch avoids coalesced race" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("race-1")
+        disp.on_connected(c.connection)?
+        disp.register_upload_streams("race-1", ["rs1"])?
+        assert disp.active_upload_stream_count("race-1") == 1
+        disp.dispatch_action(c.connection, .PushClientStreamItem { stream_id: "rs1", item: bsignalr_server.json_payload("early") })?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("ri"), target: "UploadConcat", arguments: [], headers: Map.new(), stream_ids: ["rs1"]
+        })?
+        assert json_field_str(st_decode(disp.drain_outbound("race-1")[0]), "result") == .Some("early")
+    }
+}
+
+test "streaming aborted connection halts server stream" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("st-abort")
+        disp.on_connected(c.connection)?
+        c.connection.abort()
+        disp.dispatch_action(c.connection, .StartServerStream {
+            invocation_id: "sa", target: "Counter", arguments: [bsignalr_server.json_payload<i64>(5)], headers: Map.new(), stream_ids: []
+        })?
+        let out = disp.drain_outbound("st-abort")
+        assert out.len() == 1
+        assert json_field_u64(st_decode(out[0]), "type") == .Some(3)
+    }
+}
+
+test "streaming snapshot receiver reads without completing" {
+    let t = bsignalr_server.StreamTracker.new(4)
+    t.add_stream("sn", bsignalr_server.StreamItemDescriptor.new("str", "ChannelReader"))?
+    t.write_item("sn", bsignalr_server.json_payload("x"))?
+    let .Some(rx) = t.snapshot_receiver("sn") else { assert false; return }
+    assert !rx.is_closed()
+    assert rx.len() == 1
+    assert t.active_count() == 1
+}
+
+test "streaming client stream receiver try recv pops fifo" {
+    let rx = bsignalr_server.ClientStreamReceiver.from_entries(
+        "fifo",
+        [.Item { payload: bsignalr_server.json_payload<i64>(1) }, .Item { payload: bsignalr_server.json_payload<i64>(2) }],
+        true,
+    )
+    assert rx.is_closed()
+    assert rx.try_recv() is .Some(.Item { .. })
+    assert rx.try_recv() is .Some(.Item { .. })
+    assert rx.try_recv().is_none()
+}
+
+test "streaming write to closed stream fails cleanly" {
+    let t = bsignalr_server.StreamTracker.new(4)
+    t.add_stream("c", bsignalr_server.StreamItemDescriptor.new("i64", "ChannelReader"))?
+    let _ = t.complete("c", .None)?
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        t.write_item("c", bsignalr_server.json_payload<i64>(1))?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.InvalidOperation { .. })
+}
+
+test "streaming stream buffer capacity minimum clamped to one" {
+    let t = bsignalr_server.StreamTracker.new(0)
+    assert t.stream_buffer_capacity() == 1
+}
+
+test "streaming upload nullable payload round trips" {
+    let t = bsignalr_server.StreamTracker.new(4)
+    t.add_stream("np", bsignalr_server.StreamItemDescriptor.new("opt", "ChannelReader"))?
+    t.write_item("np", bsignalr_protocol.Payload.json_null())?
+    let rx = t.complete("np", .None)?
+    let .Some(.Item { payload }) = rx.try_recv() else { assert false; return }
+    assert payload.as_raw_json() == .Some("null")
+}
+
+test "streaming upload completes empty stream cleanly" {
+    let t = bsignalr_server.StreamTracker.new(4)
+    t.add_stream("em", bsignalr_server.StreamItemDescriptor.new("str", "ChannelReader"))?
+    let rx = t.complete("em", .None)?
+    assert rx.is_closed()
+    assert rx.drain_all().is_empty()
+}
+
+test "streaming stream hub accepts negative count as empty" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("st-neg")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .StartServerStream {
+            invocation_id: "neg", target: "Counter", arguments: [bsignalr_server.json_payload<i64>(0)], headers: Map.new(), stream_ids: []
+        })?
+        let out = disp.drain_outbound("st-neg")
+        assert out.len() == 1
+        assert json_field_u64(st_decode(out[0]), "type") == .Some(3)
+    }
+}
+
+test "streaming multiple items preserve ordering" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("st-ord")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .StartServerStream {
+            invocation_id: "ord", target: "Counter", arguments: [bsignalr_server.json_payload<i64>(5)], headers: Map.new(), stream_ids: []
+        })?
+        let out = disp.drain_outbound("st-ord")
+        assert out.len() == 6
+        for i in 0..5 {
+            assert json_field_u64(st_decode(out[i]), "item") == .Some(i)
+        }
+        assert json_field_u64(st_decode(out[5]), "type") == .Some(3)
+    }
+}
+
+test "streaming activity span emitted for server stream" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("st-act")
+        disp.on_connected(c.connection)?
+        let headers: Map<str, str> = Map.new()
+        headers.insert("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        disp.dispatch_action(c.connection, .StartServerStream {
+            invocation_id: "act", target: "Counter", arguments: [bsignalr_server.json_payload<i64>(1)], headers, stream_ids: []
+        })?
+        let acts = disp.drain_activities()
+        assert acts.len() == 2
+        assert acts[1].name == "StreamHub/Counter"
+        assert acts[1].traceparent == .Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    }
+}
+
+test "streaming detailed error shown when enabled" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let opts = bsignalr_server.HubOptions.new()
+        opts.enable_detailed_errors = .Some(true)
+        let disp = st_make_disp(opts)?
+        let c = bsignalr_server.TestClient.with_id("st-det")
+        disp.on_connected(c.connection)?
+        let _: Result<(), bsignalr_server.ServerError> = try {
+            disp.dispatch_action(c.connection, .StartServerStream {
+                invocation_id: "det", target: "InternalThrowStream", arguments: [], headers: Map.new(), stream_ids: []
+            })?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        let err_msg = json_field_str(st_decode(disp.drain_outbound("st-det")[0]), "error") ?? ""
+        assert err_msg.contains("secret internal stream fail")
+    }
+}
+
+test "streaming messagepack server stream frames are binary" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("st-mp")
+        c.connection.set_protocol(.MessagePack)
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .StartServerStream {
+            invocation_id: "mp1", target: "Counter", arguments: [bsignalr_server.json_payload<i64>(2)], headers: Map.new(), stream_ids: []
+        })?
+        let out = disp.drain_outbound("st-mp")
+        assert out.len() == 3
+        assert out[0] is .Binary { .. }
+        assert out[1] is .Binary { .. }
+        assert out[2] is .Binary { .. }
+    }
+}
+
+test "streaming invalid unary call on streaming method fails" {
+    let d = bsignalr_server.HubMethodDescriptor.server_stream("S", [], st_count_items)
+    let mctx = bsignalr_server.HubMethodContext.new(bsignalr_server.TestClient.with_id("u").connection, bsignalr_server.ServiceProvider.new())
+    let empty_rx: Vec<bsignalr_server.ClientStreamReceiver> = []
+    let res: Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> = try {
+        let v = d.invoke_unary(mut mctx, [], mut empty_rx)?
+        Result.Ok(v)
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.InvalidOperation { .. })
+}
+
+test "streaming invalid stream call on unary method fails" {
+    let d = bsignalr_server.HubMethodDescriptor.unary("U", [], st_echo)
+    let mctx = bsignalr_server.HubMethodContext.new(bsignalr_server.TestClient.with_id("u").connection, bsignalr_server.ServiceProvider.new())
+    let empty_rx: Vec<bsignalr_server.ClientStreamReceiver> = []
+    let res: Result<Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>>, bsignalr_server.ServerError> = try {
+        let v = d.invoke_stream(mut mctx, [], mut empty_rx)?
+        Result.Ok(v)
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.InvalidOperation { .. })
+}

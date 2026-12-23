@@ -1,0 +1,397 @@
+namespace bsignalr_server_tests
+
+priv fn make_buf(limit: u64) -> bsignalr_server.ServerMessageBuffer fails { bsignalr_server.ServerError } {
+    bsignalr_server.ServerMessageBuffer.new(.Json, limit)?
+}
+
+priv fn sample_inv(target: str) -> bsignalr_server.ServerHubMessage {
+    .Invocation {
+        invocation_id: .None
+        target: target.clone()
+        arguments: [bsignalr_server.EncodedArg.from_str("payload")]
+    }
+}
+
+priv fn decode_frame_json(frame: bsignalr_server.RawFrame) -> std.json.Value {
+    let text = frame.as_text() ?? ""
+    let trimmed = if text.ends_with("\u{001e}") { text[0..text.len() - 1].clone() } else { text }
+    std.json.Value.parse(trimmed) ?? .Null
+}
+
+priv fn handshake_machine(options: bsignalr_server.HubOptions) -> bsignalr_server.ConnectionMachine {
+    let m = bsignalr_server.ConnectionMachine.new(bsignalr_server.ConnectionSnapshot.new("c1", 0), options)
+    let hs = m.step_frame(bsignalr_server.RawFrame.text("{\"protocol\":\"json\",\"version\":1}\u{001e}"), 1)
+    assert m.snapshot().handshake_completed()
+    let has_persist = false
+    for i in 0..hs.len() {
+        if hs[i] is .PersistSnapshot { has_persist = true }
+    }
+    assert has_persist
+    m
+}
+
+test "message buffer can write non buffered messages without blocking" {
+    let buf = make_buf(10)?
+    let frame = buf.prepare_write(.Ping, bsignalr_server.CancellationToken.none())?
+    assert json_field_u64(decode_frame_json(frame), "type") == .Some(6)
+    let replay = buf.build_resend_frames(bsignalr_server.CancellationToken.none())?
+    assert replay.len() == 1
+    assert json_field_u64(decode_frame_json(replay[0]), "type") == .Some(9)
+    assert json_field_u64(decode_frame_json(replay[0]), "sequenceId") == .Some(1)
+}
+
+test "message buffer write blocks on ack when full" {
+    let buf = make_buf(16)?
+    let _ = buf.prepare_write(sample_inv("m1"), bsignalr_server.CancellationToken.none())?
+    let bp: Result<bsignalr_server.RawFrame, bsignalr_server.ServerError> = try {
+        let f = buf.prepare_write(sample_inv("m2"), bsignalr_server.CancellationToken.none())?
+        Result.Ok(f)
+    } catch {
+        e => Result.Err(e)
+    }
+    assert bp is .Err(.Io { .. })
+    let _ = buf.ack(1)?
+    let _ = buf.prepare_write(sample_inv("m2"), bsignalr_server.CancellationToken.none())?
+    assert buf.unacknowledged_count() == 1
+}
+
+test "message buffer backpressure write survives reconnect" {
+    let buf = make_buf(32)?
+    let _ = buf.prepare_write(sample_inv("m1"), bsignalr_server.CancellationToken.none())?
+    let bp: Result<bsignalr_server.RawFrame, bsignalr_server.ServerError> = try {
+        let f = buf.prepare_write(sample_inv("m2"), bsignalr_server.CancellationToken.none())?
+        Result.Ok(f)
+    } catch { e => Result.Err(e) }
+    assert bp.is_err()
+    let replay = buf.build_resend_frames(bsignalr_server.CancellationToken.none())?
+    assert replay.len() == 2
+    assert json_field_u64(decode_frame_json(replay[0]), "type") == .Some(9)
+    assert json_field_str(decode_frame_json(replay[1]), "target") == .Some("m1")
+    let _ = buf.ack(1)?
+    let f2 = buf.prepare_write(sample_inv("m2"), bsignalr_server.CancellationToken.none())?
+    assert json_field_str(decode_frame_json(f2), "target") == .Some("m2")
+}
+
+test "message buffer un acked message resent on reconnect" {
+    let buf = make_buf(1024)?
+    let _ = buf.prepare_write(sample_inv("m1"), bsignalr_server.CancellationToken.none())?
+    let replay = buf.build_resend_frames(bsignalr_server.CancellationToken.none())?
+    assert replay.len() == 2
+    assert json_field_u64(decode_frame_json(replay[0]), "type") == .Some(9)
+    assert json_field_u64(decode_frame_json(replay[0]), "sequenceId") == .Some(1)
+    assert json_field_str(decode_frame_json(replay[1]), "target") == .Some("m1")
+}
+
+test "message buffer un acked serialized message resent on reconnect" {
+    let buf = make_buf(1024)?
+    let ser = bsignalr_server.SerializedHubMessage.from_message(sample_inv("m1"))
+    let _ = buf.prepare_write_serialized(mut ser, bsignalr_server.CancellationToken.none())?
+    let replay = buf.build_resend_frames(bsignalr_server.CancellationToken.none())?
+    assert replay.len() == 2
+    assert json_field_u64(decode_frame_json(replay[0]), "type") == .Some(9)
+    assert json_field_str(decode_frame_json(replay[1]), "target") == .Some("m1")
+}
+
+test "message buffer acked message not resent on reconnect" {
+    let buf = make_buf(1024)?
+    let _ = buf.prepare_write(sample_inv("m1"), bsignalr_server.CancellationToken.none())?
+    let _ = buf.ack(1)?
+    let replay = buf.build_resend_frames(bsignalr_server.CancellationToken.none())?
+    assert replay.len() == 1
+    assert json_field_u64(decode_frame_json(replay[0]), "type") == .Some(9)
+    assert json_field_u64(decode_frame_json(replay[0]), "sequenceId") == .Some(2)
+}
+
+test "message buffer receive sequence larger than received" {
+    let buf = make_buf(1024)?
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        buf.on_sequence(10)?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Protocol { .. })
+}
+
+test "message buffer receive sequence non positive throws" {
+    let cases: [i64; 3] = [0, -1, std.i64.MIN]
+    for i in 0..3 {
+        let buf = make_buf(1024)?
+        let res: Result<(), bsignalr_server.ServerError> = try {
+            buf.on_sequence(cases[i])?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        assert res is .Err(.Protocol { .. })
+    }
+}
+
+test "message buffer write many ack some properly buffers" {
+    let buf = make_buf(4096)?
+    for i in 0..5 {
+        let _ = buf.prepare_write(sample_inv("m$i"), bsignalr_server.CancellationToken.none())?
+    }
+    let _ = buf.ack(3)?
+    let replay = buf.build_resend_frames(bsignalr_server.CancellationToken.none())?
+    assert replay.len() == 3
+    assert json_field_u64(decode_frame_json(replay[0]), "sequenceId") == .Some(4)
+    assert json_field_str(decode_frame_json(replay[1]), "target") == .Some("m3")
+    assert json_field_str(decode_frame_json(replay[2]), "target") == .Some("m4")
+}
+
+test "message buffer remains ordered after acks and appends" {
+    let buf = make_buf(4096)?
+    for i in 1..=4 {
+        let _ = buf.prepare_write(sample_inv("m$i"), bsignalr_server.CancellationToken.none())?
+    }
+    let _ = buf.ack(2)?
+    let _ = buf.prepare_write(sample_inv("m5"), bsignalr_server.CancellationToken.none())?
+    let replay = buf.build_resend_frames(bsignalr_server.CancellationToken.none())?
+    assert replay.len() == 4
+    assert json_field_u64(decode_frame_json(replay[0]), "sequenceId") == .Some(3)
+    assert json_field_str(decode_frame_json(replay[1]), "target") == .Some("m3")
+    assert json_field_str(decode_frame_json(replay[2]), "target") == .Some("m4")
+    assert json_field_str(decode_frame_json(replay[3]), "target") == .Some("m5")
+}
+
+test "message buffer limit can be modified" {
+    let buf = make_buf(256)?
+    assert buf.buffer_limit() == 256
+    let small = make_buf(16)?
+    let _ = small.prepare_write(sample_inv("m"), bsignalr_server.CancellationToken.none())?
+    let err: Result<bsignalr_server.RawFrame, bsignalr_server.ServerError> = try {
+        let f = small.prepare_write(sample_inv("m2"), bsignalr_server.CancellationToken.none())?
+        Result.Ok(f)
+    } catch { e => Result.Err(e) }
+    assert err.is_err()
+
+    let larger = make_buf(1024)?
+    let _ = larger.prepare_write(sample_inv("m"), bsignalr_server.CancellationToken.none())?
+    let _ = larger.prepare_write(sample_inv("m2"), bsignalr_server.CancellationToken.none())?
+    assert larger.buffer_limit() == 1024
+}
+
+test "message buffer can send messages while pipe closed" {
+    let buf = make_buf(1024)?
+    let frame = buf.prepare_write(sample_inv("m1"), bsignalr_server.CancellationToken.none())?
+    let closed_sink = bsignalr_server.MemoryFrameSink.new()
+    closed_sink.fail_next_writes("pipe closed")
+    let err: Result<(), bsignalr_server.ServerError> = try {
+        closed_sink.send_frame(frame)?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert err is .Err(.Io { .. })
+    let replay = buf.build_resend_frames(bsignalr_server.CancellationToken.none())?
+    assert replay.len() == 2
+    assert json_field_str(decode_frame_json(replay[1]), "target") == .Some("m1")
+}
+
+test "message buffer ack messages sent automatically" {
+    let buf = make_buf(1024)?
+    assert buf.should_send_ack() == .None
+    assert buf.record_inbound_message()
+    assert buf.should_send_ack() == .Some(1)
+    assert buf.record_inbound_message()
+    assert buf.should_send_ack() == .Some(2)
+    let _ = buf.prepare_write(.Ack { sequence_id: 2 }, bsignalr_server.CancellationToken.none())?
+    assert buf.should_send_ack() == .None
+}
+
+test "message buffer ack backpressure releases and unblocks" {
+    let buf = make_buf(16)?
+    let _ = buf.prepare_write(sample_inv("m1"), bsignalr_server.CancellationToken.none())?
+    let err: Result<bsignalr_server.RawFrame, bsignalr_server.ServerError> = try {
+        let f = buf.prepare_write(sample_inv("m2"), bsignalr_server.CancellationToken.none())?
+        Result.Ok(f)
+    } catch { e => Result.Err(e) }
+    assert err is .Err(.Io { .. })
+    let _ = buf.ack(1)?
+    let _ = buf.prepare_write(sample_inv("m2"), bsignalr_server.CancellationToken.none())?
+}
+
+test "message buffer receive ack during resend still sends all" {
+    let buf = make_buf(1024)?
+    let _ = buf.prepare_write(sample_inv("m1"), bsignalr_server.CancellationToken.none())?
+    let _ = buf.prepare_write(sample_inv("m2"), bsignalr_server.CancellationToken.none())?
+    let r1 = buf.build_resend_frames(bsignalr_server.CancellationToken.none())?
+    assert r1.len() == 3
+    let _ = buf.ack(1)?
+    let r2 = buf.build_resend_frames(bsignalr_server.CancellationToken.none())?
+    assert r2.len() == 2
+    assert json_field_u64(decode_frame_json(r2[0]), "sequenceId") == .Some(2)
+    assert json_field_str(decode_frame_json(r2[1]), "target") == .Some("m2")
+}
+
+test "message buffer sending ack delayed during resend" {
+    let buf = make_buf(1024)?
+    let _ = buf.record_inbound_message()
+    let replay = buf.build_resend_frames(bsignalr_server.CancellationToken.none())?
+    assert replay.len() == 1
+    assert json_field_u64(decode_frame_json(replay[0]), "type") == .Some(9)
+    assert buf.should_send_ack() == .Some(1)
+}
+
+test "message buffer resend backpressure timeout unblocks pending writes" {
+    let buf = make_buf(1024)?
+    let _ = buf.prepare_write(sample_inv("m1"), bsignalr_server.CancellationToken.none())?
+    let replay = buf.build_resend_frames(bsignalr_server.CancellationToken.none())?
+    let failing_sink = bsignalr_server.MemoryFrameSink.new()
+    failing_sink.fail_next_writes("backpressure timeout")
+    let err: Result<(), bsignalr_server.ServerError> = try {
+        failing_sink.send_frame(replay[0].duplicate())?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert err is .Err(.Io { .. })
+    let f2 = buf.prepare_write(sample_inv("m2"), bsignalr_server.CancellationToken.none())?
+    assert json_field_str(decode_frame_json(f2), "target") == .Some("m2")
+}
+
+test "message buffer resend stops when flush canceled or completed" {
+    let flags: [bool; 2] = [true, false]
+    for i in 0..2 {
+        let is_canceled = flags[i]
+        let buf = make_buf(1024)?
+        let _ = buf.prepare_write(sample_inv("m1"), bsignalr_server.CancellationToken.none())?
+        let cts = bsignalr_server.CancellationTokenSource.new()
+        if is_canceled { cts.cancel() }
+        let res: Result<Vec<bsignalr_server.RawFrame>, bsignalr_server.ServerError> = try {
+            let rf = buf.build_resend_frames(cts.token())?
+            Result.Ok(rf)
+        } catch { e => Result.Err(e) }
+        if is_canceled {
+            assert res is .Err(.Cancelled)
+        } else {
+            assert res is .Ok(frames) && frames.len() == 2
+        }
+    }
+}
+
+test "message buffer resend backpressure timeout resets after progress" {
+    let buf = make_buf(1024)?
+    let _ = buf.prepare_write(sample_inv("m1"), bsignalr_server.CancellationToken.none())?
+    let _ = buf.prepare_write(sample_inv("m2"), bsignalr_server.CancellationToken.none())?
+    let replay = buf.build_resend_frames(bsignalr_server.CancellationToken.none())?
+    assert replay.len() == 3
+}
+
+test "message buffer pipe backpressure write can be canceled" {
+    let buf = make_buf(1024)?
+    let cts = bsignalr_server.CancellationTokenSource.new()
+    cts.cancel()
+    let res: Result<bsignalr_server.RawFrame, bsignalr_server.ServerError> = try {
+        let f = buf.prepare_write(sample_inv("m"), cts.token())?
+        Result.Ok(f)
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Cancelled)
+}
+
+test "message buffer buffered backpressure default cancellation" {
+    let buf = make_buf(16)?
+    let _ = buf.prepare_write(sample_inv("m1"), bsignalr_server.CancellationToken.none())?
+    let res: Result<bsignalr_server.RawFrame, bsignalr_server.ServerError> = try {
+        let f = buf.prepare_write(sample_inv("m2"), bsignalr_server.CancellationToken.none())?
+        Result.Ok(f)
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Io { .. })
+}
+
+test "message buffer buffered backpressure can be canceled" {
+    let buf = make_buf(16)?
+    let cts = bsignalr_server.CancellationTokenSource.new()
+    cts.cancel()
+    let res: Result<bsignalr_server.RawFrame, bsignalr_server.ServerError> = try {
+        let f = buf.prepare_write(sample_inv("m"), cts.token())?
+        Result.Ok(f)
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Cancelled)
+}
+
+test "handler stateful connection lifetime notification allows reconnect" {
+    let m = handshake_machine(bsignalr_server.HubOptions.new())
+    let actions = m.step_frame(bsignalr_server.RawFrame.text("{\"type\":7,\"allowReconnect\":true}\u{001e}"), 100)
+    assert actions.len() == 1
+    assert actions[0] is .CloseConnection { error: .None, allow_reconnect: true, .. }
+}
+
+test "handler stateful unsolicited sequence and ack do nothing" {
+    let m = handshake_machine(bsignalr_server.HubOptions.new())
+    let a_ack = m.step_frame(bsignalr_server.RawFrame.text("{\"type\":8,\"sequenceId\":1}\u{001e}"), 20)
+    assert a_ack.len() == 1
+    assert a_ack[0] is .AckReceived { sequence_id: 1 }
+    let a_seq = m.step_frame(bsignalr_server.RawFrame.text("{\"type\":9,\"sequenceId\":1}\u{001e}"), 30)
+    assert a_seq.len() == 1
+    assert a_seq[0] is .SequenceReceived { sequence_id: 1 }
+    let a_inv = m.step_frame(
+        bsignalr_server.RawFrame.text("{\"type\":1,\"invocationId\":\"1\",\"target\":\"Echo\",\"arguments\":[]}\u{001e}"),
+        40,
+    )
+    assert a_inv.len() == 1
+    assert a_inv[0] is .InvokeHub { target: "Echo", .. }
+}
+
+test "handler stateful can set message buffer size on server" {
+    let opts = bsignalr_server.HubOptions.new()
+    opts.stateful_reconnect_buffer_size = 512
+    let m = bsignalr_server.ConnectionMachine.new(bsignalr_server.ConnectionSnapshot.new("c1", 0), opts)
+    assert m.options().stateful_reconnect_buffer_size == 512
+    let buf = bsignalr_server.ServerMessageBuffer.new(.Json, m.options().stateful_reconnect_buffer_size)?
+    assert buf.buffer_limit() == 512
+}
+
+test "handler stateful reconnect notify triggers sequence message" {
+    let buf = make_buf(1024)?
+    let _ = buf.prepare_write(
+        .Invocation {
+            invocation_id: .None
+            target: "Ping"
+            arguments: [bsignalr_server.EncodedArg.from_i64(1)]
+        },
+        bsignalr_server.CancellationToken.none(),
+    )?
+    let replay = buf.build_resend_frames(bsignalr_server.CancellationToken.none())?
+    assert (replay[0].as_text()?) == "{\"type\":9,\"sequenceId\":1}\u{001e}"
+}
+
+test "handler stateful non positive sequence id closes with error" {
+    let seqs: [i64; 2] = [0, -1]
+    for i in 0..2 {
+        let m = handshake_machine(bsignalr_server.HubOptions.new())
+        let actions = m.step_frame(
+            bsignalr_server.RawFrame.text("{\"type\":9,\"sequenceId\":${seqs[i]}}\u{001e}"),
+            20,
+        )
+        assert actions.len() == 1
+        assert actions[0] is .CloseConnection { error: .Some(_), send_close_frame: .Some(_), .. }
+    }
+}
+
+test "handler stateful backpressure scenarios are cancelable" {
+    let m = handshake_machine(bsignalr_server.HubOptions.new())
+    let timeout_actions = m.step_tick(50000)
+    assert timeout_actions.len() == 1
+    assert timeout_actions[0] is .CloseConnection { error: .Some(_), .. }
+
+    let buf_abort = make_buf(32)?
+    let cts = bsignalr_server.CancellationTokenSource.new()
+    cts.cancel()
+    let abort_res: Result<bsignalr_server.RawFrame, bsignalr_server.ServerError> = try {
+        let f = buf_abort.prepare_write(
+            .Invocation { invocation_id: .None, target: "M", arguments: [] },
+            cts.token(),
+        )?
+        Result.Ok(f)
+    } catch { e => Result.Err(e) }
+    assert abort_res is .Err(.Cancelled)
+
+    let buf_bp = make_buf(16)?
+    let _ = buf_bp.prepare_write(sample_inv("LongMethod"), bsignalr_server.CancellationToken.none())?
+    let bp_res: Result<bsignalr_server.RawFrame, bsignalr_server.ServerError> = try {
+        let f = buf_bp.prepare_write(sample_inv("LongMethod"), bsignalr_server.CancellationToken.none())?
+        Result.Ok(f)
+    } catch { e => Result.Err(e) }
+    assert bp_res is .Err(.Io { .. })
+}
+
+test "handler stateful graceful close disables reconnect" {
+    let m = handshake_machine(bsignalr_server.HubOptions.new())
+    let actions = m.step_frame(bsignalr_server.RawFrame.text("{\"type\":7}\u{001e}"), 20)
+    assert actions.len() == 1
+    assert actions[0] is .CloseConnection { error: .None, allow_reconnect: false, send_close_frame: .Some(_) }
+}

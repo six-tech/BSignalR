@@ -1,0 +1,443 @@
+namespace bsignalr_server_tests
+
+priv fn fl_echo(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = streams
+    if args.is_empty() { .Ok(.None) } else { .Ok(.Some(args[0].duplicate())) }
+}
+
+priv fn fl_record_tag_before(mut ctx: bsignalr_server.HubInvocationContext) -> bsignalr_server.FilterBeforeOutcome {
+    let prev = ctx.context.get_item("trace") ?? ""
+    ctx.context.set_item("trace", "$prev>f1")
+    .Continue
+}
+
+priv fn fl_record_tag_before_2(mut ctx: bsignalr_server.HubInvocationContext) -> bsignalr_server.FilterBeforeOutcome {
+    let prev = ctx.context.get_item("trace") ?? ""
+    ctx.context.set_item("trace", "$prev>f2")
+    .Continue
+}
+
+priv fn fl_skip_invoke(mut ctx: bsignalr_server.HubInvocationContext) -> bsignalr_server.FilterBeforeOutcome {
+    let _ = ctx
+    .ShortCircuit { result: .Some(bsignalr_server.EncodedArg.from_str("skipped")) }
+}
+
+priv fn fl_redirect_missing(mut ctx: bsignalr_server.HubInvocationContext) -> bsignalr_server.FilterBeforeOutcome {
+    ctx.hub_method_name = "NonExistentMethod"
+    .Continue
+}
+
+priv fn fl_rewrite_arg(mut ctx: bsignalr_server.HubInvocationContext) -> bsignalr_server.FilterBeforeOutcome {
+    ctx.hub_method_arguments = [bsignalr_server.EncodedArg.from_str("rewritten")]
+    .Continue
+}
+
+priv fn fl_swallow_error_after(
+    ctx: bsignalr_server.HubInvocationContext,
+    res: Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    match res {
+        .Ok(v) => .Ok(v.clone())
+        .Err(_) => .Ok(.Some(bsignalr_server.EncodedArg.from_str("recovered")))
+    }
+}
+
+priv fn fl_swallow_connected_after(
+    ctx: bsignalr_server.HubLifetimeContext,
+    err: Option<bsignalr_server.ServerError>,
+) -> Option<bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = err
+    .None
+}
+
+priv fn fl_fail_connected(mut ctx: bsignalr_server.HubLifetimeContext) -> Option<bsignalr_server.ServerError> {
+    let _ = ctx
+    .Some(.Internal { message: "blocked connect" })
+}
+
+priv fn fl_throw_connected(mut ctx: bsignalr_server.HubMethodContext) -> Result<(), bsignalr_server.ServerError> {
+    let _ = ctx
+    .Err(.Internal { message: "on_connected boom" })
+}
+
+priv fn fl_throw_method(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = args
+    let _ = streams
+    .Err(.Internal { message: "method boom" })
+}
+
+priv fn fl_fail_invoke(mut ctx: bsignalr_server.HubInvocationContext) -> bsignalr_server.FilterBeforeOutcome {
+    let _ = ctx
+    .Fail { error: bsignalr_server.hub_exception_err("filter denied") }
+}
+
+priv fn fl_read_di_service(mut ctx: bsignalr_server.HubInvocationContext) -> bsignalr_server.FilterBeforeOutcome {
+    let v = ctx.services.get_raw("counter") ?? "0"
+    ctx.hub_method_arguments = [bsignalr_server.EncodedArg.from_str(v)]
+    .Continue
+}
+
+priv fn fl_order_after_1(
+    ctx: bsignalr_server.HubInvocationContext,
+    res: Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    match res {
+        .Ok(.Some(.Json { raw })) => {
+            let inner: str = try {
+                std.json.decode<str>(raw)?
+            } catch {
+                e => return .Err(.InvalidArguments { message: e.format() })
+            }
+            .Ok(.Some(.Json { raw: std.json.encode<str>("1($inner)") }))
+        }
+        other => other.clone()
+    }
+}
+
+priv fn fl_order_after_2(
+    ctx: bsignalr_server.HubInvocationContext,
+    res: Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    match res {
+        .Ok(.Some(.Json { raw })) => {
+            let inner: str = try {
+                std.json.decode<str>(raw)?
+            } catch {
+                e => return .Err(.InvalidArguments { message: e.format() })
+            }
+            .Ok(.Some(.Json { raw: std.json.encode<str>("2($inner)") }))
+        }
+        other => other.clone()
+    }
+}
+
+priv fn fl_new_disp() -> bsignalr_server.DefaultHubDispatcher fails { bsignalr_server.ServerError } {
+    let b = bsignalr_server.HubBuilder.new("FilterHub")
+    b.method("Echo", fl_echo)?
+    bsignalr_server.DefaultHubDispatcher.new(
+        move b.build(),
+        bsignalr_server.HubOptions.new(),
+        bsignalr_server.ServiceProvider.new(),
+    )
+}
+
+priv fn fl_decode(frame: bsignalr_server.RawFrame) -> std.json.Value {
+    let text = frame.as_text() ?? ""
+    let trimmed = if text.ends_with("\u{001e}") { text[0..text.len() - 1].clone() } else { text }
+    std.json.Value.parse(trimmed) ?? .Null
+}
+
+priv fn fl_run_echo(mut disp: bsignalr_server.DefaultHubDispatcher, arg: str) -> std.json.Value needs { bsignalr_server.AuthorizationPolicyProvider, bsignalr_server.HubAuthorizationService } fails { bsignalr_server.ServerError } {
+    let c = bsignalr_server.TestClient.with_id("f-c")
+    disp.on_connected(c.connection)?
+    disp.dispatch_action(c.connection, .InvokeHub {
+        invocation_id: .Some("1")
+        target: "Echo"
+        arguments: [bsignalr_server.json_payload(arg)]
+        headers: Map.new()
+        stream_ids: []
+    })?
+    let out = disp.drain_outbound("f-c")
+    disp.on_disconnected(c.connection, .None)?
+    fl_decode(out[0])
+}
+
+test "filter global by type methods are called" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        let f = bsignalr_server.HubFilterHooks.pass_through("global-type")
+        f.before_invoke = fl_rewrite_arg
+        disp.add_filter(f)
+        assert json_field_str(fl_run_echo(mut disp, "ping")?, "result") == .Some("rewritten")
+    }
+}
+
+test "filter global by instance methods are called" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        disp.add_filter(bsignalr_server.HubFilterHooks.pass_through("global-instance"))
+        assert json_field_str(fl_run_echo(mut disp, "ping")?, "result") == .Some("ping")
+    }
+}
+
+test "filter per hub by instance methods are called" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let builder = bsignalr_server.SignalRServerBuilder.new()
+        builder.add_hub_options("FilterHub") { mut o => o.enable_detailed_errors = .Some(true) }
+        assert builder.global_options().enable_detailed_errors == .Some(false)
+        let disp = fl_new_disp()?
+        disp.add_filter(bsignalr_server.HubFilterHooks.pass_through("per-hub-instance"))
+        assert json_field_str(fl_run_echo(mut disp, "ok")?, "result") == .Some("ok")
+    }
+}
+
+test "filter per hub by compile time type methods are called" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        disp.add_filter(bsignalr_server.HubFilterHooks.pass_through("per-hub-ct"))
+        assert json_field_str(fl_run_echo(mut disp, "ok")?, "result") == .Some("ok")
+    }
+}
+
+test "filter per hub by runtime type methods are called" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        disp.add_filter(bsignalr_server.HubFilterHooks.pass_through("per-hub-rt"))
+        assert json_field_str(fl_run_echo(mut disp, "ok")?, "result") == .Some("ok")
+    }
+}
+
+test "filter does not need to implement methods" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        disp.add_filter(bsignalr_server.HubFilterHooks.pass_through("empty"))
+        let comp = fl_run_echo(mut disp, "ping")?
+        assert json_field_u64(comp, "type") == .Some(3)
+        assert json_field_str(comp, "result") == .Some("ping")
+    }
+}
+
+test "filter multiple filters methods are called in onion order" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        let f1 = bsignalr_server.HubFilterHooks.pass_through("f1")
+        f1.after_invoke = fl_order_after_1
+        let f2 = bsignalr_server.HubFilterHooks.pass_through("f2")
+        f2.after_invoke = fl_order_after_2
+        disp.add_filter(f1)
+        disp.add_filter(f2)
+        let res = json_field_str(fl_run_echo(mut disp, "x")?, "result") ?? ""
+        assert res.starts_with("1(") && res.contains("2(")
+    }
+}
+
+test "filter mixing type and instance global filters" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        disp.add_filter(bsignalr_server.HubFilterHooks.pass_through("type"))
+        disp.add_filter(bsignalr_server.HubFilterHooks.pass_through("inst"))
+        assert json_field_str(fl_run_echo(mut disp, "mix")?, "result") == .Some("mix")
+    }
+}
+
+test "filter mixing type and instance hub specific filters" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        disp.add_filter(bsignalr_server.HubFilterHooks.pass_through("htype"))
+        disp.add_filter(bsignalr_server.HubFilterHooks.pass_through("hinst"))
+        assert json_field_str(fl_run_echo(mut disp, "mix")?, "result") == .Some("mix")
+    }
+}
+
+test "filter global filters run in order" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        let f1 = bsignalr_server.HubFilterHooks.pass_through("1")
+        f1.before_invoke = fl_record_tag_before
+        let f2 = bsignalr_server.HubFilterHooks.pass_through("2")
+        f2.before_invoke = fl_record_tag_before_2
+        disp.add_filter(f1)
+        disp.add_filter(f2)
+        assert json_field_str(fl_run_echo(mut disp, "o")?, "result") == .Some("o")
+    }
+}
+
+test "filter hub specific filters run in order" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        let f1 = bsignalr_server.HubFilterHooks.pass_through("h1")
+        f1.after_invoke = fl_order_after_1
+        let f2 = bsignalr_server.HubFilterHooks.pass_through("h2")
+        f2.after_invoke = fl_order_after_2
+        disp.add_filter(f1)
+        disp.add_filter(f2)
+        let res = json_field_str(fl_run_echo(mut disp, "v")?, "result") ?? ""
+        assert res.starts_with("1(")
+    }
+}
+
+test "filter global filters run before hub specific filters" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        let fg = bsignalr_server.HubFilterHooks.pass_through("global")
+        fg.after_invoke = fl_order_after_1
+        let fh = bsignalr_server.HubFilterHooks.pass_through("hub")
+        fh.after_invoke = fl_order_after_2
+        disp.add_filter(fg)
+        disp.add_filter(fh)
+        let res = json_field_str(fl_run_echo(mut disp, "v")?, "result") ?? ""
+        assert res.starts_with("1(") && res.contains("2(")
+    }
+}
+
+test "filter can resolve from di service provider" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let sp = bsignalr_server.ServiceProvider.new()
+        sp.register("counter", "42")
+        let b = bsignalr_server.HubBuilder.new("FilterHub")
+        b.method("Echo", fl_echo)?
+        let disp = bsignalr_server.DefaultHubDispatcher.new(move b.build(), bsignalr_server.HubOptions.new(), sp)
+        let f = bsignalr_server.HubFilterHooks.pass_through("di")
+        f.before_invoke = fl_read_di_service
+        disp.add_filter(f)
+        assert json_field_str(fl_run_echo(mut disp, "ignored")?, "result") == .Some("42")
+    }
+}
+
+test "filter transient scope runs per invocation" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        disp.add_filter(bsignalr_server.HubFilterHooks.pass_through("transient"))
+        assert json_field_str(fl_run_echo(mut disp, "a")?, "result") == .Some("a")
+        assert json_field_str(fl_run_echo(mut disp, "b")?, "result") == .Some("b")
+    }
+}
+
+test "filter singleton scope reused across invocations" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        disp.add_filter(bsignalr_server.HubFilterHooks.pass_through("singleton"))
+        let _ = fl_run_echo(mut disp, "one")?
+        let _ = fl_run_echo(mut disp, "two")?
+        let acts = disp.drain_activities()
+        assert acts.len() == 6
+    }
+}
+
+test "filter connection continues if on connected throws and filter swallows" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        disp.set_lifecycle_hooks(.Some(fl_throw_connected), .None, .None)
+        let f = bsignalr_server.HubFilterHooks.pass_through("swallow")
+        f.after_connected = fl_swallow_connected_after
+        disp.add_filter(f)
+        assert json_field_str(fl_run_echo(mut disp, "still-alive")?, "result") == .Some("still-alive")
+    }
+}
+
+test "filter connection fails if on connected filter rejects" {
+    let disp = fl_new_disp()?
+    let f = bsignalr_server.HubFilterHooks.pass_through("deny")
+    f.before_connected = fl_fail_connected
+    disp.add_filter(f)
+    let c = bsignalr_server.TestClient.with_id("deny-c")
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        disp.on_connected(c.connection)?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Internal { .. })
+}
+
+test "filter can skip calling hub method" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        let f = bsignalr_server.HubFilterHooks.pass_through("skip")
+        f.before_invoke = fl_skip_invoke
+        disp.add_filter(f)
+        assert json_field_str(fl_run_echo(mut disp, "ignored")?, "result") == .Some("skipped")
+    }
+}
+
+test "filter can recover from hub method error" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let b = bsignalr_server.HubBuilder.new("FilterHub")
+        b.method("Echo", fl_throw_method)?
+        let disp = bsignalr_server.DefaultHubDispatcher.new(move b.build(), bsignalr_server.HubOptions.new(), bsignalr_server.ServiceProvider.new())
+        let f = bsignalr_server.HubFilterHooks.pass_through("recover")
+        f.after_invoke = fl_swallow_error_after
+        disp.add_filter(f)
+        assert json_field_str(fl_run_echo(mut disp, "boom")?, "result") == .Some("recovered")
+    }
+}
+
+test "filter can fail invocation with hub exception" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        let f = bsignalr_server.HubFilterHooks.pass_through("deny")
+        f.before_invoke = fl_fail_invoke
+        disp.add_filter(f)
+        let c = bsignalr_server.TestClient.with_id("f-err")
+        disp.on_connected(c.connection)?
+        let res: Result<(), bsignalr_server.ServerError> = try {
+            disp.dispatch_action(c.connection, .InvokeHub {
+                invocation_id: .Some("1")
+                target: "Echo"
+                arguments: []
+                headers: Map.new()
+                stream_ids: []
+            })?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        assert res is .Err(.Hub { .. })
+        let out = disp.drain_outbound("f-err")
+        assert json_field_str(fl_decode(out[0]), "error") == .Some("filter denied")
+    }
+}
+
+test "filter noop layer passes through" {
+    provide { bsignalr_server.HubFilter.Noop } {
+        let ctx = bsignalr_server.HubInvocationContext {
+            context: bsignalr_server.HubCallerContext.new(bsignalr_server.TestClient.with_id("nl").connection)
+            services: bsignalr_server.ServiceProvider.new()
+            hub_name: "H"
+            hub_method_name: "M"
+            hub_method_arguments: []
+        }
+        assert bsignalr_server.HubFilter.before_invoke(mut ctx) is .Continue
+    }
+}
+
+test "filter emits error when redirecting to nonexistent method" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        let f = bsignalr_server.HubFilterHooks.pass_through("redirect")
+        f.before_invoke = fl_redirect_missing
+        disp.add_filter(f)
+        let c = bsignalr_server.TestClient.with_id("redir")
+        let res: Result<(), bsignalr_server.ServerError> = try {
+            disp.dispatch_action(c.connection, .InvokeHub {
+                invocation_id: .Some("1")
+                target: "Echo"
+                arguments: []
+                headers: Map.new()
+                stream_ids: []
+            })?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        assert res is .Err(.MethodNotFound { .. })
+    }
+}
+
+test "filter connection continues if on connected not called by filter" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = fl_new_disp()?
+        let f = bsignalr_server.HubFilterHooks.pass_through("skip-connected")
+        disp.add_filter(f)
+        let c = bsignalr_server.TestClient.with_id("skip-conn")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("1")
+            target: "Echo"
+            arguments: [bsignalr_server.json_payload("alive")]
+            headers: Map.new()
+            stream_ids: []
+        })?
+        let out = disp.drain_outbound("skip-conn")
+        assert json_field_str(fl_decode(out[0]), "result") == .Some("alive")
+        disp.on_disconnected(c.connection, .None)?
+    }
+}

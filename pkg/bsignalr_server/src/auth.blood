@@ -1,0 +1,598 @@
+namespace bsignalr_server
+
+/// Standard `NameIdentifier` claim URI used by ASP.NET Core's `DefaultUserIdProvider`.
+pub const CLAIM_NAME_IDENTIFIER: str =
+    "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier"
+/// Standard `Name` claim URI.
+pub const CLAIM_NAME: str = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name"
+/// Standard `UPN` claim URI.
+pub const CLAIM_UPN: str = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn"
+/// Standard `Role` claim URI.
+pub const CLAIM_ROLE: str = "http://schemas.microsoft.com/ws/2008/06/identity/claims/role"
+/// Default local authority issuer name.
+pub const DEFAULT_ISSUER: str = "LOCAL AUTHORITY"
+
+/// A single identity claim (`claim_type`, `value`, `issuer`).
+@derive(Eq, Hash, Show)
+pub struct Claim {
+    /// Claim type (e.g. `"sub"`, `CLAIM_NAME_IDENTIFIER`, `"role"`).
+    pub claim_type: str
+    /// Claim value.
+    pub value: str
+    /// Claim issuer (defaults to `DEFAULT_ISSUER`).
+    pub issuer: str = DEFAULT_ISSUER
+}
+
+/// Creates a claim with the default issuer.
+pub fn Claim.new(claim_type: str, value: str) -> Claim {
+    Claim { claim_type: claim_type.clone(), value: value.clone(), issuer: DEFAULT_ISSUER }
+}
+
+/// Creates a claim with an explicit issuer.
+pub fn Claim.with_issuer(claim_type: str, value: str, issuer: str) -> Claim {
+    Claim { claim_type: claim_type.clone(), value: value.clone(), issuer: issuer.clone() }
+}
+
+/// Clones a `Claim`.
+pub fn Claim.duplicate(c: Claim) -> Claim {
+    Claim { claim_type: c.claim_type.clone(), value: c.value.clone(), issuer: c.issuer.clone() }
+}
+
+/// Kind of identity carried by `ClaimsIdentity`, preserving ASP.NET Core identity binding rules.
+@derive(Eq, Hash, Show)
+pub enum IdentityKind {
+    /// Standard `ClaimsIdentity` (Bearer/JWT/Cookie/etc.).
+    Standard
+    /// Generic named identity (`GenericIdentity`).
+    Generic
+    /// Windows/Negotiate/NTLM identity (rejected by auth refresh by default).
+    Windows
+    /// Custom `IIdentity` implementation with a custom type name.
+    Custom { name: str }
+}
+
+/// A single identity within a `ClaimsPrincipal`.
+@derive(Eq, Show)
+pub struct ClaimsIdentity {
+    /// Optional identity name.
+    pub name: Option<str>
+    /// Authentication scheme / type.
+    pub authentication_type: Option<str>
+    /// Explicit authentication flag.
+    pub is_authenticated: bool
+    /// Identity kind (`Standard`, `Generic`, `Windows`, `Custom`).
+    pub kind: IdentityKind
+    /// Claims belonging to this identity.
+    pub claims: Vec<Claim>
+}
+
+/// Clones a `ClaimsIdentity`.
+pub fn ClaimsIdentity.duplicate(id: ClaimsIdentity) -> ClaimsIdentity {
+    let cs: Vec<Claim> = Vec.with_capacity(id.claims.len())
+    for i in 0..id.claims.len() {
+        cs.push(id.claims[i].duplicate())
+    }
+    ClaimsIdentity {
+        name: match id.name { .Some(s) => .Some(s.clone()), .None => .None }
+        authentication_type: match id.authentication_type { .Some(s) => .Some(s.clone()), .None => .None }
+        is_authenticated: id.is_authenticated
+        kind: match id.kind {
+            .Standard => .Standard
+            .Generic => .Generic
+            .Windows => .Windows
+            .Custom { name } => .Custom { name: name.clone() }
+        }
+        claims: move cs
+    }
+}
+
+/// Creates an unauthenticated anonymous identity.
+pub fn ClaimsIdentity.anonymous() -> ClaimsIdentity {
+    ClaimsIdentity {
+        name: .None
+        authentication_type: .None
+        is_authenticated: false
+        kind: .Standard
+        claims: []
+    }
+}
+
+/// Creates a standard authenticated identity with the given scheme and claims.
+pub fn ClaimsIdentity.authenticated(auth_type: str, claims: Vec<Claim>) -> ClaimsIdentity {
+    let found_name: Option<str> = .None
+    for i in 0..claims.len() {
+        if claims[i].claim_type == CLAIM_NAME || claims[i].claim_type == "name" {
+            found_name = .Some(claims[i].value.clone())
+            break
+        }
+    }
+    ClaimsIdentity {
+        name: found_name
+        authentication_type: .Some(auth_type.clone())
+        is_authenticated: true
+        kind: .Standard
+        claims: claims.clone()
+    }
+}
+
+/// Creates a named claimless authenticated identity (e.g. `GenericIdentity`, `Windows`, or `Custom`).
+pub fn ClaimsIdentity.named(name: str, auth_type: str, kind: IdentityKind) -> ClaimsIdentity {
+    ClaimsIdentity {
+        name: .Some(name.clone())
+        authentication_type: .Some(auth_type.clone())
+        is_authenticated: true
+        kind: kind.clone()
+        claims: []
+    }
+}
+
+/// Security principal attached to a SignalR connection (ASP.NET Core `ClaimsPrincipal`).
+@derive(Eq, Show)
+pub struct ClaimsPrincipal {
+    /// Ordered identities belonging to this principal.
+    pub identities: Vec<ClaimsIdentity>
+    /// Optional authentication ticket expiration timestamp in Unix epoch milliseconds.
+    pub expires_utc_ms: Option<i64> = .None
+    /// Optional authentication scheme that produced this principal.
+    pub authentication_scheme: Option<str> = .None
+}
+
+/// Clones a `ClaimsPrincipal`.
+pub fn ClaimsPrincipal.duplicate(p: ClaimsPrincipal) -> ClaimsPrincipal {
+    let ids: Vec<ClaimsIdentity> = Vec.with_capacity(p.identities.len())
+    for i in 0..p.identities.len() {
+        ids.push(p.identities[i].duplicate())
+    }
+    ClaimsPrincipal {
+        identities: move ids
+        expires_utc_ms: p.expires_utc_ms
+        authentication_scheme: match p.authentication_scheme { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+/// Creates an anonymous (unauthenticated) principal.
+pub fn ClaimsPrincipal.anonymous() -> ClaimsPrincipal {
+    ClaimsPrincipal {
+        identities: [ClaimsIdentity.anonymous()]
+        expires_utc_ms: .None
+        authentication_scheme: .None
+    }
+}
+
+/// Creates an authenticated principal with a single standard identity and claims.
+pub fn ClaimsPrincipal.authenticated(auth_type: str, claims: Vec<Claim>) -> ClaimsPrincipal {
+    ClaimsPrincipal {
+        identities: [ClaimsIdentity.authenticated(auth_type, claims)]
+        expires_utc_ms: .None
+        authentication_scheme: .Some(auth_type.clone())
+    }
+}
+
+/// Creates an authenticated principal with `NameIdentifier` and `Name` claims.
+pub fn ClaimsPrincipal.with_user_id(user_id: str) -> ClaimsPrincipal {
+    ClaimsPrincipal.authenticated(
+        "Bearer",
+        [
+            Claim.new(CLAIM_NAME_IDENTIFIER, user_id),
+            Claim.new(CLAIM_NAME, user_id),
+        ],
+    )
+}
+
+/// Creates a Windows-identity principal (`WindowsIdentity`).
+pub fn ClaimsPrincipal.windows(account_name: str) -> ClaimsPrincipal {
+    ClaimsPrincipal {
+        identities: [ClaimsIdentity.named(account_name, "Negotiate", .Windows)]
+        expires_utc_ms: .None
+        authentication_scheme: .Some("Negotiate")
+    }
+}
+
+/// Attaches an authentication expiration timestamp in epoch milliseconds.
+pub fn ClaimsPrincipal.with_expiration(p: ClaimsPrincipal, expires_utc_ms: i64) -> ClaimsPrincipal {
+    let out = p.duplicate()
+    out.expires_utc_ms = .Some(expires_utc_ms)
+    out
+}
+
+/// Returns `true` if any identity on this principal is authenticated.
+pub fn ClaimsPrincipal.is_authenticated(p: ClaimsPrincipal) -> bool {
+    for i in 0..p.identities.len() {
+        if p.identities[i].is_authenticated {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if any identity on this principal is a Windows identity.
+pub fn ClaimsPrincipal.is_windows(p: ClaimsPrincipal) -> bool {
+    for i in 0..p.identities.len() {
+        if p.identities[i].kind is .Windows {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the first matching claim across all identities.
+pub fn ClaimsPrincipal.find_first(p: ClaimsPrincipal, claim_type: str) -> Option<Claim> {
+    for i in 0..p.identities.len() {
+        let cs = p.identities[i].claims.view_of()
+        for j in 0..cs.len() {
+            if cs[j].claim_type == claim_type {
+                return .Some(cs[j].duplicate())
+            }
+        }
+    }
+    .None
+}
+
+/// Returns whether the principal carries a claim of `claim_type` (optionally matching `value`).
+pub fn ClaimsPrincipal.has_claim(p: ClaimsPrincipal, claim_type: str, value: Option<str>) -> bool {
+    for i in 0..p.identities.len() {
+        let cs = p.identities[i].claims.view_of()
+        for j in 0..cs.len() {
+            if cs[j].claim_type == claim_type {
+                match value {
+                    .None => return true
+                    .Some(v) => {
+                        if cs[j].value == v {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns the primary identity's name, if any.
+pub fn ClaimsPrincipal.name(p: ClaimsPrincipal) -> Option<str> {
+    for i in 0..p.identities.len() {
+        if p.identities[i].name is .Some(n) {
+            return .Some(n.clone())
+        }
+    }
+    match p.find_first(CLAIM_NAME) {
+        .Some(c) => .Some(c.value)
+        .None => .None
+    }
+}
+
+/// Resolves the SignalR `UserIdentifier` for a principal (`IUserIdProvider`).
+pub service UserIdProvider default UserIdProvider.Default {
+    /// Returns the user identifier string for `user`, or `.None` if unmapped.
+    fn get_user_id(user: ClaimsPrincipal) -> Option<str>
+}
+
+/// Default `UserIdProvider` reading `CLAIM_NAME_IDENTIFIER`.
+pub layer UserIdProvider.Default: UserIdProvider {
+    fn get_user_id(user: ClaimsPrincipal) -> Option<str> {
+        match user.find_first(CLAIM_NAME_IDENTIFIER) {
+            .Some(c) => .Some(c.value)
+            .None => .None
+        }
+    }
+}
+
+/// Resource passed to authorization handlers during hub method authorization.
+@derive(Eq, Show)
+pub struct HubInvocationResource {
+    pub hub_name: str
+    pub method_name: str
+    pub connection_id: str
+    pub properties: Map<str, str>
+}
+
+/// Closed built-in and custom authorization requirement types.
+@derive(Eq, Show)
+pub enum AuthorizationRequirement {
+    /// Requires an authenticated principal.
+    DenyAnonymous
+    /// Requires a claim of `claim_type` (optionally matching one of `allowed_values`).
+    Claim { claim_type: str, allowed_values: Vec<str> }
+    /// Requires the principal to carry a role claim matching one of `roles`.
+    Role { roles: Vec<str> }
+    /// Named custom requirement evaluated via `HubAuthorizationService`.
+    Custom { name: str }
+}
+
+/// Clones an `AuthorizationRequirement`.
+pub fn AuthorizationRequirement.duplicate(r: AuthorizationRequirement) -> AuthorizationRequirement {
+    match r {
+        .DenyAnonymous => .DenyAnonymous
+        .Claim { claim_type, allowed_values } => .Claim {
+            claim_type: claim_type.clone()
+            allowed_values: clone_str_vec(allowed_values.view_of())
+        }
+        .Role { roles } => .Role { roles: clone_str_vec(roles.view_of()) }
+        .Custom { name } => .Custom { name: name.clone() }
+    }
+}
+
+/// Evaluates whether `user` satisfies a built-in `AuthorizationRequirement`.
+pub fn AuthorizationRequirement.is_satisfied(
+    r: AuthorizationRequirement,
+    user: ClaimsPrincipal,
+) -> bool {
+    match r {
+        .DenyAnonymous => user.is_authenticated()
+        .Claim { claim_type, allowed_values } => {
+            if allowed_values.is_empty() {
+                user.has_claim(claim_type, .None)
+            } else {
+                for i in 0..allowed_values.len() {
+                    if user.has_claim(claim_type, .Some(allowed_values[i].clone())) {
+                        return true
+                    }
+                }
+                false
+            }
+        }
+        .Role { roles } => {
+            for i in 0..roles.len() {
+                if user.has_claim(CLAIM_ROLE, .Some(roles[i].clone()))
+                    || user.has_claim("role", .Some(roles[i].clone())) {
+                    return true
+                }
+            }
+            false
+        }
+        .Custom { .. } => false
+    }
+}
+
+/// Returns the human-readable requirement identifier.
+pub fn AuthorizationRequirement.name(r: AuthorizationRequirement) -> str {
+    match r {
+        .DenyAnonymous => "DenyAnonymous"
+        .Claim { claim_type, .. } => claim_type.clone()
+        .Role { .. } => "Role"
+        .Custom { name } => name.clone()
+    }
+}
+
+/// Composable authorization policy (ASP.NET Core `AuthorizationPolicy`).
+@derive(Eq, Show)
+pub struct AuthorizePolicy {
+    pub name: Option<str> = .None
+    pub authentication_schemes: Vec<str> = []
+    pub requirements: Vec<AuthorizationRequirement> = []
+}
+
+/// Creates an empty `AuthorizePolicy`.
+pub fn AuthorizePolicy.new() -> AuthorizePolicy {
+    AuthorizePolicy {}
+}
+
+/// Clones an `AuthorizePolicy`.
+pub fn AuthorizePolicy.duplicate(p: AuthorizePolicy) -> AuthorizePolicy {
+    let reqs: Vec<AuthorizationRequirement> = Vec.with_capacity(p.requirements.len())
+    for i in 0..p.requirements.len() {
+        reqs.push(p.requirements[i].duplicate())
+    }
+    AuthorizePolicy {
+        name: match p.name { .Some(s) => .Some(s.clone()), .None => .None }
+        authentication_schemes: clone_str_vec(p.authentication_schemes.view_of())
+        requirements: move reqs
+    }
+}
+
+/// Requires an authenticated principal.
+pub fn AuthorizePolicy.require_authenticated_user(p: AuthorizePolicy) -> AuthorizePolicy {
+    let out = p.duplicate()
+    out.requirements.push(.DenyAnonymous)
+    out
+}
+
+/// Requires a claim of `claim_type` with any value.
+pub fn AuthorizePolicy.require_claim(p: AuthorizePolicy, claim_type: str) -> AuthorizePolicy {
+    let out = p.duplicate()
+    out.requirements.push(.Claim { claim_type: claim_type.clone(), allowed_values: [] })
+    out
+}
+
+/// Requires a claim of `claim_type` matching `value`.
+pub fn AuthorizePolicy.require_claim_value(
+    p: AuthorizePolicy,
+    claim_type: str,
+    value: str,
+) -> AuthorizePolicy {
+    let out = p.duplicate()
+    out.requirements.push(.Claim {
+        claim_type: claim_type.clone()
+        allowed_values: [value.clone()]
+    })
+    out
+}
+
+/// Requires one of `roles`.
+pub fn AuthorizePolicy.require_roles(p: AuthorizePolicy, roles: Vec<str>) -> AuthorizePolicy {
+    let out = p.duplicate()
+    out.requirements.push(.Role { roles: roles.clone() })
+    out
+}
+
+/// Adds a requirement to this policy.
+pub fn AuthorizePolicy.require(p: AuthorizePolicy, req: AuthorizationRequirement) -> AuthorizePolicy {
+    let out = p.duplicate()
+    out.requirements.push(req.duplicate())
+    out
+}
+
+/// Adds an explicit authentication scheme to this policy.
+pub fn AuthorizePolicy.with_scheme(p: AuthorizePolicy, scheme: str) -> AuthorizePolicy {
+    let out = p.duplicate()
+    out.authentication_schemes.push(scheme.clone())
+    out
+}
+
+/// Combines multiple policies into one.
+pub fn AuthorizePolicy.combine(policies: [AuthorizePolicy]) -> AuthorizePolicy {
+    let combined = AuthorizePolicy.new()
+    for i in 0..policies.len() {
+        let p = policies[i]
+        for j in 0..p.authentication_schemes.len() {
+            combined.authentication_schemes.push(p.authentication_schemes[j].clone())
+        }
+        for j in 0..p.requirements.len() {
+            combined.requirements.push(p.requirements[j].duplicate())
+        }
+    }
+    combined
+}
+
+/// Authorization metadata attached to a hub or hub method.
+@derive(Eq, Show)
+pub enum AuthorizationMetadata {
+    /// Default `[Authorize]` (requires default policy / authenticated user).
+    DefaultAuthorize
+    /// Named policy `[Authorize("PolicyName")]`.
+    NamedPolicy { name: str }
+    /// Explicit authentication schemes.
+    Schemes { schemes: Vec<str> }
+    /// Inline `AuthorizePolicy`.
+    ExplicitPolicy { policy: AuthorizePolicy }
+    /// Requirement-data metadata (`IAuthorizationRequirementData`).
+    Requirement { requirement: AuthorizationRequirement }
+    /// `[AllowAnonymous]`.
+    AllowAnonymous
+}
+
+/// Clones an `AuthorizationMetadata`.
+pub fn AuthorizationMetadata.duplicate(m: AuthorizationMetadata) -> AuthorizationMetadata {
+    match m {
+        .DefaultAuthorize => .DefaultAuthorize
+        .NamedPolicy { name } => .NamedPolicy { name: name.clone() }
+        .Schemes { schemes } => .Schemes { schemes: clone_str_vec(schemes.view_of()) }
+        .ExplicitPolicy { policy } => .ExplicitPolicy { policy: policy.duplicate() }
+        .Requirement { requirement } => .Requirement { requirement: requirement.duplicate() }
+        .AllowAnonymous => .AllowAnonymous
+    }
+}
+
+/// Resolves named, default, and fallback authorization policies (`IAuthorizationPolicyProvider`).
+pub service AuthorizationPolicyProvider default AuthorizationPolicyProvider.Default {
+    fn allows_caching_policies() -> bool
+    fn get_policy(policy_name: str) -> Option<AuthorizePolicy> fails { ServerError }
+    fn get_default_policy() -> AuthorizePolicy fails { ServerError }
+    fn get_fallback_policy() -> Option<AuthorizePolicy> fails { ServerError }
+}
+
+/// Default `AuthorizationPolicyProvider` requiring authenticated users by default.
+pub layer AuthorizationPolicyProvider.Default: AuthorizationPolicyProvider {
+    fn allows_caching_policies() -> bool { true }
+    fn get_policy(policy_name: str) -> Option<AuthorizePolicy> fails { ServerError } {
+        let _ = policy_name
+        .None
+    }
+    fn get_default_policy() -> AuthorizePolicy fails { ServerError } {
+        AuthorizePolicy.new().require_authenticated_user()
+    }
+    fn get_fallback_policy() -> Option<AuthorizePolicy> fails { ServerError } {
+        .None
+    }
+}
+
+/// Evaluates an `AuthorizePolicy` for a principal and invocation resource (`IAuthorizationService`).
+pub service HubAuthorizationService default HubAuthorizationService.Default {
+    fn authorize(
+        user: ClaimsPrincipal,
+        resource: Option<HubInvocationResource>,
+        policy: AuthorizePolicy,
+    ) -> bool fails { ServerError }
+}
+
+/// Default `HubAuthorizationService` verifying schemes and every requirement in the policy.
+pub layer HubAuthorizationService.Default: HubAuthorizationService {
+    fn authorize(
+        user: ClaimsPrincipal,
+        resource: Option<HubInvocationResource>,
+        policy: AuthorizePolicy,
+    ) -> bool fails { ServerError } {
+        let _ = resource
+        if !policy.authentication_schemes.is_empty() {
+            let matches_scheme = false
+            for i in 0..policy.authentication_schemes.len() {
+                let scheme = policy.authentication_schemes[i].clone()
+                if user.authentication_scheme is .Some(s) && eq_ignore_ascii_case(s, scheme) {
+                    matches_scheme = true
+                    break
+                }
+                for j in 0..user.identities.len() {
+                    if user.identities[j].authentication_type is .Some(t)
+                        && eq_ignore_ascii_case(t, scheme) {
+                        matches_scheme = true
+                        break
+                    }
+                }
+                if matches_scheme {
+                    break
+                }
+            }
+            if !matches_scheme {
+                fail .InvalidOperation {
+                    message: "AuthenticationSchemes cannot be used for hub method authorization when the scheme does not match the connection authentication scheme."
+                }
+            }
+        }
+        for i in 0..policy.requirements.len() {
+            if !policy.requirements[i].is_satisfied(user) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+/// Context passed to `OnAuthenticationRefresh` validation hooks when credentials refresh.
+@derive(Eq, Show)
+pub struct AuthenticationRefreshContext {
+    pub connection_id: str
+    pub current_user: Option<ClaimsPrincipal>
+    pub new_user: Option<ClaimsPrincipal>
+    pub new_expiration_ms: Option<i64>
+}
+
+priv fn stable_identity_key(user: ClaimsPrincipal) -> Option<(str, str)> {
+    let claim_types: [str; 3] = ["sub", CLAIM_NAME_IDENTIFIER, CLAIM_UPN]
+    for i in 0..3 {
+        if user.find_first(claim_types[i]) is .Some(c) {
+            return .Some((c.issuer, c.value))
+        }
+    }
+    .None
+}
+
+/// Evaluates ASP.NET Core SignalR's default authentication-refresh user-binding policy:
+/// 1. If the user ID provider returns a non-`None` identifier for either principal, both must match.
+/// 2. If both are `None` and both are anonymous, refresh is permitted.
+/// 3. Windows identities are rejected by default.
+/// 4. Authenticated principals without a `UserIdProvider` ID must share matching `(issuer, value)`
+///    on `sub`, `NameIdentifier`, or `UPN`.
+pub fn validate_authentication_refresh(
+    current_user: ClaimsPrincipal,
+    current_user_identifier: Option<str>,
+    new_user: ClaimsPrincipal,
+) -> bool needs { UserIdProvider } {
+    let current_uid: Option<str> = match current_user_identifier {
+        .Some(u) => .Some(u.clone())
+        .None => UserIdProvider.get_user_id(current_user)
+    }
+    let new_uid: Option<str> = UserIdProvider.get_user_id(new_user)
+    if current_uid.is_some() || new_uid.is_some() {
+        return current_uid == new_uid
+    }
+    if !current_user.is_authenticated() && !new_user.is_authenticated() {
+        return true
+    }
+    if current_user.is_windows() || new_user.is_windows() {
+        return false
+    }
+    match (stable_identity_key(current_user), stable_identity_key(new_user)) {
+        (.Some(cur), .Some(next)) => cur == next
+        _ => false
+    }
+}

@@ -1,0 +1,42 @@
+namespace bsignalr_server
+
+/// Structured activity span recorded for a hub lifecycle event or method invocation.
+/// Mirrors ASP.NET Core's `HubConnectionHandlerTests.Activity` spans and W3C
+/// `traceparent`/`tracestate` propagation.
+@derive(Eq, Show)
+pub struct HubActivityEvent {
+    /// Span operation name (e.g. `"HubName/MethodName"`, `"OnConnectedAsync"`, `"OnDisconnectedAsync"`).
+    pub name: str
+    /// Optional W3C `traceparent` header extracted from invocation headers.
+    pub traceparent: Option<str>
+    /// Optional W3C `tracestate` header extracted from invocation headers.
+    pub tracestate: Option<str>
+    /// Structured span tags (e.g. `rpc.system`, `rpc.service`, `rpc.method`, `server.address`).
+    pub tags: Map<str, str>
+    /// Error status message if the invocation or lifecycle hook failed.
+    pub error: Option<str>
+}
+
+/// Clones a `HubActivityEvent`.
+pub fn HubActivityEvent.duplicate(ev: HubActivityEvent) -> HubActivityEvent {
+    HubActivityEvent {
+        name: ev.name.clone()
+        traceparent: match ev.traceparent { .Some(s) => .Some(s.clone()), .None => .None }
+        tracestate: match ev.tracestate { .Some(s) => .Some(s.clone()), .None => .None }
+        tags: clone_str_map(ev.tags)
+        error: match ev.error { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+/// Service seam invoked whenever the hub dispatcher finishes a tracing activity span.
+pub service HubActivityObserver default HubActivityObserver.Noop {
+    /// Called when an activity span finishes.
+    fn on_activity(event: HubActivityEvent)
+}
+
+/// Default no-op `HubActivityObserver` layer.
+pub layer HubActivityObserver.Noop: HubActivityObserver {
+    fn on_activity(event: HubActivityEvent) {
+        let _ = event
+    }
+}

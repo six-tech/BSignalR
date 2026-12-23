@@ -1,0 +1,253 @@
+namespace bsignalr_server
+
+/// Transport-level connection context handed by HTTP/WebSocket/SSE/LongPolling hosts to a
+/// `ConnectionHandler`.
+pub struct TransportConnectionContext {
+    /// Public SignalR connection ID.
+    pub connection_id: str
+    /// Authenticated or anonymous principal bound to this connection.
+    pub user: ClaimsPrincipal
+    /// Connection features (`HttpContextFeature`, `InherentKeepAliveFeature`, etc.).
+    pub features: FeatureCollection
+    /// Negotiated transfer format (`Text` or `Binary`).
+    pub transfer_format: bsignalr_protocol.TransferFormat
+    /// Whether stateful reconnect is enabled for this connection.
+    pub use_stateful_reconnect: bool
+}
+
+/// Abstract connection handler service seam (`ConnectionHandler`).
+pub service ConnectionHandler {
+    fn on_connected(
+        conn: TransportConnectionContext,
+        inbound: [RawFrame],
+    ) -> Vec<RawFrame> fails { ServerError }
+}
+
+/// Top-level pure Sans-I/O SignalR hub connection handler (ASP.NET Core `HubConnectionHandler<THub>`).
+pub struct HubConnectionHandler {
+    pub dispatcher: DefaultHubDispatcher
+    pub options: HubOptions
+}
+
+/// Creates a new `HubConnectionHandler`.
+pub fn HubConnectionHandler.new(move dispatcher: DefaultHubDispatcher) -> HubConnectionHandler {
+    let opts = dispatcher.options.duplicate()
+    HubConnectionHandler {
+        dispatcher
+        options: opts
+    }
+}
+
+/// Drives a complete connection lifecycle over a deterministic sequence of inbound `RawFrame`s,
+/// returning all emitted outbound `RawFrame`s for that connection.
+pub fn HubConnectionHandler.drive_frames(
+    mut h: HubConnectionHandler,
+    conn_ctx: TransportConnectionContext,
+    inbound: [RawFrame],
+    start_ms: i64,
+) -> Vec<RawFrame> needs { UserIdProvider, HubProtocolResolver, AuthorizationPolicyProvider, HubAuthorizationService } fails { ServerError } {
+    let cid = conn_ctx.connection_id
+    let hub_conn = HubConnectionContext.new(cid, h.options.to_connection_options())
+    hub_conn.set_features(conn_ctx.features.duplicate())
+    hub_conn.set_user(conn_ctx.user.duplicate())
+    let uid = UserIdProvider.get_user_id(hub_conn.user.duplicate())
+    hub_conn.set_user_identifier(uid)
+
+    let machine = ConnectionMachine.new(ConnectionSnapshot.new(cid, start_ms), h.options.duplicate())
+    let lifetime_connected = false
+    let hub_connected = false
+    let closed_cleanly = false
+    let disconnect_error: Option<ServerError> = .None
+    let outbound: Vec<RawFrame> = []
+
+    for i in 0..inbound.len() {
+        if hub_conn.is_aborted() || machine.phase() == .Closed {
+            break
+        }
+        let was_handshaked = machine.snapshot().handshake_completed()
+        let actions = machine.step_frame(inbound[i].duplicate(), start_ms + i.to_i64())
+        let snap = machine.snapshot()
+
+        if !was_handshaked && snap.handshake_completed() {
+            if snap.protocol is .Some(kind) {
+                let pname = bsignalr_protocol.protocol_name(kind)
+                let sup: Option<[str]> = match h.options.supported_protocols {
+                    .Some(xs) => .Some(xs.view_of())
+                    .None => .None
+                }
+                let .Some(resolved_kind) = HubProtocolResolver.get_protocol(.Some(pname.clone()), sup)? else {
+                    fail .UnsupportedProtocol { protocol: pname }
+                }
+                hub_conn.set_protocol(resolved_kind)
+            }
+        }
+
+        let should_break = for j in 0..actions.len() {
+            let is_persist_after_hs = actions[j] is .PersistSnapshot
+                && !lifetime_connected
+                && snap.handshake_completed()
+            match actions[j] {
+                .CloseConnection { error, send_close_frame, .. } => {
+                    if send_close_frame is .Some(cf) {
+                        outbound.push(cf.duplicate())
+                    }
+                    if error is .Some(err_text) {
+                        disconnect_error = .Some(.Internal { message: err_text.clone() })
+                    }
+                    closed_cleanly = true
+                    break true
+                }
+                _ => {
+                    let act_res: Result<(), ServerError> = try {
+                        h.dispatcher.dispatch_action(hub_conn.duplicate(), duplicate_action(actions[j]))?
+                        Result.Ok(())
+                    } catch {
+                        e => Result.Err(e)
+                    }
+                    let _ = act_res
+                    let emitted = h.dispatcher.drain_outbound(cid)
+                    for k in 0..emitted.len() {
+                        outbound.push(emitted[k].duplicate())
+                    }
+                }
+            }
+            if is_persist_after_hs {
+                lifetime_connected = true
+                let conn_res: Result<(), ServerError> = try {
+                    h.dispatcher.on_connected(hub_conn.duplicate())?
+                    Result.Ok(())
+                } catch {
+                    e => Result.Err(e)
+                }
+                hub_connected = true
+                let emitted_conn = h.dispatcher.drain_outbound(cid)
+                for k in 0..emitted_conn.len() {
+                    outbound.push(emitted_conn[k].duplicate())
+                }
+                if conn_res is .Err(err) {
+                    let kind = hub_conn.protocol ?? .Json
+                    let close_bytes = encode_server_hub_message(kind, .Close {
+                        error: .Some(err.wire_message(h.options.detailed_errors_enabled()))
+                        allow_reconnect: false
+                    })?
+                    let tf = bsignalr_protocol.transfer_format_of(kind)
+                    outbound.push(bytes_to_raw_frame(close_bytes.view_of(), tf)?)
+                    hub_conn.abort()
+                    disconnect_error = .Some(err)
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if should_break {
+            break
+        }
+    }
+
+    if !closed_cleanly {
+        let eof_actions = machine.step_disconnect(start_ms + inbound.len().to_i64())
+        for i in 0..eof_actions.len() {
+            if eof_actions[i] is .CloseConnection { error, send_close_frame, .. } {
+                if send_close_frame is .Some(cf) {
+                    outbound.push(cf.duplicate())
+                }
+                if disconnect_error.is_none() {
+                    if error is .Some(err_text) {
+                        disconnect_error = .Some(.Internal { message: err_text.clone() })
+                    }
+                }
+            }
+        }
+    }
+
+    if hub_connected {
+        let disc_res: Result<(), ServerError> = try {
+            h.dispatcher.on_disconnected(hub_conn.duplicate(), disconnect_error)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        let _ = disc_res
+        let emitted_disc = h.dispatcher.drain_outbound(cid)
+        for k in 0..emitted_disc.len() {
+            outbound.push(emitted_disc[k].duplicate())
+        }
+    } else if lifetime_connected {
+        h.dispatcher.lifetime_manager.on_disconnected(cid)
+    }
+
+    outbound
+}
+
+/// Applies an authentication refresh on a connected `HubConnectionContext`, enforcing ASP.NET Core's
+/// default user-binding policy and invoking `on_authentication_refreshed` when accepted.
+pub fn HubConnectionHandler.refresh_authentication(
+    mut h: HubConnectionHandler,
+    conn_id: str,
+    new_user: ClaimsPrincipal,
+    generation: u64,
+) -> bool needs { UserIdProvider } fails { ServerError } {
+    let .Some(conn) = h.dispatcher.lifetime_manager.connections.get(conn_id) else {
+        return false
+    }
+    if !validate_authentication_refresh(conn.user.duplicate(), conn.user_identifier, new_user.duplicate()) {
+        return false
+    }
+    let updated = conn.try_update_user_with_generation(new_user, generation)
+    if !updated {
+        return false
+    }
+    h.dispatcher.lifetime_manager.connections.add(conn.duplicate())
+    h.dispatcher.on_authentication_refreshed(conn)?
+    true
+}
+
+priv fn duplicate_action(a: ServerAction) -> ServerAction {
+    match a {
+        .SendFrame { frame } => .SendFrame { frame: frame.duplicate() }
+        .PersistSnapshot => .PersistSnapshot
+        .InvokeHub { invocation_id, target, arguments, headers, stream_ids } => {
+            let args: Vec<bsignalr_protocol.Payload> = Vec.with_capacity(arguments.len())
+            for i in 0..arguments.len() { args.push(arguments[i].duplicate()) }
+            .InvokeHub {
+                invocation_id: match invocation_id { .Some(s) => .Some(s.clone()), .None => .None }
+                target: target.clone()
+                arguments: move args
+                headers: clone_str_map(headers)
+                stream_ids: clone_str_vec(stream_ids.view_of())
+            }
+        }
+        .StartServerStream { invocation_id, target, arguments, headers, stream_ids } => {
+            let args: Vec<bsignalr_protocol.Payload> = Vec.with_capacity(arguments.len())
+            for i in 0..arguments.len() { args.push(arguments[i].duplicate()) }
+            .StartServerStream {
+                invocation_id: invocation_id.clone()
+                target: target.clone()
+                arguments: move args
+                headers: clone_str_map(headers)
+                stream_ids: clone_str_vec(stream_ids.view_of())
+            }
+        }
+        .PushClientStreamItem { stream_id, item } => .PushClientStreamItem {
+            stream_id: stream_id.clone()
+            item: item.duplicate()
+        }
+        .CompleteClientStream { stream_id, error } => .CompleteClientStream {
+            stream_id: stream_id.clone()
+            error: match error { .Some(s) => .Some(s.clone()), .None => .None }
+        }
+        .CancelInvocation { invocation_id } => .CancelInvocation { invocation_id: invocation_id.clone() }
+        .ResolveClientResult { invocation_id, outcome } => .ResolveClientResult {
+            invocation_id: invocation_id.clone()
+            outcome: outcome.duplicate()
+        }
+        .AckReceived { sequence_id } => .AckReceived { sequence_id }
+        .SequenceReceived { sequence_id } => .SequenceReceived { sequence_id }
+        .CloseConnection { error, allow_reconnect, send_close_frame } => .CloseConnection {
+            error: match error { .Some(s) => .Some(s.clone()), .None => .None }
+            allow_reconnect
+            send_close_frame: match send_close_frame { .Some(f) => .Some(f.duplicate()), .None => .None }
+        }
+    }
+}

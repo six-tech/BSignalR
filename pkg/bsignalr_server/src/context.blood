@@ -1,0 +1,124 @@
+namespace bsignalr_server
+
+/// Context for the client currently invoking a hub method or lifecycle hook (ASP.NET Core
+/// `HubCallerContext`).
+pub struct HubCallerContext {
+    priv connection: HubConnectionContext
+}
+
+/// Creates a `HubCallerContext` wrapping `connection`.
+pub fn HubCallerContext.new(connection: HubConnectionContext) -> HubCallerContext {
+    HubCallerContext { connection: connection.duplicate() }
+}
+
+/// Clones a `HubCallerContext`.
+pub fn HubCallerContext.duplicate(c: HubCallerContext) -> HubCallerContext {
+    HubCallerContext { connection: c.connection.duplicate() }
+}
+
+/// Returns the caller's connection identifier.
+pub fn HubCallerContext.connection_id(c: HubCallerContext) -> str {
+    c.connection.connection_id.clone()
+}
+
+/// Returns the caller's resolved user identifier, if any.
+pub fn HubCallerContext.user_identifier(c: HubCallerContext) -> Option<str> {
+    match c.connection.user_identifier {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+/// Returns a copy of the caller's current `ClaimsPrincipal`.
+pub fn HubCallerContext.user(c: HubCallerContext) -> ClaimsPrincipal {
+    c.connection.user.duplicate()
+}
+
+/// Returns a snapshot of per-connection key-value items.
+pub fn HubCallerContext.items(c: HubCallerContext) -> Map<str, str> {
+    c.connection.items_snapshot()
+}
+
+/// Sets a key-value JSON entry in per-connection items.
+pub fn HubCallerContext.set_item(mut c: HubCallerContext, key: str, value_json: str) {
+    c.connection.set_item(key, value_json)
+}
+
+/// Reads a key-value JSON entry from per-connection items.
+pub fn HubCallerContext.get_item(c: HubCallerContext, key: str) -> Option<str> {
+    c.connection.get_item(key)
+}
+
+/// Returns the attached `HttpContextFeature`, if any.
+pub fn HubCallerContext.get_http_context(c: HubCallerContext) -> Option<HttpContextFeature> {
+    c.connection.get_http_context()
+}
+
+/// Returns a `CancellationToken` reflecting whether this caller has been aborted.
+pub fn HubCallerContext.connection_aborted(c: HubCallerContext) -> CancellationToken {
+    c.connection.connection_aborted()
+}
+
+/// Immediately aborts the caller's connection.
+pub fn HubCallerContext.abort(mut c: HubCallerContext) {
+    c.connection.abort()
+}
+
+/// Returns a copy of the underlying `HubConnectionContext`.
+pub fn HubCallerContext.connection(c: HubCallerContext) -> HubConnectionContext {
+    c.connection.duplicate()
+}
+
+/// Out-of-band hub context allowing background tasks or HTTP handlers to push messages to hub
+/// clients and manage groups (ASP.NET Core `IHubContext<THub>`).
+pub struct HubContext {
+    pub hub_name: str
+    pub clients: HubClients
+    priv client_commands: ClientCommandBuffer
+    priv group_commands: GroupCommandBuffer
+}
+
+/// Creates a `HubContext` for `hub_name`.
+pub fn HubContext.new(hub_name: str) -> HubContext {
+    HubContext {
+        hub_name: hub_name.clone()
+        clients: HubClients.new()
+        client_commands: ClientCommandBuffer.new()
+        group_commands: GroupCommandBuffer.new()
+    }
+}
+
+/// Queues a `send` command to `target`.
+pub fn HubContext.send(
+    mut ctx: HubContext,
+    target: ClientTarget,
+    method: str,
+    args: Vec<EncodedArg>,
+) {
+    ctx.client_commands.push_send(target, method, args)
+}
+
+/// Queues adding `connection_id` to `group_name`.
+pub fn HubContext.add_to_group(mut ctx: HubContext, connection_id: str, group_name: str) {
+    ctx.group_commands.add_to_group(connection_id, group_name)
+}
+
+/// Queues removing `connection_id` from `group_name`.
+pub fn HubContext.remove_from_group(mut ctx: HubContext, connection_id: str, group_name: str) {
+    ctx.group_commands.remove_from_group(connection_id, group_name)
+}
+
+/// Flushes all queued client and group commands onto `manager`.
+pub fn HubContext.flush_into(mut ctx: HubContext, mut manager: DefaultHubLifetimeManager) {
+    let gcmds = ctx.group_commands.drain()
+    for i in 0..gcmds.len() {
+        match gcmds[i] {
+            .Add { connection_id, group_name } => manager.add_to_group(connection_id, group_name)
+            .Remove { connection_id, group_name } => manager.remove_from_group(connection_id, group_name)
+        }
+    }
+    let ccmds = ctx.client_commands.drain()
+    for i in 0..ccmds.len() {
+        manager.apply_client_command(ccmds[i].duplicate())
+    }
+}

@@ -1,0 +1,168 @@
+namespace bsignalr_server
+
+/// Context passed to `HubFilter` invocation hooks (ASP.NET Core `HubInvocationContext`).
+pub struct HubInvocationContext {
+    /// Caller context for the invoking connection.
+    pub context: HubCallerContext
+    /// Scoped service provider for this invocation.
+    pub services: ServiceProvider
+    /// Logical hub name.
+    pub hub_name: str
+    /// Target hub method name (mutable by filters to redirect invocations).
+    pub hub_method_name: str
+    /// Positional invocation arguments (mutable by filters).
+    pub hub_method_arguments: Vec<EncodedArg>
+}
+
+/// Context passed to `HubFilter` `on_connected` and `on_disconnected` hooks.
+pub struct HubLifetimeContext {
+    /// Caller context for the connection.
+    pub context: HubCallerContext
+    /// Scoped service provider for this lifetime event.
+    pub services: ServiceProvider
+    /// Logical hub name.
+    pub hub_name: str
+}
+
+/// Outcome returned by a filter's pre-invocation hook.
+@derive(Eq, Show)
+pub enum FilterBeforeOutcome {
+    /// Continue down the filter pipeline (using the possibly rewritten `ctx`).
+    Continue
+    /// Short-circuit the pipeline and return `result` directly to the caller.
+    ShortCircuit { result: Option<EncodedArg> }
+    /// Short-circuit the pipeline and fail with `error`.
+    Fail { error: ServerError }
+}
+
+/// Function-pointer-based hub filter matching Blood's second-class closure law (zero stored
+/// capturing closures; supports onion ordering, argument rewriting, method redirection,
+/// short-circuiting, and exception interception/replacement).
+pub struct HubFilterHooks {
+    /// Identifier useful for diagnostics and test assertions.
+    pub name: str
+    /// Runs before the next filter / hub method (may mutate `ctx` or short-circuit).
+    pub before_invoke: fn(mut HubInvocationContext) -> FilterBeforeOutcome
+    /// Runs after the next filter / hub method (may rewrite result or swallow/replace error).
+    pub after_invoke: fn(HubInvocationContext, Result<Option<EncodedArg>, ServerError>) -> Result<Option<EncodedArg>, ServerError>
+    /// Runs before `on_connected`.
+    pub before_connected: fn(mut HubLifetimeContext) -> Option<ServerError>
+    /// Runs after `on_connected`.
+    pub after_connected: fn(HubLifetimeContext, Option<ServerError>) -> Option<ServerError>
+    /// Runs before `on_disconnected`.
+    pub before_disconnected: fn(mut HubLifetimeContext, Option<ServerError>) -> Option<ServerError>
+    /// Runs after `on_disconnected`.
+    pub after_disconnected: fn(HubLifetimeContext, Option<ServerError>) -> Option<ServerError>
+}
+
+/// Default no-op `before_invoke` hook.
+pub fn filter_noop_before_invoke(mut ctx: HubInvocationContext) -> FilterBeforeOutcome {
+    let _ = ctx
+    .Continue
+}
+
+/// Default pass-through `after_invoke` hook.
+pub fn filter_noop_after_invoke(
+    ctx: HubInvocationContext,
+    res: Result<Option<EncodedArg>, ServerError>,
+) -> Result<Option<EncodedArg>, ServerError> {
+    let _ = ctx
+    res.clone()
+}
+
+/// Default pass-through `before_connected` hook.
+pub fn filter_noop_before_connected(mut ctx: HubLifetimeContext) -> Option<ServerError> {
+    let _ = ctx
+    .None
+}
+
+/// Default pass-through `after_connected` hook.
+pub fn filter_noop_after_connected(
+    ctx: HubLifetimeContext,
+    err: Option<ServerError>,
+) -> Option<ServerError> {
+    let _ = ctx
+    err.clone()
+}
+
+/// Default pass-through `before_disconnected` hook.
+pub fn filter_noop_before_disconnected(
+    mut ctx: HubLifetimeContext,
+    err: Option<ServerError>,
+) -> Option<ServerError> {
+    let _ = ctx
+    err.clone()
+}
+
+/// Default pass-through `after_disconnected` hook.
+pub fn filter_noop_after_disconnected(
+    ctx: HubLifetimeContext,
+    err: Option<ServerError>,
+) -> Option<ServerError> {
+    let _ = ctx
+    err.clone()
+}
+
+/// Constructs a pass-through `HubFilterHooks` template for overriding only needed hooks.
+pub fn HubFilterHooks.pass_through(name: str) -> HubFilterHooks {
+    HubFilterHooks {
+        name: name.clone()
+        before_invoke: filter_noop_before_invoke
+        after_invoke: filter_noop_after_invoke
+        before_connected: filter_noop_before_connected
+        after_connected: filter_noop_after_connected
+        before_disconnected: filter_noop_before_disconnected
+        after_disconnected: filter_noop_after_disconnected
+    }
+}
+
+/// Duplicates a `HubFilterHooks` record.
+pub fn HubFilterHooks.duplicate(h: HubFilterHooks) -> HubFilterHooks {
+    HubFilterHooks {
+        name: h.name.clone()
+        before_invoke: h.before_invoke
+        after_invoke: h.after_invoke
+        before_connected: h.before_connected
+        after_connected: h.after_connected
+        before_disconnected: h.before_disconnected
+        after_disconnected: h.after_disconnected
+    }
+}
+
+/// Service seam for single-filter DI layers (`IHubFilter`).
+pub service HubFilter default HubFilter.Noop {
+    fn before_invoke(mut ctx: HubInvocationContext) -> FilterBeforeOutcome
+    fn after_invoke(
+        ctx: HubInvocationContext,
+        res: Result<Option<EncodedArg>, ServerError>,
+    ) -> Result<Option<EncodedArg>, ServerError>
+    fn before_connected(mut ctx: HubLifetimeContext) -> Option<ServerError>
+    fn after_connected(ctx: HubLifetimeContext, err: Option<ServerError>) -> Option<ServerError>
+    fn before_disconnected(mut ctx: HubLifetimeContext, err: Option<ServerError>) -> Option<ServerError>
+    fn after_disconnected(ctx: HubLifetimeContext, err: Option<ServerError>) -> Option<ServerError>
+}
+
+/// Default pass-through `HubFilter` layer.
+pub layer HubFilter.Noop: HubFilter {
+    fn before_invoke(mut ctx: HubInvocationContext) -> FilterBeforeOutcome {
+        filter_noop_before_invoke(mut ctx)
+    }
+    fn after_invoke(
+        ctx: HubInvocationContext,
+        res: Result<Option<EncodedArg>, ServerError>,
+    ) -> Result<Option<EncodedArg>, ServerError> {
+        filter_noop_after_invoke(ctx, res)
+    }
+    fn before_connected(mut ctx: HubLifetimeContext) -> Option<ServerError> {
+        filter_noop_before_connected(mut ctx)
+    }
+    fn after_connected(ctx: HubLifetimeContext, err: Option<ServerError>) -> Option<ServerError> {
+        filter_noop_after_connected(ctx, err)
+    }
+    fn before_disconnected(mut ctx: HubLifetimeContext, err: Option<ServerError>) -> Option<ServerError> {
+        filter_noop_before_disconnected(mut ctx, err)
+    }
+    fn after_disconnected(ctx: HubLifetimeContext, err: Option<ServerError>) -> Option<ServerError> {
+        filter_noop_after_disconnected(ctx, err)
+    }
+}

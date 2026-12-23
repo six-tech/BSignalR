@@ -1,6 +1,0 @@
-namespace bsignalr_server
-
-test "smoke: server supports json and msgpack" {
-    assert supports_protocol(.Json)
-    assert supports_protocol(.MessagePack)
-}

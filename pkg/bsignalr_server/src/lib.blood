@@ -1,9 +1,111 @@
 namespace bsignalr_server
 
+/// Returns the BSignalR pure server package version matching upstream `dXn.SignalR v1.2.0`.
+pub fn bsignalr_server_version() -> str {
+    "1.2.0"
+}
+
 /// Returns whether the core server package supports a given hub protocol kind.
 pub fn supports_protocol(kind: bsignalr_protocol.HubProtocolKind) -> bool {
     match kind {
         .Json => true
         .MessagePack => bsignalr_msgpack.kind() == .MessagePack
     }
+}
+
+/// Deterministic fallback `SipKey` for pure `caps: []` unit tests and default constructors.
+/// Host adapters (`bsignalr_server_http`) MUST inject a per-process random `std.crypto.SipKey`
+/// obtained from `std.crypto.SipKey.random()` when serving untrusted network clients.
+pub fn default_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x42, 0x53, 0x69, 0x67, 0x6e, 0x61, 0x6c, 0x52,
+        0x5f, 0x53, 0x65, 0x72, 0x76, 0x65, 0x72, 0x01,
+    ])
+}
+
+/// Clones a `Map<str, str>`.
+pub fn clone_str_map(m: Map<str, str>) -> Map<str, str> {
+    bsignalr_protocol.clone_str_map(m)
+}
+
+/// Clones a `Vec<str>`.
+pub fn clone_str_vec(xs: [str]) -> Vec<str> {
+    bsignalr_protocol.clone_str_vec(xs)
+}
+
+/// Clones a `std.SecureMap<str, str>` using the supplied `SipKey`.
+pub fn clone_secure_str_map(
+    m: std.SecureMap<str, str>,
+    key: std.crypto.SipKey,
+) -> std.SecureMap<str, str> {
+    let out: std.SecureMap<str, str> = std.SecureMap.with_key(key)
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        let k: str = keys[i].clone()
+        let v: str = m.get_cloned_str(k.clone()) ?? ""
+        out.insert(k, v)
+    }
+    out
+}
+
+/// Converts a `Map<str, str>` into a `std.SecureMap<str, str>` keyed with `key`.
+pub fn secure_map_from_map(
+    m: Map<str, str>,
+    key: std.crypto.SipKey,
+) -> std.SecureMap<str, str> {
+    let out: std.SecureMap<str, str> = std.SecureMap.with_key(key)
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        let k: str = keys[i].clone()
+        let v: str = m.lookup(k.clone()) ?? ""
+        out.insert(k, v)
+    }
+    out
+}
+
+/// Converts a `std.SecureMap<str, str>` into a plain `Map<str, str>`.
+pub fn map_from_secure_map(m: std.SecureMap<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        let k: str = keys[i].clone()
+        let v: str = m.get_cloned_str(k.clone()) ?? ""
+        out.insert(k, v)
+    }
+    out
+}
+
+/// Converts a `str` slice into lowercase ASCII for case-insensitive method lookup.
+pub fn to_ascii_lower(s: str) -> str {
+    bsignalr_protocol.fold_lower(s)
+}
+
+/// Checks ASCII case-insensitive equality between two strings.
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    bsignalr_protocol.eq_ignore_case(a, b)
+}
+
+/// Copies a byte slice into an owned `Vec<u8>`.
+pub fn copy_bytes(bytes: [u8]) -> Vec<u8> {
+    bsignalr_protocol.slice_to_vec(bytes)
+}
+
+/// Checks whether a `Vec<str>` contains `needle`.
+pub fn str_vec_contains(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether a `[str]` contains `needle` case-insensitively.
+pub fn str_vec_contains_ci(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if eq_ignore_ascii_case(xs[i], needle) {
+            return true
+        }
+    }
+    false
 }

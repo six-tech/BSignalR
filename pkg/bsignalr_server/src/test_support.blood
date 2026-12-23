@@ -1,0 +1,411 @@
+namespace bsignalr_server
+
+/// In-memory frame sink capturing every frame written to a simulated client (for unit, spec,
+/// HTTP host, and E2E tests).
+pub struct MemoryFrameSink {
+    priv frames: Vec<RawFrame>
+    priv head: u64
+    priv closed_code: Option<u16>
+    priv closed_reason: Option<str>
+    priv fail_writes: Option<str>
+}
+
+/// Creates an empty `MemoryFrameSink`.
+pub fn MemoryFrameSink.new() -> MemoryFrameSink {
+    MemoryFrameSink {
+        frames: []
+        head: 0
+        closed_code: .None
+        closed_reason: .None
+        fail_writes: .None
+    }
+}
+
+/// Configures this sink to fail future writes with an I/O error message.
+pub fn MemoryFrameSink.fail_next_writes(mut s: MemoryFrameSink, message: str) {
+    s.fail_writes = .Some(message.clone())
+}
+
+/// Appends a frame (or fails with `ServerError.Io` if configured to fail).
+pub fn MemoryFrameSink.send_frame(mut s: MemoryFrameSink, frame: RawFrame) fails { ServerError } {
+    if s.fail_writes is .Some(err_msg) {
+        fail .Io { message: err_msg.clone() }
+    }
+    s.frames.push(frame.duplicate())
+}
+
+/// Records a transport close.
+pub fn MemoryFrameSink.close(mut s: MemoryFrameSink, code: u16, reason: str) {
+    s.closed_code = .Some(code)
+    s.closed_reason = .Some(reason.clone())
+}
+
+/// Pops the oldest captured `RawFrame`, if any.
+pub fn MemoryFrameSink.try_read(mut s: MemoryFrameSink) -> Option<RawFrame> {
+    if s.head >= s.frames.len() {
+        return .None
+    }
+    let f = s.frames[s.head].duplicate()
+    s.head += 1
+    .Some(move f)
+}
+
+/// Returns all buffered frames without draining them.
+pub fn MemoryFrameSink.snapshot(s: MemoryFrameSink) -> Vec<RawFrame> {
+    let out: Vec<RawFrame> = []
+    for i in s.head..s.frames.len() {
+        out.push(s.frames[i].duplicate())
+    }
+    out
+}
+
+/// Returns `(code, reason)` if `close` was called.
+pub fn MemoryFrameSink.closed_info(s: MemoryFrameSink) -> Option<(u16, str)> {
+    match (s.closed_code, s.closed_reason) {
+        (.Some(code), .Some(reason)) => .Some((code, reason.clone()))
+        _ => .None
+    }
+}
+
+/// Simulated SignalR client with an in-memory `HubConnectionContext`.
+pub struct TestClient {
+    pub connection: HubConnectionContext
+}
+
+/// Creates a new `TestClient` with explicit `connection_id` using JSON Hub Protocol.
+pub fn TestClient.with_id(connection_id: str) -> TestClient {
+    let conn = HubConnectionContext.new(connection_id, HubConnectionContextOptions.default())
+    conn.set_protocol(.Json)
+    TestClient { connection: conn }
+}
+
+/// Assigns a user identifier to this test client.
+pub fn TestClient.with_user(c: TestClient, user_id: str) -> TestClient {
+    let out = c.connection.duplicate()
+    out.set_user_identifier(.Some(user_id.clone()))
+    TestClient { connection: out }
+}
+
+/// Decoded JSON invocation frame returned by `decode_json_invocation`.
+@derive(Eq, Show)
+pub struct DecodedJsonInvocation {
+    pub invocation_id: Option<str>
+    pub target: str
+    pub arguments: Vec<bsignalr_protocol.Payload>
+}
+
+/// Decodes a JSON invocation `RawFrame` emitted by a lifetime manager into
+/// `(invocation_id, target, arguments)`.
+pub fn decode_json_invocation(frame: RawFrame) -> DecodedJsonInvocation fails { ServerError } {
+    let text = frame.as_text()?
+    let trimmed = if text.ends_with("\u{001e}") {
+        text[0..text.len() - 1].clone()
+    } else {
+        text
+    }
+    let decoded = try {
+        bsignalr_protocol.decode_json(trimmed)?
+    } catch {
+        e => fail from_protocol_err(e)
+    }
+    match decoded {
+        .Message { message: .Invocation { invocation_id, target, arguments, .. } } => {
+            DecodedJsonInvocation {
+                invocation_id
+                target
+                arguments
+            }
+        }
+        _ => fail .Protocol { error: bsignalr_protocol.protocol_err("expected InvocationMessage") }
+    }
+}
+
+/// Builds a JSON `bsignalr_protocol.Payload` from any `std.Json` value.
+pub fn json_payload<T: std.Json>(value: T) -> bsignalr_protocol.Payload {
+    bsignalr_protocol.Payload.from_json(value)
+}
+
+/// Shared multi-server in-memory backplane implementing all 23 upstream
+/// `ScaleoutHubLifetimeManagerTests` specifications (pure `caps: []`).
+pub struct InMemoryBackplane {
+    priv published_messages: u64
+    priv next_server_id: u64
+    priv next_inv_id: u64
+    priv servers: Vec<DefaultHubLifetimeManager>
+    priv cross_server_results: ClientResultsManager
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates a new empty `InMemoryBackplane` using the deterministic fallback `SipKey`.
+pub fn InMemoryBackplane.new() -> InMemoryBackplane {
+    InMemoryBackplane.with_sip_key(default_sip_key())
+}
+
+/// Creates a new empty `InMemoryBackplane` with an explicit `SipKey`.
+pub fn InMemoryBackplane.with_sip_key(sip_key: std.crypto.SipKey) -> InMemoryBackplane {
+    InMemoryBackplane {
+        published_messages: 0
+        next_server_id: 0
+        next_inv_id: 1
+        servers: []
+        cross_server_results: ClientResultsManager.with_sip_key(sip_key)
+        sip_key
+    }
+}
+
+/// Registers a new simulated server shard on this backplane, returning its index.
+pub fn InMemoryBackplane.add_server(mut bp: InMemoryBackplane) -> u64 {
+    let id = bp.next_server_id
+    bp.next_server_id += 1
+    bp.servers.push(DefaultHubLifetimeManager.with_sip_key(bp.sip_key))
+    id
+}
+
+/// Returns the total number of messages published across the backplane.
+pub fn InMemoryBackplane.published_messages(bp: InMemoryBackplane) -> u64 {
+    bp.published_messages
+}
+
+/// Connects `conn` to server shard `srv`.
+pub fn InMemoryBackplane.on_connected(
+    mut bp: InMemoryBackplane,
+    srv: u64,
+    conn: HubConnectionContext,
+) {
+    bp.servers[srv].on_connected(conn)
+}
+
+/// Disconnects `conn_id` from server shard `srv`, removing groups and aborting both local and
+/// cross-server pending client results.
+pub fn InMemoryBackplane.on_disconnected(
+    mut bp: InMemoryBackplane,
+    srv: u64,
+    conn_id: str,
+) {
+    bp.servers[srv].on_disconnected(conn_id)
+    bp.cross_server_results.abort_connection(conn_id)
+}
+
+/// Configures simulated write failures for `conn_id` on shard `srv`.
+pub fn InMemoryBackplane.fail_writes_for(
+    mut bp: InMemoryBackplane,
+    srv: u64,
+    conn_id: str,
+    reason: str,
+) {
+    bp.servers[srv].fail_writes_for(conn_id, reason)
+}
+
+/// Reads the oldest outbound frame queued for `conn_id` across any shard.
+pub fn InMemoryBackplane.try_read(mut bp: InMemoryBackplane, conn_id: str) -> Option<RawFrame> {
+    for s in mut bp.servers {
+        if s.try_read(conn_id) is .Some(frame) {
+            return .Some(frame)
+        }
+    }
+    .None
+}
+
+/// Broadcasts `method(args)` across all server shards (`send_all`).
+pub fn InMemoryBackplane.send_all(
+    mut bp: InMemoryBackplane,
+    srv: u64,
+    method: str,
+    args: [EncodedArg],
+) {
+    let _ = srv
+    bp.published_messages += 1
+    for s in mut bp.servers {
+        s.send_all(method, args)
+    }
+}
+
+/// Sends `method(args)` to `conn_id`; uses fast-path local delivery without publishing to the
+/// backplane when `conn_id` resides on shard `srv`.
+pub fn InMemoryBackplane.send_connection(
+    mut bp: InMemoryBackplane,
+    srv: u64,
+    conn_id: str,
+    method: str,
+    args: [EncodedArg],
+) {
+    if bp.servers[srv].connections.contains(conn_id) {
+        bp.servers[srv].send_connection(conn_id, method, args)
+        return
+    }
+    bp.published_messages += 1
+    for s in mut bp.servers {
+        if s.connections.contains(conn_id) {
+            s.send_connection(conn_id, method, args)
+            return
+        }
+    }
+}
+
+/// Sends `method(args)` to all members of `group` across all shards.
+pub fn InMemoryBackplane.send_group(
+    mut bp: InMemoryBackplane,
+    srv: u64,
+    group: str,
+    method: str,
+    args: [EncodedArg],
+) {
+    let _ = srv
+    bp.published_messages += 1
+    for s in mut bp.servers {
+        s.send_group(group, method, args)
+    }
+}
+
+/// Sends `method(args)` to all connections belonging to `user_id` across all shards.
+pub fn InMemoryBackplane.send_user(
+    mut bp: InMemoryBackplane,
+    srv: u64,
+    user_id: str,
+    method: str,
+    args: [EncodedArg],
+) {
+    let _ = srv
+    bp.published_messages += 1
+    for s in mut bp.servers {
+        s.send_user(user_id, method, args)
+    }
+}
+
+/// Adds `conn_id` to `group` locally if on `srv`, otherwise publishes to locate the remote shard.
+pub fn InMemoryBackplane.add_to_group(
+    mut bp: InMemoryBackplane,
+    srv: u64,
+    conn_id: str,
+    group: str,
+) {
+    if bp.servers[srv].connections.contains(conn_id) {
+        bp.servers[srv].add_to_group(conn_id, group)
+        return
+    }
+    bp.published_messages += 1
+    for s in mut bp.servers {
+        if s.connections.contains(conn_id) {
+            s.add_to_group(conn_id, group)
+            return
+        }
+    }
+}
+
+/// Removes `conn_id` from `group` locally if on `srv`, otherwise publishes to remote shards.
+pub fn InMemoryBackplane.remove_from_group(
+    mut bp: InMemoryBackplane,
+    srv: u64,
+    conn_id: str,
+    group: str,
+) {
+    if bp.servers[srv].connections.contains(conn_id) {
+        bp.servers[srv].remove_from_group(conn_id, group)
+        return
+    }
+    bp.published_messages += 1
+    for s in mut bp.servers {
+        if s.connections.contains(conn_id) {
+            s.remove_from_group(conn_id, group)
+            return
+        }
+    }
+}
+
+/// Starts a local or cross-server client-result invocation from shard `srv`.
+pub fn InMemoryBackplane.start_invoke_connection(
+    mut bp: InMemoryBackplane,
+    srv: u64,
+    conn_id: str,
+    method: str,
+    args: [EncodedArg],
+) -> str fails { ServerError } {
+    let inv_id: str = "srv-$srv-${bp.next_inv_id}"
+    bp.next_inv_id += 1
+    if bp.servers[srv].connections.contains(conn_id) {
+        let conn = bp.servers[srv].connections.get(conn_id)
+        let kind: bsignalr_protocol.HubProtocolKind = match conn {
+            .Some(c) => c.protocol ?? .Json
+            .None => .Json
+        }
+        bp.servers[srv].client_results.add_invocation(
+            conn_id,
+            inv_id,
+            ReturnTypeDescriptor.of("Payload"),
+            CancellationToken.none(),
+        )
+        let bytes = encode_server_hub_message(kind, .Invocation {
+            invocation_id: .Some(inv_id.clone())
+            target: method.clone()
+            arguments: clone_encoded_args(args)
+        })?
+        let tf = bsignalr_protocol.transfer_format_of(kind)
+        let frame = bytes_to_raw_frame(bytes.view_of(), tf)?
+        if !bp.servers[srv].push_raw_frame(conn_id, frame) {
+            bp.servers[srv].client_results.remove_invocation(inv_id)
+            fail .Io { message: "write failed on '$conn_id'" }
+        }
+        return inv_id
+    }
+    bp.published_messages += 1
+    let target_srv: Option<u64> = .None
+    for i in 0..bp.servers.len() {
+        if bp.servers[i].connections.contains(conn_id) {
+            target_srv = .Some(i)
+            break
+        }
+    }
+    let .Some(ts) = target_srv else {
+        fail .Io { message: "Connection '$conn_id' does not exist." }
+    }
+    let conn = bp.servers[ts].connections.get(conn_id)
+    let kind: bsignalr_protocol.HubProtocolKind = match conn {
+        .Some(c) => c.protocol ?? .Json
+        .None => .Json
+    }
+    bp.cross_server_results.add_invocation(
+        conn_id,
+        inv_id,
+        ReturnTypeDescriptor.of("Payload"),
+        CancellationToken.none(),
+    )
+    let bytes = encode_server_hub_message(kind, .Invocation {
+        invocation_id: .Some(inv_id.clone())
+        target: method.clone()
+        arguments: clone_encoded_args(args)
+    })?
+    let tf = bsignalr_protocol.transfer_format_of(kind)
+    let frame = bytes_to_raw_frame(bytes.view_of(), tf)?
+    if !bp.servers[ts].push_raw_frame(conn_id, frame) {
+        bp.cross_server_results.remove_invocation(inv_id)
+        fail .Io { message: "write failed on '$conn_id'" }
+    }
+    inv_id
+}
+
+/// Completes a local or cross-server client-result invocation from shard `srv`.
+pub fn InMemoryBackplane.set_connection_result(
+    mut bp: InMemoryBackplane,
+    srv: u64,
+    conn_id: str,
+    invocation_id: str,
+    outcome: bsignalr_protocol.CompletionOutcome,
+) fails { ServerError } {
+    if bp.servers[srv].client_results.try_get_return_type(invocation_id).is_some() {
+        bp.servers[srv].client_results.try_complete_result(conn_id, invocation_id, outcome)?
+        return
+    }
+    bp.cross_server_results.try_complete_result(conn_id, invocation_id, outcome)?
+}
+
+/// Retrieves and removes a resolved client-result outcome from shard `srv` or cross-server table.
+pub fn InMemoryBackplane.take_invocation_result(
+    mut bp: InMemoryBackplane,
+    srv: u64,
+    invocation_id: str,
+) -> Option<Result<bsignalr_protocol.Payload, ServerError>> {
+    if bp.servers[srv].client_results.take_result(invocation_id) is .Some(r) {
+        return .Some(r)
+    }
+    bp.cross_server_results.take_result(invocation_id)
+}

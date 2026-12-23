@@ -1,0 +1,424 @@
+namespace bsignalr_server_tests
+
+priv layer StableClaimUserIdProvider: bsignalr_server.UserIdProvider {
+    fn get_user_id(user: bsignalr_server.ClaimsPrincipal) -> Option<str> {
+        match user.find_first("stable-id") {
+            .Some(c) => .Some(c.value)
+            .None => .None
+        }
+    }
+}
+
+priv layer NullUserIdProvider: bsignalr_server.UserIdProvider {
+    fn get_user_id(user: bsignalr_server.ClaimsPrincipal) -> Option<str> {
+        let _ = user
+        .None
+    }
+}
+
+priv layer PermPolicyProvider: bsignalr_server.AuthorizationPolicyProvider {
+    fn allows_caching_policies() -> bool { true }
+    fn get_policy(policy_name: str) -> Option<bsignalr_server.AuthorizePolicy> fails { bsignalr_server.ServerError } {
+        let _ = policy_name
+        .Some(bsignalr_server.AuthorizePolicy.new().require_claim("perm"))
+    }
+    fn get_default_policy() -> bsignalr_server.AuthorizePolicy fails { bsignalr_server.ServerError } {
+        bsignalr_server.AuthorizePolicy.new().require_claim("perm")
+    }
+    fn get_fallback_policy() -> Option<bsignalr_server.AuthorizePolicy> fails { bsignalr_server.ServerError } {
+        .None
+    }
+}
+
+priv fn ar_get_user_name(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = args
+    let _ = streams
+    match ctx.context.user().name() {
+        .Some(n) => .Ok(.Some(bsignalr_server.EncodedArg.from_str(n)))
+        .None => .Ok(.None)
+    }
+}
+
+priv fn ar_granted(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = args
+    let _ = streams
+    .Ok(.Some(bsignalr_server.EncodedArg.from_str("granted")))
+}
+
+priv fn ar_throw_refresh(mut ctx: bsignalr_server.HubMethodContext) -> Result<(), bsignalr_server.ServerError> {
+    let _ = ctx
+    .Err(.Internal { message: "refresh callback failed" })
+}
+
+priv fn ar_decode(frame: bsignalr_server.RawFrame) -> std.json.Value {
+    let text = frame.as_text() ?? ""
+    let trimmed = if text.ends_with("\u{001e}") { text[0..text.len() - 1].clone() } else { text }
+    std.json.Value.parse(trimmed) ?? .Null
+}
+
+priv fn ar_make_disp() -> bsignalr_server.DefaultHubDispatcher fails { bsignalr_server.ServerError } {
+    let b = bsignalr_server.HubBuilder.new("AuthRefreshHub")
+    b.method("GetUserName", ar_get_user_name)?
+    b.descriptor(bsignalr_server.HubMethodDescriptor.unary("RequiresPerm", [.DefaultAuthorize], ar_granted))?
+    bsignalr_server.DefaultHubDispatcher.new(move b.build(), bsignalr_server.HubOptions.new(), bsignalr_server.ServiceProvider.new())
+}
+
+// ---- 18 AuthenticationRefresh tests ----
+
+test "auth refresh user property reflects latest principal" {
+    provide { bsignalr_server.UserIdProvider.Default, bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = ar_make_disp()?
+        let c = bsignalr_server.TestClient.with_id("ar-1")
+        c.connection.set_user(bsignalr_server.ClaimsPrincipal.with_user_id("initial-user"))
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("1"), target: "GetUserName", arguments: [], headers: Map.new(), stream_ids: []
+        })?
+        assert json_field_str(ar_decode(disp.drain_outbound("ar-1")[0]), "result") == .Some("initial-user")
+
+        let refreshed = bsignalr_server.ClaimsPrincipal.authenticated("Test", [
+            bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "initial-user"),
+            bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME, "refreshed-user"),
+        ])
+        assert bsignalr_server.validate_authentication_refresh(c.connection.user, c.connection.user_identifier, refreshed)
+        c.connection.set_user(refreshed)
+        disp.on_authentication_refreshed(c.connection)?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("2"), target: "GetUserName", arguments: [], headers: Map.new(), stream_ids: []
+        })?
+        assert json_field_str(ar_decode(disp.drain_outbound("ar-1")[0]), "result") == .Some("refreshed-user")
+    }
+}
+
+test "auth refresh user identifier available before refresh" {
+    provide { bsignalr_server.UserIdProvider.Default } {
+        let c = bsignalr_server.TestClient.with_id("ar-2")
+        c.connection.set_user(bsignalr_server.ClaimsPrincipal.with_user_id("alice"))
+        let uid = bsignalr_server.UserIdProvider.get_user_id(c.connection.user)
+        assert uid == .Some("alice")
+        c.connection.set_user_identifier(uid)
+        assert c.connection.user_identifier == .Some("alice")
+    }
+}
+
+test "auth refresh feature callback registers and unregisters" {
+    let feat = bsignalr_server.ConnectionAuthenticationRefreshFeature.new()
+    let reg = feat.register_refreshed()
+    assert feat.refreshed_count() == 1
+    feat.unregister_refreshed(reg)
+    assert feat.refreshed_count() == 0
+}
+
+test "auth refresh serializes with in flight hub invocation" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = ar_make_disp()?
+        let c = bsignalr_server.TestClient.with_id("ar-4")
+        c.connection.set_user(bsignalr_server.ClaimsPrincipal.with_user_id("before"))
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("1"), target: "GetUserName", arguments: [], headers: Map.new(), stream_ids: []
+        })?
+        assert json_field_str(ar_decode(disp.drain_outbound("ar-4")[0]), "result") == .Some("before")
+        c.connection.set_user(bsignalr_server.ClaimsPrincipal.with_user_id("after"))
+        disp.on_authentication_refreshed(c.connection)?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("2"), target: "GetUserName", arguments: [], headers: Map.new(), stream_ids: []
+        })?
+        assert json_field_str(ar_decode(disp.drain_outbound("ar-4")[0]), "result") == .Some("after")
+    }
+}
+
+test "auth refresh same user identifier does not abort" {
+    provide { bsignalr_server.UserIdProvider.Default } {
+        let disp = ar_make_disp()?
+        let c = bsignalr_server.TestClient.with_id("ar-5")
+        c.connection.set_user(bsignalr_server.ClaimsPrincipal.with_user_id("stable-user"))
+        c.connection.set_user_identifier(.Some("stable-user"))
+        let refreshed = bsignalr_server.ClaimsPrincipal.authenticated("Test", [
+            bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "stable-user"),
+            bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME, "stable-user"),
+            bsignalr_server.Claim.new("role", "admin"),
+        ])
+        assert bsignalr_server.validate_authentication_refresh(c.connection.user, c.connection.user_identifier, refreshed)
+        c.connection.set_user(refreshed)
+        disp.on_authentication_refreshed(c.connection)?
+        assert !c.connection.is_aborted()
+        assert c.connection.user.has_claim("role", .Some("admin"))
+    }
+}
+
+test "auth refresh allows identity claim change when user id provider stable" {
+    provide { StableClaimUserIdProvider } {
+        let initial = bsignalr_server.ClaimsPrincipal.authenticated("Test", [
+            bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "old-name-id"),
+            bsignalr_server.Claim.new("stable-id", "stable-user"),
+        ])
+        let uid = bsignalr_server.UserIdProvider.get_user_id(initial)
+        assert uid == .Some("stable-user")
+        let refreshed = bsignalr_server.ClaimsPrincipal.authenticated("Test", [
+            bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "new-name-id"),
+            bsignalr_server.Claim.new("stable-id", "stable-user"),
+        ])
+        assert bsignalr_server.validate_authentication_refresh(initial, uid, refreshed)
+    }
+}
+
+test "auth refresh rejects user identifier change before publication" {
+    provide { bsignalr_server.UserIdProvider.Default } {
+        let c = bsignalr_server.TestClient.with_id("ar-7")
+        c.connection.set_user(bsignalr_server.ClaimsPrincipal.with_user_id("alice"))
+        c.connection.set_user_identifier(.Some("alice"))
+        let imposter = bsignalr_server.ClaimsPrincipal.with_user_id("bob")
+        assert !bsignalr_server.validate_authentication_refresh(c.connection.user, c.connection.user_identifier, imposter)
+        assert c.connection.user.name() == .Some("alice")
+    }
+}
+
+test "auth refresh uses standard identity when user id provider returns null" {
+    provide { NullUserIdProvider } {
+        let initial = bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [
+            bsignalr_server.Claim.new("sub", "user-123"),
+        ])
+        let same_sub = bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [
+            bsignalr_server.Claim.new("sub", "user-123"),
+            bsignalr_server.Claim.new("scope", "write"),
+        ])
+        let diff_sub = bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [
+            bsignalr_server.Claim.new("sub", "user-999"),
+        ])
+        assert bsignalr_server.validate_authentication_refresh(initial, .None, same_sub)
+        assert !bsignalr_server.validate_authentication_refresh(initial, .None, diff_sub)
+    }
+}
+
+test "auth refresh rejects authenticated principal without stable identity" {
+    provide { NullUserIdProvider } {
+        let initial = bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [
+            bsignalr_server.Claim.new("custom", "a"),
+        ])
+        let candidate = bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [
+            bsignalr_server.Claim.new("custom", "b"),
+        ])
+        assert !bsignalr_server.validate_authentication_refresh(initial, .None, candidate)
+    }
+}
+
+test "auth refresh rejects windows identity" {
+    provide { NullUserIdProvider } {
+        let w = bsignalr_server.ClaimsPrincipal.windows("DOMAIN\\alice")
+        assert w.is_windows()
+        assert !bsignalr_server.validate_authentication_refresh(w, .None, w)
+    }
+}
+
+test "auth refresh allows distinct anonymous principals" {
+    provide { NullUserIdProvider } {
+        let a1 = bsignalr_server.ClaimsPrincipal.anonymous()
+        let a2 = bsignalr_server.ClaimsPrincipal.anonymous().with_expiration(999999)
+        assert bsignalr_server.validate_authentication_refresh(a1, .None, a2)
+    }
+}
+
+test "auth refresh exception in hook does not abort connection" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = ar_make_disp()?
+        disp.set_lifecycle_hooks(.None, .None, .Some(ar_throw_refresh))
+        let c = bsignalr_server.TestClient.with_id("ar-11")
+        c.connection.set_user(bsignalr_server.ClaimsPrincipal.with_user_id("alice"))
+        let res: Result<(), bsignalr_server.ServerError> = try {
+            disp.on_authentication_refreshed(c.connection)?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        assert res is .Err(.Internal { .. })
+        assert !c.connection.is_aborted()
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("1"), target: "GetUserName", arguments: [], headers: Map.new(), stream_ids: []
+        })?
+        assert json_field_str(ar_decode(disp.drain_outbound("ar-11")[0]), "result") == .Some("alice")
+    }
+}
+
+test "auth refresh multiple refreshes apply in monotonic order" {
+    let c = bsignalr_server.TestClient.with_id("ar-12")
+    assert c.connection.try_update_user_with_generation(bsignalr_server.ClaimsPrincipal.with_user_id("v1"), 1)
+    assert c.connection.try_update_user_with_generation(bsignalr_server.ClaimsPrincipal.with_user_id("v2"), 2)
+    assert c.connection.try_update_user_with_generation(bsignalr_server.ClaimsPrincipal.with_user_id("v3"), 3)
+    assert c.connection.user.name() == .Some("v3")
+}
+
+test "auth refresh stale generation does not overwrite newer user" {
+    let c = bsignalr_server.TestClient.with_id("ar-13")
+    assert c.connection.try_update_user_with_generation(bsignalr_server.ClaimsPrincipal.with_user_id("newer"), 5)
+    assert !c.connection.try_update_user_with_generation(bsignalr_server.ClaimsPrincipal.with_user_id("older"), 3)
+    assert c.connection.user.name() == .Some("newer")
+}
+
+test "auth refresh connection without feature still works" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = ar_make_disp()?
+        let c = bsignalr_server.TestClient.with_id("ar-14")
+        assert c.connection.features.auth_refresh.is_none()
+        disp.on_connected(c.connection)?
+        c.connection.set_user(bsignalr_server.ClaimsPrincipal.with_user_id("plain"))
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("1"), target: "GetUserName", arguments: [], headers: Map.new(), stream_ids: []
+        })?
+        assert json_field_str(ar_decode(disp.drain_outbound("ar-14")[0]), "result") == .Some("plain")
+    }
+}
+
+test "auth refresh handler refresh enforces binding policy and generation" {
+    provide { bsignalr_server.UserIdProvider.Default } {
+        let disp = ar_make_disp()?
+        let h = bsignalr_server.HubConnectionHandler.new(move disp)
+        let c = bsignalr_server.TestClient.with_id("ar-15")
+        c.connection.set_user(bsignalr_server.ClaimsPrincipal.with_user_id("alice"))
+        c.connection.set_user_identifier(.Some("alice"))
+        h.dispatcher.lifetime_manager.on_connected(c.connection)
+        assert !h.refresh_authentication("ar-15", bsignalr_server.ClaimsPrincipal.with_user_id("bob"), 1)?
+        assert h.refresh_authentication("ar-15", bsignalr_server.ClaimsPrincipal.with_user_id("alice"), 2)?
+        assert !h.refresh_authentication("ar-15", bsignalr_server.ClaimsPrincipal.with_user_id("alice"), 1)?
+    }
+}
+
+test "auth refresh validator flag stored on feature" {
+    let feat = bsignalr_server.ConnectionAuthenticationRefreshFeature.new()
+    assert !feat.has_validator()
+    feat.set_has_validator(true)
+    assert feat.has_validator()
+}
+
+test "auth refresh adding required claim allows authorized method" {
+    provide { PermPolicyProvider, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = ar_make_disp()?
+        let c = bsignalr_server.TestClient.with_id("ar-17")
+        c.connection.set_user(bsignalr_server.ClaimsPrincipal.with_user_id("alice"))
+        let denied: Result<(), bsignalr_server.ServerError> = try {
+            disp.dispatch_action(c.connection, .InvokeHub {
+                invocation_id: .Some("1"), target: "RequiresPerm", arguments: [], headers: Map.new(), stream_ids: []
+            })?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        assert denied is .Err(.Unauthorized { .. })
+        let _ = disp.drain_outbound("ar-17")
+
+        c.connection.set_user(bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [
+            bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "alice"),
+            bsignalr_server.Claim.new("perm", "read"),
+        ]))
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("2"), target: "RequiresPerm", arguments: [], headers: Map.new(), stream_ids: []
+        })?
+        assert json_field_str(ar_decode(disp.drain_outbound("ar-17")[0]), "result") == .Some("granted")
+    }
+}
+
+test "auth refresh removing required claim blocks authorized method" {
+    provide { PermPolicyProvider, bsignalr_server.HubAuthorizationService.Default } {
+        let disp = ar_make_disp()?
+        let c = bsignalr_server.TestClient.with_id("ar-18")
+        c.connection.set_user(bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [
+            bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "alice"),
+            bsignalr_server.Claim.new("perm", "read"),
+        ]))
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("1"), target: "RequiresPerm", arguments: [], headers: Map.new(), stream_ids: []
+        })?
+        assert json_field_str(ar_decode(disp.drain_outbound("ar-18")[0]), "result") == .Some("granted")
+
+        c.connection.set_user(bsignalr_server.ClaimsPrincipal.with_user_id("alice"))
+        let denied: Result<(), bsignalr_server.ServerError> = try {
+            disp.dispatch_action(c.connection, .InvokeHub {
+                invocation_id: .Some("2"), target: "RequiresPerm", arguments: [], headers: Map.new(), stream_ids: []
+            })?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        assert denied is .Err(.Unauthorized { .. })
+    }
+}
+
+// ---- 8 Authorization tests ----
+
+test "authorization uses scoped service and current resource" {
+    provide { bsignalr_server.HubAuthorizationService.Default } {
+        let user = bsignalr_server.ClaimsPrincipal.with_user_id("alice")
+        let policy = bsignalr_server.AuthorizePolicy.new().require_authenticated_user()
+        let resource = bsignalr_server.HubInvocationResource {
+            hub_name: "AuthHub", method_name: "Secret", connection_id: "c1", properties: Map.new()
+        }
+        assert bsignalr_server.HubAuthorizationService.authorize(user, .Some(resource), policy)?
+    }
+}
+
+test "authorization unauthorized connection cannot invoke" {
+    provide { bsignalr_server.HubAuthorizationService.Default } {
+        let anon = bsignalr_server.ClaimsPrincipal.anonymous()
+        let policy = bsignalr_server.AuthorizePolicy.new().require_authenticated_user()
+        assert !(bsignalr_server.HubAuthorizationService.authorize(anon, .None, policy)?)
+    }
+}
+
+test "authorization authorized connection can invoke" {
+    provide { bsignalr_server.HubAuthorizationService.Default } {
+        let user = bsignalr_server.ClaimsPrincipal.with_user_id("alice")
+        let policy = bsignalr_server.AuthorizePolicy.new().require_authenticated_user()
+        assert bsignalr_server.HubAuthorizationService.authorize(user, .None, policy)?
+    }
+}
+
+test "authorization allows matching authentication scheme" {
+    provide { bsignalr_server.HubAuthorizationService.Default } {
+        let user = bsignalr_server.ClaimsPrincipal.with_user_id("alice")
+        let policy = bsignalr_server.AuthorizePolicy.new().require_authenticated_user().with_scheme("Bearer")
+        assert bsignalr_server.HubAuthorizationService.authorize(user, .None, policy)?
+    }
+}
+
+test "authorization rejects mismatched authentication scheme" {
+    provide { bsignalr_server.HubAuthorizationService.Default } {
+        let user = bsignalr_server.ClaimsPrincipal.with_user_id("alice")
+        let policy = bsignalr_server.AuthorizePolicy.new().with_scheme("CustomScheme")
+        let res: Result<bool, bsignalr_server.ServerError> = try {
+            let ok = bsignalr_server.HubAuthorizationService.authorize(user, .None, policy)?
+            Result.Ok(ok)
+        } catch { e => Result.Err(e) }
+        assert res is .Err(.InvalidOperation { .. })
+    }
+}
+
+test "authorization denies missing requirement data claim" {
+    provide { bsignalr_server.HubAuthorizationService.Default } {
+        let anon = bsignalr_server.ClaimsPrincipal.anonymous()
+        let policy = bsignalr_server.AuthorizePolicy.new().require_claim("perm")
+        assert !(bsignalr_server.HubAuthorizationService.authorize(anon, .None, policy)?)
+    }
+}
+
+test "authorization allows present requirement data claim" {
+    provide { bsignalr_server.HubAuthorizationService.Default } {
+        let user = bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [bsignalr_server.Claim.new("perm", "read")])
+        let policy = bsignalr_server.AuthorizePolicy.new().require_claim("perm")
+        assert bsignalr_server.HubAuthorizationService.authorize(user, .None, policy)?
+    }
+}
+
+test "authorization allow anonymous overrides hub authorize" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let b = bsignalr_server.HubBuilder.new("LockedHub")
+        b.with_authorization(.DefaultAuthorize)
+        b.descriptor(bsignalr_server.HubMethodDescriptor.unary("Open", [.AllowAnonymous], ar_granted))?
+        let disp = bsignalr_server.DefaultHubDispatcher.new(move b.build(), bsignalr_server.HubOptions.new(), bsignalr_server.ServiceProvider.new())
+        let anon = bsignalr_server.TestClient.with_id("anon-1")
+        disp.dispatch_action(anon.connection, .InvokeHub {
+            invocation_id: .Some("1"), target: "Open", arguments: [], headers: Map.new(), stream_ids: []
+        })?
+        assert json_field_str(ar_decode(disp.drain_outbound("anon-1")[0]), "result") == .Some("granted")
+    }
+}

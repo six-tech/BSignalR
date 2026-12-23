@@ -1,0 +1,105 @@
+namespace bsignalr_server_tests
+
+test "parity manifest covers all 797 upstream tests without duplicates" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let raw = std.sys.Fs.read_text("tests/parity/test-parity-manifest.json")?
+        let bytes = std.bytes.of_str(raw)
+        let outer = std.json.Cursor.new(bytes.view_of())
+        let .Some(doc) = outer.next_doc()? else {
+            assert false
+            return
+        }
+        let repo: str = ""
+        let commit: str = ""
+        let total: u64 = 0
+        let seen_upstream: Set<str> = Set.new()
+        let seen_rust: Set<str> = Set.new()
+        let entry_count: u64 = 0
+        let ported_count: u64 = 0
+        let excluded_count: u64 = 0
+
+        let cur = doc
+        while true {
+            let .Some(f) = cur.next_field()? else { break }
+            let key = std.json.key_str(f.key_raw)?
+            if key == "upstream_repo" {
+                repo = f.value.as_str()?
+            } else if key == "upstream_commit" {
+                commit = f.value.as_str()?
+            } else if key == "upstream_total_tests" {
+                total = f.value.as_u64()?
+            } else if key == "entries" {
+                let ac = f.value
+                while true {
+                    let .Some(elem) = ac.next_elem()? else { break }
+                    entry_count += 1
+                    let project: str = ""
+                    let ufile: str = ""
+                    let utest: str = ""
+                    let kind: str = ""
+                    let status: str = ""
+                    let rcrate: Option<str> = .None
+                    let rtest: Option<str> = .None
+                    let reason: Option<str> = .None
+                    let ec = elem
+                    while true {
+                        let .Some(ef) = ec.next_field()? else { break }
+                        let ek = std.json.key_str(ef.key_raw)?
+                        let evk = ef.value.kind()?
+                        if ek == "upstream_project" && evk == .Str {
+                            project = ef.value.as_str()?
+                        } else if ek == "upstream_file" && evk == .Str {
+                            ufile = ef.value.as_str()?
+                        } else if ek == "upstream_test" && evk == .Str {
+                            utest = ef.value.as_str()?
+                        } else if ek == "kind" && evk == .Str {
+                            kind = ef.value.as_str()?
+                        } else if ek == "status" && evk == .Str {
+                            status = ef.value.as_str()?
+                        } else if ek == "rust_crate" && evk == .Str {
+                            rcrate = .Some(ef.value.as_str()?)
+                        } else if ek == "rust_test" && evk == .Str {
+                            rtest = .Some(ef.value.as_str()?)
+                        } else if ek == "exclusion_reason" && evk == .Str {
+                            reason = .Some(ef.value.as_str()?)
+                        }
+                    }
+                    assert !project.trim().is_empty()
+                    assert !ufile.trim().is_empty()
+                    assert !utest.trim().is_empty()
+                    assert kind == "fact" || kind == "theory"
+                    let ukey = "$ufile\u{0000}$utest"
+                    assert !seen_upstream.contains(ukey)
+                    seen_upstream.insert(ukey)
+
+                    if status == "ported" {
+                        ported_count += 1
+                        let .Some(cn) = rcrate else { assert false; return }
+                        let .Some(rt) = rtest else { assert false; return }
+                        assert !cn.trim().is_empty()
+                        assert !rt.trim().is_empty()
+                        assert reason.is_none()
+                        let rkey = "$cn\u{0000}$rt"
+                        assert !seen_rust.contains(rkey)
+                        seen_rust.insert(rkey)
+                    } else if status == "excluded" {
+                        excluded_count += 1
+                        assert rcrate.is_none()
+                        assert rtest.is_none()
+                        let .Some(rs) = reason else { assert false; return }
+                        assert rs.trim().len() >= 10
+                    } else {
+                        assert false
+                    }
+                }
+            }
+        }
+        assert repo == "https://github.com/dotnet/aspnetcore"
+        assert commit == "d9f12370740b5a2a09b9f878d7ce77bf9c02dbb3"
+        assert total == 797
+        assert entry_count == 797
+        assert ported_count == 738
+        assert excluded_count == 59
+        assert ported_count + excluded_count == 797
+    }
+}

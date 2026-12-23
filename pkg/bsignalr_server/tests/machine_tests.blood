@@ -1,0 +1,221 @@
+namespace bsignalr_server_tests
+
+priv fn decode_json_obj(frame: bsignalr_server.RawFrame) -> std.json.Value {
+    let text = frame.as_text() ?? ""
+    let trimmed = if text.ends_with("\u{001e}") { text[0..text.len() - 1].clone() } else { text }
+    std.json.Value.parse(trimmed) ?? .Null
+}
+
+test "chunked handshake and coalesced invocation" {
+    let machine = bsignalr_server.ConnectionMachine.new(
+        bsignalr_server.ConnectionSnapshot.new("c1", 0),
+        bsignalr_server.HubOptions.new(),
+    )
+    assert machine.phase() == .AwaitingHandshake
+    let a1 = machine.step_frame(bsignalr_server.RawFrame.text("{\"protocol\":\"js"), 10)
+    assert a1.is_empty()
+    assert !machine.snapshot().handshake_completed()
+
+    let a2 = machine.step_frame(
+        bsignalr_server.RawFrame.text(
+            "on\",\"version\":1}\u{001e}{\"type\":1,\"invocationId\":\"7\",\"target\":\"Echo\",\"arguments\":[\"hi\"]}\u{001e}",
+        ),
+        20,
+    )
+    assert machine.phase() == .Active
+    assert machine.snapshot().handshake_completed()
+    assert machine.snapshot().protocol == .Some(.Json)
+    assert a2.len() == 3
+    assert a2[0] is .SendFrame { frame: .Text { text: "{}\u{001e}" } }
+    assert a2[1] is .PersistSnapshot
+    match a2[2] {
+        .InvokeHub { invocation_id, target, arguments, .. } => {
+            assert invocation_id == .Some("7")
+            assert target == "Echo"
+            assert arguments.len() == 1
+            let decoded: str = arguments[0].decode_json<str>() ?? ""
+            assert decoded == "hi"
+        }
+        _ => assert false
+    }
+}
+
+test "handshake rejects unknown protocol and bad version" {
+    let m1 = bsignalr_server.ConnectionMachine.new(
+        bsignalr_server.ConnectionSnapshot.new("c1", 0),
+        bsignalr_server.HubOptions.new(),
+    )
+    let a1 = m1.step_frame(bsignalr_server.RawFrame.text("{\"protocol\":\"xml\",\"version\":1}\u{001e}"), 5)
+    assert m1.phase() == .Closed
+    assert a1.len() == 2
+    match a1[0] {
+        .SendFrame { frame: .Text { text } } => assert text.contains("error")
+        _ => assert false
+    }
+    assert a1[1] is .CloseConnection { error: .Some(_), .. }
+
+    let m2 = bsignalr_server.ConnectionMachine.new(
+        bsignalr_server.ConnectionSnapshot.new("c2", 0),
+        bsignalr_server.HubOptions.new(),
+    )
+    let a2 = m2.step_frame(bsignalr_server.RawFrame.text("{\"protocol\":\"json\",\"version\":99}\u{001e}"), 5)
+    assert m2.phase() == .Closed
+    assert a2.len() == 2
+    assert a2[1] is .CloseConnection { error: .Some(_), .. }
+}
+
+test "max message size and partial eof emit close with error" {
+    let opts = bsignalr_server.HubOptions.new()
+    opts.maximum_receive_message_size = .Some(40)
+    let m = bsignalr_server.ConnectionMachine.new(
+        bsignalr_server.ConnectionSnapshot.new("c1", 0),
+        opts,
+    )
+    let _ = m.step_frame(bsignalr_server.RawFrame.text("{\"protocol\":\"json\",\"version\":1}\u{001e}"), 1)
+    let padding: str = ""
+    for _ in 0..64 {
+        padding.push("x")
+    }
+    let over = "{\"type\":1,\"target\":\"Echo\",\"arguments\":[\"$padding\"]}\u{001e}"
+    let actions = m.step_frame(bsignalr_server.RawFrame.text(over), 2)
+    assert actions.len() == 1
+    assert actions[0] is .CloseConnection { error: .Some(_), send_close_frame: .Some(_), .. }
+    assert m.phase() == .Closed
+
+    let m_eof = bsignalr_server.ConnectionMachine.new(
+        bsignalr_server.ConnectionSnapshot.new("c2", 0),
+        bsignalr_server.HubOptions.new(),
+    )
+    let _ = m_eof.step_frame(bsignalr_server.RawFrame.text("{\"protocol\":\"json\",\"version\":1}\u{001e}"), 1)
+    let partial = m_eof.step_frame(bsignalr_server.RawFrame.text("{\"type\":1,\"target\":"), 2)
+    assert partial.is_empty()
+    let eof = m_eof.step_disconnect(3)
+    assert eof.len() == 1
+    assert eof[0] is .CloseConnection { error: .Some(_), send_close_frame: .Some(_), .. }
+    assert m_eof.phase() == .Closed
+}
+
+test "ticks enforce handshake keep alive and client timeouts" {
+    let opts = bsignalr_server.HubOptions.new()
+    opts.handshake_timeout_ms = .Some(100)
+    opts.keep_alive_interval_ms = .Some(50)
+    opts.client_timeout_interval_ms = .Some(120)
+
+    let m1 = bsignalr_server.ConnectionMachine.new(
+        bsignalr_server.ConnectionSnapshot.new("c1", 1000),
+        opts.duplicate(),
+    )
+    assert m1.step_tick(1050).is_empty()
+    let timed_out = m1.step_tick(1100)
+    assert timed_out.len() == 1
+    assert timed_out[0] is .CloseConnection { error: .Some(_), .. }
+
+    let m2 = bsignalr_server.ConnectionMachine.new(
+        bsignalr_server.ConnectionSnapshot.new("c2", 1000),
+        opts,
+    )
+    let _ = m2.step_frame(bsignalr_server.RawFrame.text("{\"protocol\":\"json\",\"version\":1}\u{001e}"), 1010)
+    let ping = m2.step_tick(1060)
+    assert ping.len() == 1
+    assert ping[0] is .SendFrame { frame: .Text { text: "{\"type\":6}\u{001e}" } }
+
+    let _ = m2.step_frame(bsignalr_server.RawFrame.text("{\"type\":6}\u{001e}"), 1100)
+    let no_timeout = m2.step_tick(1150)
+    for i in 0..no_timeout.len() {
+        assert !(no_timeout[i] is .CloseConnection { .. })
+    }
+    let expired = m2.step_tick(1220)
+    assert expired.len() == 1
+    assert expired[0] is .CloseConnection { error: .Some(_), send_close_frame: .Some(_), .. }
+}
+
+test "stateless step connection persists snapshot across hibernation" {
+    let opts = bsignalr_server.HubOptions.new()
+    let snap = bsignalr_server.ConnectionSnapshot.new("hib-1", 0)
+    let a1 = bsignalr_server.step_connection(
+        mut snap,
+        opts.duplicate(),
+        bsignalr_server.RawFrame.text("{\"protocol\":\"json\",\"version\":1}\u{001e}"),
+        10,
+    )
+    assert snap.handshake_completed()
+    assert snap.phase == .Active
+    let has_persist = false
+    for i in 0..a1.len() {
+        if a1[i] is .PersistSnapshot {
+            has_persist = true
+        }
+    }
+    assert has_persist
+
+    let serialized = snap.to_json()
+    let rehydrated = bsignalr_server.ConnectionSnapshot.from_json(serialized)?
+    let a2 = bsignalr_server.step_connection(
+        mut rehydrated,
+        opts,
+        bsignalr_server.RawFrame.text("{\"type\":1,\"target\":\"PingHub\",\"arguments\":[]}\u{001e}"),
+        25,
+    )
+    assert rehydrated.last_activity_ms == 25
+    assert a2.len() == 1
+    assert a2[0] is .InvokeHub { target: "PingHub", .. }
+}
+
+test "messagepack handshake and binary invocation decode" {
+    let m = bsignalr_server.ConnectionMachine.new(
+        bsignalr_server.ConnectionSnapshot.new("mp-1", 0),
+        bsignalr_server.HubOptions.new(),
+    )
+    let hs = m.step_frame(
+        bsignalr_server.RawFrame.text("{\"protocol\":\"messagepack\",\"version\":1}\u{001e}"),
+        1,
+    )
+    assert m.snapshot().protocol == .Some(.MessagePack)
+    assert hs[0] is .SendFrame { .. }
+
+    let inv = bsignalr_protocol.Invocation.create_single("Add", .MessagePack)
+    inv.with_invocation_id("42")
+    inv.with_raw_msgpack_argument([7])?
+    inv.with_raw_msgpack_argument([5])?
+    let frame_bytes = bsignalr_msgpack.encode_invocation_frame(inv)?
+    let mid = frame_bytes.len() / 2
+    let first = bsignalr_protocol.copy_range(frame_bytes.view_of(), 0, mid)
+    let second = bsignalr_protocol.copy_range(frame_bytes.view_of(), mid, frame_bytes.len())
+    assert m.step_frame(.Binary { bytes: first }, 2).is_empty()
+    let actions = m.step_frame(.Binary { bytes: second }, 3)
+    assert actions.len() == 1
+    match actions[0] {
+        .InvokeHub { invocation_id, target, arguments, .. } => {
+            assert invocation_id == .Some("42")
+            assert target == "Add"
+            assert arguments.len() == 2
+            let v0 = bsignalr_server.EncodedArg.from_payload(arguments[0].duplicate())?
+            let v1 = bsignalr_server.EncodedArg.from_payload(arguments[1].duplicate())?
+            assert (v0.decode<i64>()?) == 7
+            assert (v1.decode<i64>()?) == 5
+        }
+        _ => assert false
+    }
+}
+
+test "reconnecting phase transition and closed terminal invariant" {
+    let m = bsignalr_server.ConnectionMachine.new(
+        bsignalr_server.ConnectionSnapshot.new("ph-1", 0),
+        bsignalr_server.HubOptions.new(),
+    )
+    assert !m.begin_reconnect()
+    let _ = m.step_frame(bsignalr_server.RawFrame.text("{\"protocol\":\"json\",\"version\":1}\u{001e}"), 1)
+    assert m.phase() == .Active
+    assert m.begin_reconnect()
+    assert m.phase() == .Reconnecting
+    assert m.resume_connection(50)
+    assert m.phase() == .Active
+    let close_actions = m.step_frame(bsignalr_server.RawFrame.text("{\"type\":7}\u{001e}"), 60)
+    assert close_actions.len() == 1
+    assert m.phase() == .Closed
+    assert !m.begin_reconnect()
+    assert !m.resume_connection(70)
+    assert m.step_frame(bsignalr_server.RawFrame.text("{\"type\":6}\u{001e}"), 80).is_empty()
+    assert m.step_tick(999999).is_empty()
+    let _ = decode_json_obj(bsignalr_server.RawFrame.text("{}\u{001e}"))
+}

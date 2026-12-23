@@ -1,0 +1,492 @@
+namespace bsignalr_server
+
+/// Frozen runtime-agnostic lifetime manager service seam (`IHubLifetimeManager<THub>`).
+pub service HubLifetimeManager {
+    fn on_connected(conn: HubConnectionContext) fails { ServerError }
+    fn on_disconnected(conn: HubConnectionContext) fails { ServerError }
+    fn send_all(method: str, args: [EncodedArg]) fails { ServerError }
+    fn send_all_except(method: str, args: [EncodedArg], excluded: [str]) fails { ServerError }
+    fn send_connection(conn_id: str, method: str, args: [EncodedArg]) fails { ServerError }
+    fn send_connections(conn_ids: [str], method: str, args: [EncodedArg]) fails { ServerError }
+    fn send_group(group: str, method: str, args: [EncodedArg]) fails { ServerError }
+    fn send_group_except(group: str, method: str, args: [EncodedArg], excluded: [str]) fails { ServerError }
+    fn send_groups(groups: [str], method: str, args: [EncodedArg]) fails { ServerError }
+    fn send_user(user_id: str, method: str, args: [EncodedArg]) fails { ServerError }
+    fn send_users(user_ids: [str], method: str, args: [EncodedArg]) fails { ServerError }
+    fn add_to_group(conn_id: str, group: str) fails { ServerError }
+    fn remove_from_group(conn_id: str, group: str) fails { ServerError }
+    fn invoke_connection(conn_id: str, method: str, args: [EncodedArg]) -> str fails { ServerError }
+    fn set_connection_result(
+        conn_id: str,
+        invocation_id: str,
+        outcome: bsignalr_protocol.CompletionOutcome,
+    ) fails { ServerError }
+    fn try_get_return_type(invocation_id: str) -> Option<ReturnTypeDescriptor>
+}
+
+/// Pure Sans-I/O single-node in-memory `HubLifetimeManager` backed by `std.SecureMap` outboxes.
+/// Host layers (`bsignalr_server_http`) and test harnesses drain outbound frames per connection via
+/// `drain_outbound` without any shared-lock deadlocks or `unsafe`.
+pub struct DefaultHubLifetimeManager {
+    pub connections: HubConnectionStore
+    pub groups: HubGroupList
+    pub client_results: ClientResultsManager
+    priv outboxes: std.SecureMap<str, Vec<RawFrame>>
+    priv fail_writes: std.SecureMap<str, str>
+    priv next_invocation_id: u64
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates a new empty `DefaultHubLifetimeManager` using the deterministic fallback `SipKey`.
+pub fn DefaultHubLifetimeManager.new() -> DefaultHubLifetimeManager {
+    DefaultHubLifetimeManager.with_sip_key(default_sip_key())
+}
+
+/// Creates a new empty `DefaultHubLifetimeManager` with an explicit `SipKey`.
+pub fn DefaultHubLifetimeManager.with_sip_key(sip_key: std.crypto.SipKey) -> DefaultHubLifetimeManager {
+    DefaultHubLifetimeManager {
+        connections: HubConnectionStore.with_sip_key(sip_key)
+        groups: HubGroupList.with_sip_key(sip_key)
+        client_results: ClientResultsManager.with_sip_key(sip_key)
+        outboxes: std.SecureMap.with_key(sip_key)
+        fail_writes: std.SecureMap.with_key(sip_key)
+        next_invocation_id: 1
+        sip_key
+    }
+}
+
+/// Configures simulated write failures for `conn_id` (used by failure-isolation specs).
+pub fn DefaultHubLifetimeManager.fail_writes_for(
+    mut m: DefaultHubLifetimeManager,
+    conn_id: str,
+    reason: str,
+) {
+    m.fail_writes.insert(conn_id.clone(), reason.clone())
+}
+
+/// Clears any simulated write failure for `conn_id`.
+pub fn DefaultHubLifetimeManager.clear_write_failure(
+    mut m: DefaultHubLifetimeManager,
+    conn_id: str,
+) {
+    let _ = m.fail_writes.remove(conn_id)
+}
+
+/// Directly pushes a raw frame to `conn_id`'s outbox (isolating write errors on failure).
+pub fn DefaultHubLifetimeManager.push_raw_frame(
+    mut m: DefaultHubLifetimeManager,
+    conn_id: str,
+    frame: RawFrame,
+) -> bool {
+    if m.fail_writes.contains_str(conn_id.clone()) {
+        return false
+    }
+    match m.outboxes.index_of_str_opt(conn_id.clone()) {
+        .Some(idx) => {
+            m.outboxes.with_value_mut(idx) { mut q =>
+                q.push(frame.duplicate())
+            }
+        }
+        .None => {
+            m.outboxes.insert(conn_id.clone(), [frame.duplicate()])
+        }
+    }
+    true
+}
+
+/// Pops the oldest queued outbound `RawFrame` for `conn_id`, if any.
+pub fn DefaultHubLifetimeManager.try_read(
+    mut m: DefaultHubLifetimeManager,
+    conn_id: str,
+) -> Option<RawFrame> {
+    let .Some(idx) = m.outboxes.index_of_str_opt(conn_id) else {
+        return .None
+    }
+    let out: Option<RawFrame> = .None
+    m.outboxes.with_value_mut(idx) { mut q =>
+        if !q.is_empty() {
+            q.reverse()
+            out = try { Option.Some(q.pop()?) } catch { std.NotFound { .. } => Option.None }
+            q.reverse()
+        }
+    }
+    out
+}
+
+/// Drains all queued outbound `RawFrame`s for `conn_id` in FIFO order.
+pub fn DefaultHubLifetimeManager.drain_outbound(
+    mut m: DefaultHubLifetimeManager,
+    conn_id: str,
+) -> Vec<RawFrame> {
+    let .Some(idx) = m.outboxes.index_of_str_opt(conn_id) else {
+        return []
+    }
+    let drained: Vec<RawFrame> = []
+    m.outboxes.with_value_mut(idx) { mut q =>
+        drained = std.mem.take(mut q)
+    }
+    drained
+}
+
+/// Returns all currently queued outbound `RawFrame`s for `conn_id` without draining them.
+pub fn DefaultHubLifetimeManager.snapshot_outbound(
+    m: DefaultHubLifetimeManager,
+    conn_id: str,
+) -> Vec<RawFrame> {
+    let out: Vec<RawFrame> = []
+    if m.outboxes.get_view_str(conn_id) is .Some(q) {
+        for i in 0..q.len() {
+            out.push(q[i].duplicate())
+        }
+    }
+    out
+}
+
+/// Registers a newly connected hub connection.
+pub fn DefaultHubLifetimeManager.on_connected(
+    mut m: DefaultHubLifetimeManager,
+    conn: HubConnectionContext,
+) {
+    let cid = conn.connection_id.clone()
+    m.connections.add(conn)
+    if !m.outboxes.contains_str(cid.clone()) {
+        m.outboxes.insert(cid, [])
+    }
+}
+
+/// Unregisters a disconnected connection, removes it from all groups, and aborts pending client
+/// results belonging to it.
+pub fn DefaultHubLifetimeManager.on_disconnected(
+    mut m: DefaultHubLifetimeManager,
+    conn_id: str,
+) {
+    let _ = m.connections.remove(conn_id)
+    m.groups.remove_disconnected_connection(conn_id)
+    m.client_results.abort_connection(conn_id)
+}
+
+priv fn DefaultHubLifetimeManager.broadcast_to_ids(
+    mut m: DefaultHubLifetimeManager,
+    conn_ids: [str],
+    method: str,
+    args: [EncodedArg],
+) {
+    if conn_ids.is_empty() {
+        return
+    }
+    let msg = SerializedHubMessage.from_message(.Invocation {
+        invocation_id: .None
+        target: method.clone()
+        arguments: clone_encoded_args(args)
+    })
+    for i in 0..conn_ids.len() {
+        let cid = conn_ids[i]
+        if m.connections.get(cid) is .Some(conn) {
+            let kind = conn.protocol ?? .Json
+            let bytes_res: Result<Vec<u8>, ServerError> = try {
+                let b = msg.get_serialized_message(kind)?
+                Result.Ok(move b)
+            } catch {
+                e => Result.Err(e)
+            }
+            if bytes_res is .Ok(bytes) {
+                let tf = bsignalr_protocol.transfer_format_of(kind)
+                let frame_res: Result<RawFrame, ServerError> = try {
+                    let rf = bytes_to_raw_frame(bytes.view_of(), tf)?
+                    Result.Ok(move rf)
+                } catch {
+                    e => Result.Err(e)
+                }
+                if frame_res is .Ok(frame) {
+                    let _ = m.push_raw_frame(cid, frame)
+                }
+            }
+        }
+    }
+}
+
+/// Sends `method(args)` to all connected clients.
+pub fn DefaultHubLifetimeManager.send_all(
+    mut m: DefaultHubLifetimeManager,
+    method: str,
+    args: [EncodedArg],
+) {
+    let ids = m.connections.ids()
+    m.broadcast_to_ids(ids.view_of(), method, args)
+}
+
+/// Sends `method(args)` to all connected clients except `excluded`.
+pub fn DefaultHubLifetimeManager.send_all_except(
+    mut m: DefaultHubLifetimeManager,
+    method: str,
+    args: [EncodedArg],
+    excluded: [str],
+) {
+    let ids = m.connections.ids()
+    let targets: Vec<str> = []
+    for i in 0..ids.len() {
+        if !str_vec_contains(excluded, ids[i].clone()) {
+            targets.push(ids[i].clone())
+        }
+    }
+    m.broadcast_to_ids(targets.view_of(), method, args)
+}
+
+/// Sends `method(args)` to a single connection (no-op if not connected).
+pub fn DefaultHubLifetimeManager.send_connection(
+    mut m: DefaultHubLifetimeManager,
+    conn_id: str,
+    method: str,
+    args: [EncodedArg],
+) {
+    m.broadcast_to_ids([conn_id.clone()], method, args)
+}
+
+/// Sends `method(args)` to the specified list of connections (deduplicated).
+pub fn DefaultHubLifetimeManager.send_connections(
+    mut m: DefaultHubLifetimeManager,
+    conn_ids: [str],
+    method: str,
+    args: [EncodedArg],
+) {
+    if m.connections.is_empty() || conn_ids.is_empty() {
+        return
+    }
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(m.sip_key)
+    let targets: Vec<str> = []
+    for i in 0..conn_ids.len() {
+        let cid = conn_ids[i]
+        if !seen.contains_str(cid) {
+            seen.insert(cid.clone(), true)
+            if m.connections.contains(cid) {
+                targets.push(cid.clone())
+            }
+        }
+    }
+    m.broadcast_to_ids(targets.view_of(), method, args)
+}
+
+/// Sends `method(args)` to all connections in `group`.
+pub fn DefaultHubLifetimeManager.send_group(
+    mut m: DefaultHubLifetimeManager,
+    group: str,
+    method: str,
+    args: [EncodedArg],
+) {
+    let members = m.groups.members(group)
+    m.broadcast_to_ids(members.view_of(), method, args)
+}
+
+/// Sends `method(args)` to all connections in `group` except `excluded`.
+pub fn DefaultHubLifetimeManager.send_group_except(
+    mut m: DefaultHubLifetimeManager,
+    group: str,
+    method: str,
+    args: [EncodedArg],
+    excluded: [str],
+) {
+    let members = m.groups.members(group)
+    let targets: Vec<str> = []
+    for i in 0..members.len() {
+        if !str_vec_contains(excluded, members[i].clone()) {
+            targets.push(members[i].clone())
+        }
+    }
+    m.broadcast_to_ids(targets.view_of(), method, args)
+}
+
+/// Sends `method(args)` to all connections in any of `groups`.
+pub fn DefaultHubLifetimeManager.send_groups(
+    mut m: DefaultHubLifetimeManager,
+    groups: [str],
+    method: str,
+    args: [EncodedArg],
+) {
+    let targets: Vec<str> = []
+    for i in 0..groups.len() {
+        let members = m.groups.members(groups[i].clone())
+        for j in 0..members.len() {
+            targets.push(members[j].clone())
+        }
+    }
+    m.broadcast_to_ids(targets.view_of(), method, args)
+}
+
+/// Sends `method(args)` to all connections associated with `user_id`.
+pub fn DefaultHubLifetimeManager.send_user(
+    mut m: DefaultHubLifetimeManager,
+    user_id: str,
+    method: str,
+    args: [EncodedArg],
+) {
+    let all_conns = m.connections.all()
+    let targets: Vec<str> = []
+    for i in 0..all_conns.len() {
+        if all_conns[i].user_identifier is .Some(u) && u == user_id {
+            targets.push(all_conns[i].connection_id.clone())
+        }
+    }
+    m.broadcast_to_ids(targets.view_of(), method, args)
+}
+
+/// Sends `method(args)` to all connections associated with any of `user_ids`.
+pub fn DefaultHubLifetimeManager.send_users(
+    mut m: DefaultHubLifetimeManager,
+    user_ids: [str],
+    method: str,
+    args: [EncodedArg],
+) {
+    let all_conns = m.connections.all()
+    let targets: Vec<str> = []
+    for i in 0..all_conns.len() {
+        if all_conns[i].user_identifier is .Some(u) && str_vec_contains(user_ids, u) {
+            targets.push(all_conns[i].connection_id.clone())
+        }
+    }
+    m.broadcast_to_ids(targets.view_of(), method, args)
+}
+
+/// Adds `conn_id` to `group` if connected.
+pub fn DefaultHubLifetimeManager.add_to_group(
+    mut m: DefaultHubLifetimeManager,
+    conn_id: str,
+    group: str,
+) {
+    if m.connections.contains(conn_id) {
+        m.groups.add(conn_id, group)
+    }
+}
+
+/// Removes `conn_id` from `group`.
+pub fn DefaultHubLifetimeManager.remove_from_group(
+    mut m: DefaultHubLifetimeManager,
+    conn_id: str,
+    group: str,
+) {
+    m.groups.remove(conn_id, group)
+}
+
+/// Dispatches a queued `ClientSendCommand` against this lifetime manager.
+pub fn DefaultHubLifetimeManager.apply_client_command(
+    mut m: DefaultHubLifetimeManager,
+    cmd: ClientSendCommand,
+) {
+    match cmd.target {
+        .All => m.send_all(cmd.method, cmd.args.view_of())
+        .AllExcept { excluded } => m.send_all_except(cmd.method, cmd.args.view_of(), excluded.view_of())
+        .Single { connection_id } => m.send_connection(connection_id, cmd.method, cmd.args.view_of())
+        .Multiple { connection_ids } => m.send_connections(connection_ids.view_of(), cmd.method, cmd.args.view_of())
+        .Group { group_name } => m.send_group(group_name, cmd.method, cmd.args.view_of())
+        .GroupExcept { group_name, excluded } => m.send_group_except(group_name, cmd.method, cmd.args.view_of(), excluded.view_of())
+        .Groups { group_names } => m.send_groups(group_names.view_of(), cmd.method, cmd.args.view_of())
+        .User { user_id } => m.send_user(user_id, cmd.method, cmd.args.view_of())
+        .Users { user_ids } => m.send_users(user_ids.view_of(), cmd.method, cmd.args.view_of())
+    }
+}
+
+/// Initiates a server-to-client invocation expecting a return value (`ISingleClientProxy`).
+/// Registers the pending invocation ID, enqueues the wire invocation frame, and returns the
+/// generated `invocation_id` so the caller can later retrieve the outcome via `take_invocation_result`.
+pub fn DefaultHubLifetimeManager.start_invoke_connection(
+    mut m: DefaultHubLifetimeManager,
+    conn_id: str,
+    method: str,
+    args: [EncodedArg],
+    cancel: CancellationToken,
+) -> str fails { ServerError } {
+    m.start_invoke_connection_with_deadline(
+        conn_id,
+        method,
+        args,
+        ReturnTypeDescriptor.of("Payload"),
+        cancel,
+        .None,
+    )?
+}
+
+/// Same as `start_invoke_connection`, with explicit `ReturnTypeDescriptor` and optional timeout deadline.
+pub fn DefaultHubLifetimeManager.start_invoke_connection_with_deadline(
+    mut m: DefaultHubLifetimeManager,
+    conn_id: str,
+    method: str,
+    args: [EncodedArg],
+    return_type: ReturnTypeDescriptor,
+    cancel: CancellationToken,
+    deadline_ms: Option<i64>,
+) -> str fails { ServerError } {
+    if cancel.is_cancelled() {
+        fail .Cancelled
+    }
+    let .Some(conn) = m.connections.get(conn_id) else {
+        fail .Io { message: "Connection '$conn_id' does not exist." }
+    }
+    let inv_id: str = "s-${m.next_invocation_id}"
+    m.next_invocation_id += 1
+    m.client_results.add_invocation_with_deadline(
+        conn_id,
+        inv_id,
+        return_type,
+        cancel,
+        deadline_ms,
+    )
+    let kind = conn.protocol ?? .Json
+    let msg: ServerHubMessage = .Invocation {
+        invocation_id: .Some(inv_id.clone())
+        target: method.clone()
+        arguments: clone_encoded_args(args)
+    }
+    let bytes_res: Result<Vec<u8>, ServerError> = try {
+        let b = encode_server_hub_message(kind, msg)?
+        Result.Ok(move b)
+    } catch {
+        e => Result.Err(e)
+    }
+    let bytes = match bytes_res {
+        .Ok(b) => b
+        .Err(err) => {
+            m.client_results.remove_invocation(inv_id)
+            fail err
+        }
+    }
+    let tf = bsignalr_protocol.transfer_format_of(kind)
+    let frame = bytes_to_raw_frame(bytes.view_of(), tf)?
+    if !m.push_raw_frame(conn_id, frame) {
+        m.client_results.remove_invocation(inv_id)
+        fail .Io { message: "Failed to write invocation to connection '$conn_id'." }
+    }
+    inv_id
+}
+
+/// Delivers a client's `CompletionOutcome` for an outstanding server-to-client invocation.
+pub fn DefaultHubLifetimeManager.set_connection_result(
+    mut m: DefaultHubLifetimeManager,
+    conn_id: str,
+    invocation_id: str,
+    outcome: bsignalr_protocol.CompletionOutcome,
+) fails { ServerError } {
+    m.client_results.try_complete_result(conn_id, invocation_id, outcome)?
+}
+
+/// Retrieves and removes a completed client-result outcome, if resolved.
+pub fn DefaultHubLifetimeManager.take_invocation_result(
+    mut m: DefaultHubLifetimeManager,
+    invocation_id: str,
+) -> Option<Result<bsignalr_protocol.Payload, ServerError>> {
+    m.client_results.take_result(invocation_id)
+}
+
+/// Looks up the expected `ReturnTypeDescriptor` for an active server-to-client invocation.
+pub fn DefaultHubLifetimeManager.try_get_return_type(
+    m: DefaultHubLifetimeManager,
+    invocation_id: str,
+) -> Option<ReturnTypeDescriptor> {
+    m.client_results.try_get_return_type(invocation_id)
+}
+
+/// Expires pending client-result invocations whose deadline is `<= now_ms`.
+pub fn DefaultHubLifetimeManager.expire_client_results(
+    mut m: DefaultHubLifetimeManager,
+    now_ms: i64,
+) -> u64 {
+    m.client_results.expire_before(now_ms)
+}

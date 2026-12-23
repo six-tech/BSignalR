@@ -1,0 +1,599 @@
+namespace bsignalr_server
+
+/// Typed and keyed dependency-injection container backed by `std.SecureMap` (zero `dyn Any`).
+/// Stores JSON-encoded or string-encoded service values for ASP.NET Core DI / `[FromKeyedServices]`
+/// hub parameter tests.
+pub struct ServiceProvider {
+    priv typed: std.SecureMap<str, str>
+    priv keyed: std.SecureMap<str, str>
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates an empty `ServiceProvider` using the deterministic fallback `SipKey`.
+pub fn ServiceProvider.new() -> ServiceProvider {
+    ServiceProvider.with_sip_key(default_sip_key())
+}
+
+/// Creates an empty `ServiceProvider` with an explicit `SipKey`.
+pub fn ServiceProvider.with_sip_key(sip_key: std.crypto.SipKey) -> ServiceProvider {
+    ServiceProvider {
+        typed: std.SecureMap.with_key(sip_key)
+        keyed: std.SecureMap.with_key(sip_key)
+        sip_key
+    }
+}
+
+/// Clones a `ServiceProvider`.
+pub fn ServiceProvider.duplicate(sp: ServiceProvider) -> ServiceProvider {
+    ServiceProvider {
+        typed: clone_secure_str_map(sp.typed, sp.sip_key)
+        keyed: clone_secure_str_map(sp.keyed, sp.sip_key)
+        sip_key: sp.sip_key
+    }
+}
+
+/// Registers a service value under `type_name`.
+pub fn ServiceProvider.register(mut sp: ServiceProvider, type_name: str, value_json: str) {
+    sp.typed.insert(type_name.clone(), value_json.clone())
+}
+
+/// Registers a keyed service value (`[FromKeyedServices("key")]`).
+pub fn ServiceProvider.register_keyed(
+    mut sp: ServiceProvider,
+    type_name: str,
+    key: str,
+    value_json: str,
+) {
+    sp.keyed.insert("${type_name}\u{0000}${key}", value_json.clone())
+}
+
+/// Resolves a registered service value by `type_name`.
+pub fn ServiceProvider.get_raw(sp: ServiceProvider, type_name: str) -> Option<str> {
+    sp.typed.get_cloned_str(type_name)
+}
+
+/// Resolves a keyed service value by `(type_name, key)`.
+pub fn ServiceProvider.get_keyed_raw(sp: ServiceProvider, type_name: str, key: str) -> Option<str> {
+    sp.keyed.get_cloned_str("${type_name}\u{0000}${key}")
+}
+
+/// Runtime context passed into hub methods and lifecycle hooks.
+/// Hub methods emit outbound client sends and group updates into `client_commands` /
+/// `group_commands`, which `DefaultHubDispatcher` flushes atomically onto the lifetime manager.
+pub struct HubMethodContext {
+    /// Caller context (`Context`).
+    pub context: HubCallerContext
+    /// Caller-relative client selector (`Clients`).
+    pub clients: HubCallerClients
+    /// Buffered outbound client commands written via `clients` helpers.
+    pub client_commands: ClientCommandBuffer
+    /// Buffered group membership updates (`Groups`).
+    pub groups: GroupCommandBuffer
+    /// Scoped service provider.
+    pub services: ServiceProvider
+}
+
+/// Creates a `HubMethodContext` for `connection`.
+pub fn HubMethodContext.new(
+    connection: HubConnectionContext,
+    services: ServiceProvider,
+) -> HubMethodContext {
+    let cid = connection.connection_id.clone()
+    HubMethodContext {
+        context: HubCallerContext.new(connection)
+        clients: HubCallerClients.new(cid)
+        client_commands: ClientCommandBuffer.new()
+        groups: GroupCommandBuffer.new()
+        services: services.duplicate()
+    }
+}
+
+/// Queues a fire-and-forget send to `target` from inside a hub method.
+pub fn HubMethodContext.send_to(
+    mut ctx: HubMethodContext,
+    target: ClientTarget,
+    method: str,
+    args: Vec<EncodedArg>,
+) {
+    ctx.client_commands.push_send(target, method, args)
+}
+
+/// Queues adding `connection_id` to `group_name`.
+pub fn HubMethodContext.add_to_group(
+    mut ctx: HubMethodContext,
+    connection_id: str,
+    group_name: str,
+) {
+    ctx.groups.add_to_group(connection_id, group_name)
+}
+
+/// Queues removing `connection_id` from `group_name`.
+pub fn HubMethodContext.remove_from_group(
+    mut ctx: HubMethodContext,
+    connection_id: str,
+    group_name: str,
+) {
+    ctx.groups.remove_from_group(connection_id, group_name)
+}
+
+/// Classification of a registered SignalR hub method.
+@derive(Copy, Eq, Hash, Show)
+pub enum HubMethodKind {
+    /// Standard request/response or fire-and-forget hub method.
+    Unary
+    /// Server-to-client streaming method (`StreamInvocation`).
+    ServerStream
+    /// Client-to-server upload streaming method.
+    ClientStream
+    /// Bidirectional streaming method.
+    BidirectionalStream
+}
+
+/// Non-capturing function pointer signature for unary hub methods.
+@derive(Copy)
+pub struct UnaryMethodFn {
+    pub call: fn(mut HubMethodContext, [EncodedArg], mut Vec<ClientStreamReceiver>) -> Result<Option<EncodedArg>, ServerError>
+}
+
+/// Non-capturing function pointer signature for server-to-client streaming hub methods.
+@derive(Copy)
+pub struct StreamMethodFn {
+    pub call: fn(mut HubMethodContext, [EncodedArg], mut Vec<ClientStreamReceiver>) -> Result<Vec<Result<EncodedArg, ServerError>>, ServerError>
+}
+
+/// Optional service seam for stateful hubs (alternative to `HubBuilder` function pointers).
+pub service HubLifecycle default HubLifecycle.Noop {
+    fn on_connected(mut ctx: HubMethodContext) fails { ServerError }
+    fn on_disconnected(mut ctx: HubMethodContext, error: Option<ServerError>) fails { ServerError }
+    fn on_authentication_refreshed(mut ctx: HubMethodContext) fails { ServerError }
+    fn dispose()
+}
+
+/// Default no-op `HubLifecycle` layer for pure `HubBuilder` hubs.
+pub layer HubLifecycle.Noop: HubLifecycle {
+    fn on_connected(mut ctx: HubMethodContext) fails { ServerError } { let _ = ctx }
+    fn on_disconnected(mut ctx: HubMethodContext, error: Option<ServerError>) fails { ServerError } {
+        let _ = ctx
+        let _ = error
+    }
+    fn on_authentication_refreshed(mut ctx: HubMethodContext) fails { ServerError } { let _ = ctx }
+    fn dispose() {}
+}
+
+/// Metadata and invocation delegate for a single hub method (ASP.NET Core `HubMethodDescriptor`).
+pub struct HubMethodDescriptor {
+    /// Exposed SignalR wire method name (matched case-insensitively on dispatch).
+    pub name: str
+    /// Unary vs streaming method kind.
+    pub kind: HubMethodKind
+    /// Number of expected upload stream parameters.
+    pub stream_parameter_count: u64
+    /// Authorization metadata declared on this method and its hub.
+    pub authorization_metadata: Vec<AuthorizationMetadata>
+    priv unary_handler: Option<UnaryMethodFn>
+    priv stream_handler: Option<StreamMethodFn>
+    priv cached_policy: Option<AuthorizePolicy>
+}
+
+/// Clones a `Vec<AuthorizationMetadata>`.
+pub fn clone_auth_metadata(xs: [AuthorizationMetadata]) -> Vec<AuthorizationMetadata> {
+    let out: Vec<AuthorizationMetadata> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i].duplicate())
+    }
+    out
+}
+
+/// Creates a unary `HubMethodDescriptor`.
+pub fn HubMethodDescriptor.unary(
+    name: str,
+    authorization_metadata: Vec<AuthorizationMetadata>,
+    handler: fn(mut HubMethodContext, [EncodedArg], mut Vec<ClientStreamReceiver>) -> Result<Option<EncodedArg>, ServerError>,
+) -> HubMethodDescriptor {
+    HubMethodDescriptor {
+        name: name.clone()
+        kind: .Unary
+        stream_parameter_count: 0
+        authorization_metadata: authorization_metadata.clone()
+        unary_handler: .Some(UnaryMethodFn { call: handler })
+        stream_handler: .None
+        cached_policy: .None
+    }
+}
+
+/// Creates a server-to-client streaming `HubMethodDescriptor`.
+pub fn HubMethodDescriptor.server_stream(
+    name: str,
+    authorization_metadata: Vec<AuthorizationMetadata>,
+    handler: fn(mut HubMethodContext, [EncodedArg], mut Vec<ClientStreamReceiver>) -> Result<Vec<Result<EncodedArg, ServerError>>, ServerError>,
+) -> HubMethodDescriptor {
+    HubMethodDescriptor {
+        name: name.clone()
+        kind: .ServerStream
+        stream_parameter_count: 0
+        authorization_metadata: authorization_metadata.clone()
+        unary_handler: .None
+        stream_handler: .Some(StreamMethodFn { call: handler })
+        cached_policy: .None
+    }
+}
+
+/// Clones a `HubMethodDescriptor`.
+pub fn HubMethodDescriptor.duplicate(d: HubMethodDescriptor) -> HubMethodDescriptor {
+    let uh: Option<UnaryMethodFn> = d.unary_handler
+    let sh: Option<StreamMethodFn> = d.stream_handler
+    let meta: Vec<AuthorizationMetadata> = d.authorization_metadata.clone()
+    let cp: Option<AuthorizePolicy> = d.cached_policy.clone()
+    HubMethodDescriptor {
+        name: d.name.clone()
+        kind: d.kind
+        stream_parameter_count: d.stream_parameter_count
+        authorization_metadata: meta
+        unary_handler: uh
+        stream_handler: sh
+        cached_policy: cp
+    }
+}
+
+/// Marks this descriptor as expecting `count` client-to-server upload streams.
+pub fn HubMethodDescriptor.with_upload_streams(
+    d: HubMethodDescriptor,
+    count: u64,
+) -> HubMethodDescriptor {
+    let out = d.duplicate()
+    out.stream_parameter_count = count
+    if count > 0 {
+        out.kind = match out.kind {
+            .Unary => .ClientStream
+            .ServerStream => .BidirectionalStream
+            other => other
+        }
+    }
+    out
+}
+
+/// Appends authorization metadata to this method descriptor.
+pub fn HubMethodDescriptor.with_authorization(
+    d: HubMethodDescriptor,
+    metadata: AuthorizationMetadata,
+) -> HubMethodDescriptor {
+    let out = d.duplicate()
+    out.authorization_metadata.push(metadata.duplicate())
+    out.cached_policy = .None
+    out
+}
+
+/// Combines and optionally caches the effective `AuthorizePolicy` using `AuthorizationPolicyProvider`.
+pub fn HubMethodDescriptor.get_authorization_policy(
+    mut d: HubMethodDescriptor,
+) -> Option<AuthorizePolicy> needs { AuthorizationPolicyProvider } fails { ServerError } {
+    for i in 0..d.authorization_metadata.len() {
+        if d.authorization_metadata[i] is .AllowAnonymous {
+            return .None
+        }
+    }
+    let allows_caching = AuthorizationPolicyProvider.allows_caching_policies()
+    if allows_caching {
+        if d.cached_policy is .Some(cached) {
+            return .Some(cached.duplicate())
+        }
+    }
+    if d.authorization_metadata.is_empty() {
+        let fallback = AuthorizationPolicyProvider.get_fallback_policy()?
+        if fallback is .Some(p) {
+            if allows_caching {
+                d.cached_policy = .Some(p.duplicate())
+            }
+            return .Some(p)
+        }
+        return .None
+    }
+    let policies: Vec<AuthorizePolicy> = []
+    for i in 0..d.authorization_metadata.len() {
+        match d.authorization_metadata[i] {
+            .DefaultAuthorize => {
+                policies.push(AuthorizationPolicyProvider.get_default_policy()?)
+            }
+            .NamedPolicy { name } => {
+                let .Some(p) = AuthorizationPolicyProvider.get_policy(name)? else {
+                    fail .InvalidOperation {
+                        message: "The AuthorizationPolicy named: '$name' was not found."
+                    }
+                }
+                policies.push(p)
+            }
+            .Schemes { schemes } => {
+                let p = AuthorizationPolicyProvider.get_default_policy()?
+                for j in 0..schemes.len() {
+                    p.authentication_schemes.push(schemes[j].clone())
+                }
+                policies.push(p)
+            }
+            .ExplicitPolicy { policy } => {
+                policies.push(policy.duplicate())
+            }
+            .Requirement { requirement } => {
+                policies.push(AuthorizePolicy.new().require(requirement.duplicate()))
+            }
+            .AllowAnonymous => {}
+        }
+    }
+    let combined = AuthorizePolicy.combine(policies.view_of())
+    if allows_caching {
+        d.cached_policy = .Some(combined.duplicate())
+    }
+    .Some(combined)
+}
+
+/// Invokes the unary handler if present.
+pub fn HubMethodDescriptor.invoke_unary(
+    d: HubMethodDescriptor,
+    mut ctx: HubMethodContext,
+    args: [EncodedArg],
+    mut streams: Vec<ClientStreamReceiver>,
+) -> Option<EncodedArg> fails { ServerError } {
+    match d.unary_handler {
+        .Some(h) => {
+            let f = h.call
+            match f(mut ctx, args, mut streams) {
+                .Ok(val) => val.clone()
+                .Err(err) => fail err.clone()
+            }
+        }
+        .None => fail .InvalidOperation {
+            message: "Cannot invoke a streaming hub method as unary."
+        }
+    }
+}
+
+/// Invokes the server-streaming handler if present.
+pub fn HubMethodDescriptor.invoke_stream(
+    d: HubMethodDescriptor,
+    mut ctx: HubMethodContext,
+    args: [EncodedArg],
+    mut streams: Vec<ClientStreamReceiver>,
+) -> Vec<Result<EncodedArg, ServerError>> fails { ServerError } {
+    match d.stream_handler {
+        .Some(h) => {
+            let f = h.call
+            match f(mut ctx, args, mut streams) {
+                .Ok(items) => items.clone()
+                .Err(err) => fail err.clone()
+            }
+        }
+        .None => fail .InvalidOperation {
+            message: "Cannot invoke a non-streaming hub method as a stream."
+        }
+    }
+}
+
+/// Complete descriptor for a registered SignalR hub (case-insensitive method table using
+/// `std.SecureMap`).
+pub struct HubDescriptor {
+    /// Logical hub name.
+    pub hub_name: str
+    /// Hub-level authorization metadata inherited by all methods.
+    pub authorization_metadata: Vec<AuthorizationMetadata>
+    priv method_indices: std.SecureMap<str, u64>
+    priv methods: Vec<HubMethodDescriptor>
+    priv policy_cache: std.SecureMap<str, AuthorizePolicy>
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Looks up a registered method case-insensitively.
+pub fn HubDescriptor.get_method(d: HubDescriptor, name: str) -> Option<HubMethodDescriptor> {
+    let key = to_ascii_lower(name)
+    match d.method_indices.get_cloned_str(key) {
+        .Some(idx) => .Some(d.methods[idx].duplicate())
+        .None => .None
+    }
+}
+
+/// Returns all registered method descriptors.
+pub fn HubDescriptor.methods(d: HubDescriptor) -> Vec<HubMethodDescriptor> {
+    let out: Vec<HubMethodDescriptor> = []
+    for i in 0..d.methods.len() {
+        out.push(d.methods[i].duplicate())
+    }
+    out
+}
+
+/// Returns the number of registered hub methods.
+pub fn HubDescriptor.method_count(d: HubDescriptor) -> u64 {
+    d.methods.len()
+}
+
+/// Resolves and caches the effective `AuthorizePolicy` for `method_name` directly inside this
+/// `HubDescriptor`, returning only owned policy data (no `HubMethodDescriptor` borrow escapes).
+pub fn HubDescriptor.resolve_and_cache_policy(
+    mut d: HubDescriptor,
+    method_name: str,
+) -> (str, Option<AuthorizePolicy>) needs { AuthorizationPolicyProvider } fails { ServerError } {
+    let key = to_ascii_lower(method_name)
+    let .Some(idx) = d.method_indices.get_cloned_str(key.clone()) else {
+        fail .MethodNotFound { name: method_name.clone() }
+    }
+    let resolved_name = d.methods[idx].name.clone()
+    let meta = d.methods[idx].authorization_metadata.clone()
+    let allows_caching = AuthorizationPolicyProvider.allows_caching_policies()
+    for i in 0..meta.len() {
+        if meta[i] is .AllowAnonymous {
+            return (resolved_name, .None)
+        }
+    }
+    if allows_caching {
+        if d.policy_cache.get_view_str(key.clone()) is .Some(p) {
+            return (resolved_name, .Some(p.duplicate()))
+        }
+    }
+    let policy_opt: Option<AuthorizePolicy> = if meta.is_empty() {
+        AuthorizationPolicyProvider.get_fallback_policy()?
+    } else {
+        let policies: Vec<AuthorizePolicy> = []
+        for i in 0..meta.len() {
+            match meta[i] {
+                .DefaultAuthorize => {
+                    policies.push(AuthorizationPolicyProvider.get_default_policy()?)
+                }
+                .NamedPolicy { name } => {
+                    let .Some(p) = AuthorizationPolicyProvider.get_policy(name)? else {
+                        fail .InvalidOperation {
+                            message: "The AuthorizationPolicy named: '$name' was not found."
+                        }
+                    }
+                    policies.push(p)
+                }
+                .Schemes { schemes } => {
+                    let p = AuthorizationPolicyProvider.get_default_policy()?
+                    for j in 0..schemes.len() {
+                        p.authentication_schemes.push(schemes[j].clone())
+                    }
+                    policies.push(p)
+                }
+                .ExplicitPolicy { policy } => {
+                    policies.push(policy.duplicate())
+                }
+                .Requirement { requirement } => {
+                    policies.push(AuthorizePolicy.new().require(requirement.duplicate()))
+                }
+                .AllowAnonymous => {}
+            }
+        }
+        .Some(AuthorizePolicy.combine(policies.view_of()))
+    }
+    if allows_caching {
+        if policy_opt is .Some(p) {
+            d.policy_cache.insert(key, p.duplicate())
+        }
+    }
+    (resolved_name, policy_opt)
+}
+
+/// Updates a cached method descriptor inside `HubDescriptor`.
+pub fn HubDescriptor.update_method(mut d: HubDescriptor, desc: HubMethodDescriptor) {
+    let key = to_ascii_lower(desc.name)
+    match d.method_indices.get_cloned_str(key.clone()) {
+        .Some(idx) => {
+            d.methods[idx] = desc.duplicate()
+        }
+        .None => {
+            let idx = d.methods.len()
+            d.methods.push(desc.duplicate())
+            d.method_indices.insert(key, idx)
+        }
+    }
+}
+
+/// Hand-writable builder for defining a SignalR hub and registering unary/streaming methods and
+/// authorization metadata. Enforces SignalR's no-overloading rule case-insensitively.
+pub struct HubBuilder {
+    priv hub_name: str
+    priv authorization_metadata: Vec<AuthorizationMetadata>
+    priv method_indices: std.SecureMap<str, u64>
+    priv methods: Vec<HubMethodDescriptor>
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Starts building a hub named `hub_name` using the deterministic fallback `SipKey`.
+pub fn HubBuilder.new(hub_name: str) -> HubBuilder {
+    HubBuilder.with_sip_key(hub_name, default_sip_key())
+}
+
+/// Starts building a hub named `hub_name` with an explicit `SipKey`.
+pub fn HubBuilder.with_sip_key(hub_name: str, sip_key: std.crypto.SipKey) -> HubBuilder {
+    HubBuilder {
+        hub_name: hub_name.clone()
+        authorization_metadata: []
+        method_indices: std.SecureMap.with_key(sip_key)
+        methods: []
+        sip_key
+    }
+}
+
+/// Attaches hub-level authorization metadata inherited by subsequently registered methods.
+pub fn HubBuilder.with_authorization(
+    mut b: HubBuilder,
+    metadata: AuthorizationMetadata,
+) {
+    b.authorization_metadata.push(metadata.duplicate())
+}
+
+/// Registers a unary hub method, rejecting case-insensitive duplicate names.
+pub fn HubBuilder.method(
+    mut b: HubBuilder,
+    name: str,
+    handler: fn(mut HubMethodContext, [EncodedArg], mut Vec<ClientStreamReceiver>) -> Result<Option<EncodedArg>, ServerError>,
+) fails { ServerError } {
+    let key = to_ascii_lower(name)
+    if b.method_indices.contains_str(key.clone()) {
+        fail .NotSupported {
+            message: "Duplicate definitions of '$name'. Overloading is not supported."
+        }
+    }
+    let desc = HubMethodDescriptor.unary(
+        name,
+        clone_auth_metadata(b.authorization_metadata.view_of()),
+        handler,
+    )
+    let idx = b.methods.len()
+    b.methods.push(desc)
+    b.method_indices.insert(key, idx)
+}
+
+/// Registers a server-to-client streaming hub method, rejecting case-insensitive duplicate names.
+pub fn HubBuilder.stream_method(
+    mut b: HubBuilder,
+    name: str,
+    handler: fn(mut HubMethodContext, [EncodedArg], mut Vec<ClientStreamReceiver>) -> Result<Vec<Result<EncodedArg, ServerError>>, ServerError>,
+) fails { ServerError } {
+    let key = to_ascii_lower(name)
+    if b.method_indices.contains_str(key.clone()) {
+        fail .NotSupported {
+            message: "Duplicate definitions of '$name'. Overloading is not supported."
+        }
+    }
+    let desc = HubMethodDescriptor.server_stream(
+        name,
+        clone_auth_metadata(b.authorization_metadata.view_of()),
+        handler,
+    )
+    let idx = b.methods.len()
+    b.methods.push(desc)
+    b.method_indices.insert(key, idx)
+}
+
+/// Registers a pre-built `HubMethodDescriptor` (e.g. with upload streams or per-method auth),
+/// inheriting hub-level authorization metadata ahead of method-level metadata.
+pub fn HubBuilder.descriptor(
+    mut b: HubBuilder,
+    desc: HubMethodDescriptor,
+) fails { ServerError } {
+    let key = to_ascii_lower(desc.name)
+    if b.method_indices.contains_str(key.clone()) {
+        fail .NotSupported {
+            message: "Duplicate definitions of '${desc.name}'. Overloading is not supported."
+        }
+    }
+    let combined_meta = clone_auth_metadata(b.authorization_metadata.view_of())
+    for i in 0..desc.authorization_metadata.len() {
+        combined_meta.push(desc.authorization_metadata[i].duplicate())
+    }
+    let merged = desc.duplicate()
+    merged.authorization_metadata = move combined_meta
+    let idx = b.methods.len()
+    b.methods.push(merged)
+    b.method_indices.insert(key, idx)
+}
+
+/// Finalizes the `HubDescriptor`.
+pub fn HubBuilder.build(move b: HubBuilder) -> HubDescriptor {
+    let key = b.sip_key
+    HubDescriptor {
+        hub_name: b.hub_name
+        authorization_metadata: b.authorization_metadata
+        method_indices: b.method_indices
+        methods: b.methods
+        policy_cache: std.SecureMap.with_key(key)
+        sip_key: key
+    }
+}

@@ -1,0 +1,108 @@
+namespace bsignalr_server
+
+/// An exception explicitly safe to send to SignalR clients even when
+/// `HubOptions.enable_detailed_errors` is `false` (ASP.NET Core's `HubException`).
+@derive(Eq, Show)
+pub struct HubException {
+    /// Human-readable error message forwarded verbatim to the caller.
+    pub message: str
+}
+
+/// Creates a new `HubException` with the given client-visible message.
+pub fn HubException.new(message: str) -> HubException {
+    HubException { message: message.clone() }
+}
+
+/// Errors produced by pure Sans-I/O SignalR server core operations.
+@derive(Eq, Show)
+pub enum ServerError {
+    /// Wire-protocol framing, handshake, or serialization error.
+    Protocol { error: bsignalr_protocol.ProtocolError }
+    /// A client-safe `HubException` thrown by a hub method, filter, or client result.
+    Hub { exception: HubException }
+    /// The invoked hub method does not exist.
+    MethodNotFound { name: str }
+    /// Invocation argument count or type mismatch.
+    InvalidArguments { message: str }
+    /// Caller failed hub or method authorization checks.
+    Unauthorized { message: str }
+    /// Target connection ID is not connected.
+    ConnectionNotFound { connection_id: str }
+    /// Connection disconnected before the operation completed.
+    ConnectionClosed { connection_id: str }
+    /// Invalid state or API misuse (ASP.NET Core `InvalidOperationException`).
+    InvalidOperation { message: str }
+    /// Invalid configuration or out-of-range argument (`ArgumentOutOfRangeException`).
+    ArgumentOutOfRange { param: str, message: str }
+    /// Missing required argument (`ArgumentNullException`).
+    ArgumentNull { param: str }
+    /// Incoming message exceeded `HubOptions.maximum_receive_message_size`.
+    MessageTooLarge { limit: u64, actual: u64 }
+    /// Handshake did not complete within `HubOptions.handshake_timeout_ms`.
+    HandshakeTimeout
+    /// Client failed to send any message within `HubOptions.client_timeout_interval_ms`.
+    ClientTimeout
+    /// Operation was cancelled via a `CancelToken`.
+    Cancelled
+    /// Requested hub protocol or version is not supported.
+    UnsupportedProtocol { protocol: str }
+    /// Client attempted to open a stream with an already active stream ID.
+    DuplicateStreamId { stream_id: str }
+    /// Feature or operation is not supported by this lifetime manager or proxy.
+    NotSupported { message: str }
+    /// Transport or underlying I/O failure (`IOException`).
+    Io { message: str }
+    /// Unexpected internal server error (masked on wire unless `enable_detailed_errors` is true).
+    Internal { message: str }
+}
+
+/// Converts a `ProtocolError` into `ServerError.Protocol`.
+pub fn from_protocol_err(err: bsignalr_protocol.ProtocolError) -> ServerError {
+    .Protocol { error: err.clone() }
+}
+
+/// Creates a `ServerError.Hub` from a client-safe message.
+pub fn hub_exception_err(message: str) -> ServerError {
+    .Hub { exception: HubException.new(message) }
+}
+
+/// Formats a `ServerError` into a human-readable diagnostic string.
+pub fn server_error_message(err: ServerError) -> str {
+    match err {
+        .Protocol { error } => "protocol error: ${bsignalr_protocol.protocol_error_message(error)}"
+        .Hub { exception } => "hub exception: ${exception.message}"
+        .MethodNotFound { name } => "failed to invoke '$name' because the method does not exist"
+        .InvalidArguments { message } => "invalid hub invocation arguments: $message"
+        .Unauthorized { message } => "unauthorized: $message"
+        .ConnectionNotFound { connection_id } => "connection '$connection_id' not found"
+        .ConnectionClosed { connection_id } => "Connection '$connection_id' disconnected."
+        .InvalidOperation { message } => message.clone()
+        .ArgumentOutOfRange { param, message } => "invalid argument '$param': $message"
+        .ArgumentNull { param } => "missing required argument '$param'"
+        .MessageTooLarge { limit, actual } => "the maximum message size of ${limit}B was exceeded (received ${actual}B)"
+        .HandshakeTimeout => "handshake timed out"
+        .ClientTimeout => "client timeout elapsed without receiving a message from the client"
+        .Cancelled => "operation cancelled"
+        .UnsupportedProtocol { protocol } => "unsupported hub protocol: $protocol"
+        .DuplicateStreamId { stream_id } => "duplicate stream id '$stream_id'"
+        .NotSupported { message } => message.clone()
+        .Io { message } => "io error: $message"
+        .Internal { message } => "internal server error: $message"
+    }
+}
+
+/// Returns the error message formatted for a SignalR completion or close frame, respecting
+/// `enable_detailed_errors` (ASP.NET Core parity: `HubException` is always forwarded verbatim;
+/// other errors return a generic message unless detailed errors are enabled).
+pub fn ServerError.wire_message(err: ServerError, enable_detailed_errors: bool) -> str {
+    match err {
+        .Hub { exception } => exception.message.clone()
+        _ => {
+            if enable_detailed_errors {
+                server_error_message(err)
+            } else {
+                "An unexpected error occurred invoking hub method on the server."
+            }
+        }
+    }
+}

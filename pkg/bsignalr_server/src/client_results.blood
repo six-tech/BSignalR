@@ -1,0 +1,231 @@
+namespace bsignalr_server
+
+/// Describes the expected return type of an in-flight server-to-client `Invoke` call.
+@derive(Eq, Show)
+pub struct ReturnTypeDescriptor {
+    /// Human-readable type name (e.g. `"i64"`, `"str"`, `"Payload"`).
+    pub type_name: str
+}
+
+/// Creates a `ReturnTypeDescriptor` for `type_name`.
+pub fn ReturnTypeDescriptor.of(type_name: str) -> ReturnTypeDescriptor {
+    ReturnTypeDescriptor { type_name: type_name.clone() }
+}
+
+/// Clones a `ReturnTypeDescriptor`.
+pub fn ReturnTypeDescriptor.duplicate(d: ReturnTypeDescriptor) -> ReturnTypeDescriptor {
+    ReturnTypeDescriptor { type_name: d.type_name.clone() }
+}
+
+priv struct PendingClientResult {
+    connection_id: str
+    return_type: ReturnTypeDescriptor
+    deadline_ms: Option<i64>
+    resolved: Option<Result<bsignalr_protocol.Payload, ServerError>>
+}
+
+/// Tracks outstanding server-to-client `Invoke` invocations awaiting a client `Completion` message
+/// (ASP.NET Core `ClientResultsManager`). Uses `std.SecureMap` keyed by `SipKey`.
+pub struct ClientResultsManager {
+    priv pending: std.SecureMap<str, PendingClientResult>
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates an empty `ClientResultsManager` using the deterministic fallback `SipKey`.
+pub fn ClientResultsManager.new() -> ClientResultsManager {
+    ClientResultsManager.with_sip_key(default_sip_key())
+}
+
+/// Creates an empty `ClientResultsManager` with an explicit `SipKey`.
+pub fn ClientResultsManager.with_sip_key(sip_key: std.crypto.SipKey) -> ClientResultsManager {
+    ClientResultsManager {
+        pending: std.SecureMap.with_key(sip_key)
+        sip_key
+    }
+}
+
+/// Registers a pending server-to-client invocation. If `cancel` is already cancelled, the entry
+/// is immediately marked resolved with `ServerError.Cancelled` rather than leaking.
+pub fn ClientResultsManager.add_invocation(
+    mut m: ClientResultsManager,
+    connection_id: str,
+    invocation_id: str,
+    return_type: ReturnTypeDescriptor,
+    cancel: CancellationToken,
+) {
+    m.add_invocation_with_deadline(connection_id, invocation_id, return_type, cancel, .None)
+}
+
+/// Registers a pending server-to-client invocation with an optional expiry deadline in epoch ms.
+pub fn ClientResultsManager.add_invocation_with_deadline(
+    mut m: ClientResultsManager,
+    connection_id: str,
+    invocation_id: str,
+    return_type: ReturnTypeDescriptor,
+    cancel: CancellationToken,
+    deadline_ms: Option<i64>,
+) {
+    let initial: Option<Result<bsignalr_protocol.Payload, ServerError>> = if cancel.is_cancelled() {
+        .Some(.Err(.Cancelled))
+    } else {
+        .None
+    }
+    m.pending.insert(
+        invocation_id.clone(),
+        PendingClientResult {
+            connection_id: connection_id.clone()
+            return_type: return_type.duplicate()
+            deadline_ms
+            resolved: initial
+        },
+    )
+}
+
+/// Completes a pending invocation with `outcome`, validating that `connection_id` matches the
+/// originally invoked connection. On mismatch, fails with `ServerError.InvalidOperation` and
+/// leaves the original pending entry intact so the real connection can still complete it!
+pub fn ClientResultsManager.try_complete_result(
+    mut m: ClientResultsManager,
+    connection_id: str,
+    invocation_id: str,
+    outcome: bsignalr_protocol.CompletionOutcome,
+) fails { ServerError } {
+    let .Some(idx) = m.pending.index_of_str_opt(invocation_id.clone()) else {
+        return
+    }
+    let mismatch = false
+    let already_resolved = false
+    m.pending.with_value_mut(idx) { mut entry =>
+        if entry.connection_id != connection_id {
+            mismatch = true
+        } else if entry.resolved.is_some() {
+            already_resolved = true
+        } else {
+            let result: Result<bsignalr_protocol.Payload, ServerError> = match outcome {
+                .Value { value } => .Ok(value.duplicate())
+                .Void => .Ok(bsignalr_protocol.Payload.json_null())
+                .Error { message } => .Err(hub_exception_err(message.clone()))
+            }
+            entry.resolved = .Some(move result)
+        }
+    }
+    let _ = already_resolved
+    if mismatch {
+        fail .InvalidOperation {
+            message: "Connection ID '$connection_id' is not valid for invocation ID '$invocation_id'."
+        }
+    }
+}
+
+/// Takes the resolved result for `invocation_id` (removing the entry once resolved).
+/// Returns `.None` if still pending or unknown.
+pub fn ClientResultsManager.take_result(
+    mut m: ClientResultsManager,
+    invocation_id: str,
+) -> Option<Result<bsignalr_protocol.Payload, ServerError>> {
+    let is_resolved = false
+    if m.pending.get_view_str(invocation_id.clone()) is .Some(entry) {
+        if entry.resolved.is_some() {
+            is_resolved = true
+        }
+    }
+    if !is_resolved {
+        return .None
+    }
+    match m.pending.remove(invocation_id) {
+        .Some(entry) => entry.resolved
+        .None => .None
+    }
+}
+
+/// Cancels a pending invocation, storing `ServerError.Hub("Client didn't provide a result.")`
+/// or `ServerError.Cancelled` if not yet resolved.
+pub fn ClientResultsManager.cancel_invocation(
+    mut m: ClientResultsManager,
+    invocation_id: str,
+) -> bool {
+    let .Some(idx) = m.pending.index_of_str_opt(invocation_id) else {
+        return false
+    }
+    let updated = false
+    m.pending.with_value_mut(idx) { mut entry =>
+        if entry.resolved.is_none() {
+            entry.resolved = .Some(.Err(hub_exception_err("Client didn't provide a result.")))
+            updated = true
+        }
+    }
+    updated
+}
+
+/// Expires all unresolved pending invocations whose deadline is `<= now_ms`, returning how many
+/// invocations timed out (so callers can clean up or inspect them without leaking entries).
+pub fn ClientResultsManager.expire_before(mut m: ClientResultsManager, now_ms: i64) -> u64 {
+    let keys = clone_str_vec(m.pending.keys_view())
+    let expired: u64 = 0
+    for i in 0..keys.len() {
+        let id = keys[i].clone()
+        if m.pending.index_of_str_opt(id) is .Some(idx) {
+            m.pending.with_value_mut(idx) { mut entry =>
+                if entry.resolved.is_none() {
+                    if entry.deadline_ms is .Some(dl) && now_ms >= dl {
+                        entry.resolved = .Some(.Err(hub_exception_err("Client didn't provide a result.")))
+                        expired += 1
+                    }
+                }
+            }
+        }
+    }
+    expired
+}
+
+/// Returns the expected `ReturnTypeDescriptor` for an active `invocation_id`, if present.
+pub fn ClientResultsManager.try_get_return_type(
+    m: ClientResultsManager,
+    invocation_id: str,
+) -> Option<ReturnTypeDescriptor> {
+    match m.pending.get_view_str(invocation_id) {
+        .Some(entry) => .Some(entry.return_type.duplicate())
+        .None => .None
+    }
+}
+
+/// Removes a pending invocation unconditionally (e.g. on send failure).
+pub fn ClientResultsManager.remove_invocation(mut m: ClientResultsManager, invocation_id: str) {
+    let _ = m.pending.remove(invocation_id)
+}
+
+/// Fails all unresolved pending invocations belonging to `connection_id` with
+/// `ServerError.ConnectionClosed` (preserving entries so awaiting callers can drain them via
+/// `take_result`).
+pub fn ClientResultsManager.abort_connection(mut m: ClientResultsManager, connection_id: str) {
+    let keys = clone_str_vec(m.pending.keys_view())
+    for i in 0..keys.len() {
+        let id = keys[i].clone()
+        if m.pending.index_of_str_opt(id) is .Some(idx) {
+            m.pending.with_value_mut(idx) { mut entry =>
+                if entry.connection_id == connection_id && entry.resolved.is_none() {
+                    entry.resolved = .Some(.Err(.ConnectionClosed {
+                        connection_id: connection_id.clone()
+                    }))
+                }
+            }
+        }
+    }
+}
+
+/// Returns the total number of tracked entries (pending or awaiting `take_result`).
+pub fn ClientResultsManager.len(m: ClientResultsManager) -> u64 {
+    m.pending.len()
+}
+
+/// Returns the number of unresolved pending invocations waiting for a client reply.
+pub fn ClientResultsManager.pending_count(m: ClientResultsManager) -> u64 {
+    let vals = m.pending.values_view()
+    let count: u64 = 0
+    for i in 0..vals.len() {
+        if vals[i].resolved.is_none() {
+            count += 1
+        }
+    }
+    count
+}

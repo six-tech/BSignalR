@@ -1,0 +1,469 @@
+namespace bsignalr_server_tests
+
+priv fn lm_assert_hello_world(mut mgr: bsignalr_server.DefaultHubLifetimeManager, conn_id: str) {
+    let .Some(frame) = mgr.try_read(conn_id) else {
+        assert false
+        return
+    }
+    let inv = bsignalr_server.decode_json_invocation(frame) ?? bsignalr_server.DecodedJsonInvocation {
+        invocation_id: .None
+        target: ""
+        arguments: []
+    }
+    assert inv.target == "Hello"
+    assert inv.arguments.len() == 1
+    assert (inv.arguments[0].decode_json<str>() ?? "") == "World"
+}
+
+// ---- 12 HubLifetimeManagerTestsBase specs ----
+
+test "lm spec send all writes to all connections" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c1 = bsignalr_server.TestClient.with_id("lm-1")
+    let c2 = bsignalr_server.TestClient.with_id("lm-2")
+    mgr.on_connected(c1.connection)
+    mgr.on_connected(c2.connection)
+    mgr.send_all("Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    lm_assert_hello_world(mut mgr, "lm-1")
+    lm_assert_hello_world(mut mgr, "lm-2")
+}
+
+test "lm spec send all does not write to disconnected" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c1 = bsignalr_server.TestClient.with_id("lm-1")
+    let c2 = bsignalr_server.TestClient.with_id("lm-2")
+    mgr.on_connected(c1.connection)
+    mgr.on_connected(c2.connection)
+    mgr.on_disconnected("lm-2")
+    mgr.send_all("Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    lm_assert_hello_world(mut mgr, "lm-1")
+    assert mgr.try_read("lm-2").is_none()
+}
+
+test "lm spec send group writes to group" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c1 = bsignalr_server.TestClient.with_id("lm-1")
+    let c2 = bsignalr_server.TestClient.with_id("lm-2")
+    mgr.on_connected(c1.connection)
+    mgr.on_connected(c2.connection)
+    mgr.add_to_group("lm-1", "group")
+    mgr.send_group("group", "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    lm_assert_hello_world(mut mgr, "lm-1")
+    assert mgr.try_read("lm-2").is_none()
+}
+
+test "lm spec send group except skips excluded" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c1 = bsignalr_server.TestClient.with_id("lm-1")
+    let c2 = bsignalr_server.TestClient.with_id("lm-2")
+    mgr.on_connected(c1.connection)
+    mgr.on_connected(c2.connection)
+    mgr.add_to_group("lm-1", "group1")
+    mgr.add_to_group("lm-2", "group1")
+    mgr.send_group_except("group1", "Hello", [bsignalr_server.EncodedArg.from_str("World")], ["lm-2"])
+    lm_assert_hello_world(mut mgr, "lm-1")
+    assert mgr.try_read("lm-2").is_none()
+}
+
+test "lm spec send connection writes to connection" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c = bsignalr_server.TestClient.with_id("lm-1")
+    mgr.on_connected(c.connection)
+    mgr.send_connection("lm-1", "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    lm_assert_hello_world(mut mgr, "lm-1")
+}
+
+test "lm spec can process client return result" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c = bsignalr_server.TestClient.with_id("lm-1")
+    mgr.on_connected(c.connection)
+    let id = mgr.start_invoke_connection("lm-1", "Result", [bsignalr_server.EncodedArg.from_str("test")], bsignalr_server.CancellationToken.none())?
+    let .Some(frame) = mgr.try_read("lm-1") else { assert false; return }
+    let inv = bsignalr_server.decode_json_invocation(frame)?
+    assert inv.target == "Result"
+    assert inv.invocation_id == .Some(id.clone())
+    mgr.set_connection_result("lm-1", id, .Value { value: bsignalr_server.json_payload<i64>(10) })?
+    let .Some(.Ok(payload)) = mgr.take_invocation_result(id) else { assert false; return }
+    assert (payload.decode_json<i64>()?) == 10
+}
+
+test "lm spec can process client return error result" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c = bsignalr_server.TestClient.with_id("lm-1")
+    mgr.on_connected(c.connection)
+    let id = mgr.start_invoke_connection("lm-1", "Result", [bsignalr_server.EncodedArg.from_str("test")], bsignalr_server.CancellationToken.none())?
+    mgr.set_connection_result("lm-1", id, .Error { message: "Error from client" })?
+    let .Some(.Err(.Hub { exception })) = mgr.take_invocation_result(id) else { assert false; return }
+    assert exception.message == "Error from client"
+}
+
+test "lm spec exception when incorrect client completes result" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c1 = bsignalr_server.TestClient.with_id("lm-1")
+    let c2 = bsignalr_server.TestClient.with_id("lm-2")
+    mgr.on_connected(c1.connection)
+    mgr.on_connected(c2.connection)
+    let id = mgr.start_invoke_connection("lm-1", "Result", [bsignalr_server.EncodedArg.from_str("test")], bsignalr_server.CancellationToken.none())?
+    let bad: Result<(), bsignalr_server.ServerError> = try {
+        mgr.set_connection_result("lm-2", id, .Error { message: "Error from client" })?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert bad is .Err(.InvalidOperation { .. })
+    mgr.set_connection_result("lm-1", id, .Value { value: bsignalr_server.json_payload<i64>(10) })?
+    let .Some(.Ok(payload)) = mgr.take_invocation_result(id) else { assert false; return }
+    assert (payload.decode_json<i64>()?) == 10
+}
+
+test "lm spec connection id not present when invoking client result" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c = bsignalr_server.TestClient.with_id("lm-1")
+    mgr.on_connected(c.connection)
+    let res: Result<str, bsignalr_server.ServerError> = try {
+        let id = mgr.start_invoke_connection("none", "Result", [bsignalr_server.EncodedArg.from_str("test")], bsignalr_server.CancellationToken.none())?
+        Result.Ok(id)
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Io { .. } | .ConnectionNotFound { .. } | .ConnectionClosed { .. })
+}
+
+test "lm spec invokes for multiple clients do not collide" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c1 = bsignalr_server.TestClient.with_id("lm-1")
+    let c2 = bsignalr_server.TestClient.with_id("lm-2")
+    mgr.on_connected(c1.connection)
+    mgr.on_connected(c2.connection)
+    let id1 = mgr.start_invoke_connection("lm-1", "Result", [], bsignalr_server.CancellationToken.none())?
+    let id2 = mgr.start_invoke_connection("lm-2", "Result", [], bsignalr_server.CancellationToken.none())?
+    assert id1 != id2
+    mgr.set_connection_result("lm-2", id2, .Error { message: "error" })?
+    mgr.set_connection_result("lm-1", id1, .Value { value: bsignalr_server.json_payload<i64>(3) })?
+    assert mgr.take_invocation_result(id2) is .Some(.Err(.Hub { .. }))
+    let .Some(.Ok(p1)) = mgr.take_invocation_result(id1) else { assert false; return }
+    assert (p1.decode_json<i64>()?) == 3
+}
+
+test "lm spec client disconnects without completing client result" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c = bsignalr_server.TestClient.with_id("lm-disc")
+    mgr.on_connected(c.connection)
+    let id = mgr.start_invoke_connection("lm-disc", "Result", [], bsignalr_server.CancellationToken.none())?
+    mgr.on_disconnected("lm-disc")
+    let .Some(.Err(err)) = mgr.take_invocation_result(id) else { assert false; return }
+    assert bsignalr_server.server_error_message(err).contains("lm-disc")
+}
+
+test "lm spec can cancel client result" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c = bsignalr_server.TestClient.with_id("lm-1")
+    mgr.on_connected(c.connection)
+    let cts = bsignalr_server.CancellationTokenSource.new()
+    cts.cancel()
+    let res: Result<str, bsignalr_server.ServerError> = try {
+        let id = mgr.start_invoke_connection("lm-1", "Result", [], cts.token())?
+        Result.Ok(id)
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Cancelled | .Hub { .. })
+}
+
+// ---- 12 DefaultHubLifetimeManagerTests ----
+
+test "lm default send all cancels with token" {
+    let p = bsignalr_server.HubClients.new().all()
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    let cts = bsignalr_server.CancellationTokenSource.new()
+    cts.cancel()
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        p.send_with_cancellation(mut buf, "Hello", [bsignalr_server.EncodedArg.from_str("World")], cts.token())?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Cancelled)
+    assert buf.len() == 0
+}
+
+test "lm default send all except cancels with token" {
+    let p = bsignalr_server.HubClients.new().all_except([])
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    let cts = bsignalr_server.CancellationTokenSource.new()
+    cts.cancel()
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        p.send_with_cancellation(mut buf, "Hello", [bsignalr_server.EncodedArg.from_str("World")], cts.token())?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Cancelled)
+}
+
+test "lm default send connection cancels with token" {
+    let p = bsignalr_server.HubClients.new().client("c1").as_client_proxy()
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    let cts = bsignalr_server.CancellationTokenSource.new()
+    cts.cancel()
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        p.send_with_cancellation(mut buf, "Hello", [], cts.token())?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Cancelled)
+}
+
+test "lm default send connections cancels with token" {
+    let p = bsignalr_server.HubClients.new().clients(["c1"])
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    let cts = bsignalr_server.CancellationTokenSource.new()
+    cts.cancel()
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        p.send_with_cancellation(mut buf, "Hello", [], cts.token())?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Cancelled)
+}
+
+test "lm default send connections skips large target list when empty" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    assert mgr.connections.is_empty()
+    let targets: Vec<str> = []
+    for i in 0..500 {
+        targets.push("conn-$i")
+    }
+    mgr.send_connections(targets.view_of(), "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    assert mgr.connections.is_empty()
+}
+
+test "lm default send connections writes once deduplicated" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let counts: [u64; 3] = [1, 5, 16]
+    for ci in 0..3 {
+        let n = counts[ci]
+        let ids: Vec<str> = []
+        for i in 0..n {
+            let cid = "d-${ci}-${i}"
+            let c = bsignalr_server.TestClient.with_id(cid)
+            mgr.on_connected(c.connection)
+            ids.push(cid)
+        }
+        let dup: Vec<str> = []
+        for i in 0..ids.len() { dup.push(ids[i].clone()) }
+        for i in 0..ids.len() { dup.push(ids[i].clone()) }
+        mgr.send_connections(dup.view_of(), "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+        for i in 0..ids.len() {
+            assert mgr.try_read(ids[i]).is_some()
+            assert mgr.try_read(ids[i]).is_none()
+        }
+    }
+}
+
+test "lm default send connections delivers to all targets" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c1 = bsignalr_server.TestClient.with_id("w1")
+    let c2 = bsignalr_server.TestClient.with_id("w2")
+    mgr.on_connected(c1.connection)
+    mgr.on_connected(c2.connection)
+    mgr.send_connections(["w1", "w2"], "Hello", [bsignalr_server.EncodedArg.from_str("World")])
+    assert mgr.try_read("w1").is_some()
+    assert mgr.try_read("w2").is_some()
+}
+
+test "lm default send group cancels with token" {
+    let p = bsignalr_server.HubClients.new().group("g")
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    let cts = bsignalr_server.CancellationTokenSource.new()
+    cts.cancel()
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        p.send_with_cancellation(mut buf, "Hello", [], cts.token())?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Cancelled)
+}
+
+test "lm default send group except cancels with token" {
+    let p = bsignalr_server.HubClients.new().group_except("g", [])
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    let cts = bsignalr_server.CancellationTokenSource.new()
+    cts.cancel()
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        p.send_with_cancellation(mut buf, "Hello", [], cts.token())?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Cancelled)
+}
+
+test "lm default send groups cancels with token" {
+    let p = bsignalr_server.HubClients.new().groups(["g"])
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    let cts = bsignalr_server.CancellationTokenSource.new()
+    cts.cancel()
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        p.send_with_cancellation(mut buf, "Hello", [], cts.token())?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Cancelled)
+}
+
+test "lm default send user cancels with token" {
+    let p = bsignalr_server.HubClients.new().user("u1")
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    let cts = bsignalr_server.CancellationTokenSource.new()
+    cts.cancel()
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        p.send_with_cancellation(mut buf, "Hello", [], cts.token())?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Cancelled)
+}
+
+test "lm default send users cancels with token" {
+    let p = bsignalr_server.HubClients.new().users(["u1"])
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    let cts = bsignalr_server.CancellationTokenSource.new()
+    cts.cancel()
+    let res: Result<(), bsignalr_server.ServerError> = try {
+        p.send_with_cancellation(mut buf, "Hello", [], cts.token())?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Cancelled)
+}
+
+// ---- 3 HubGroupListTests ----
+
+test "group list add creates group and is idempotent" {
+    let groups = bsignalr_server.HubGroupList.new()
+    groups.add("first", "group")
+    groups.add("second", "group")
+    groups.add("second", "group")
+    assert groups.len() == 1
+    assert groups.members("group").len() == 2
+    assert groups.contains_member("group", "first")
+    assert groups.contains_member("group", "second")
+}
+
+test "group list removing last deletes group and recreates cleanly" {
+    let groups = bsignalr_server.HubGroupList.new()
+    groups.add("first", "group")
+    groups.add("second", "group")
+    groups.remove("first", "group")
+    assert groups.members("group").len() == 1
+    groups.remove("second", "group")
+    assert groups.is_empty()
+    groups.add("first", "group")
+    assert groups.members("group").len() == 1
+    assert groups.contains_member("group", "first")
+}
+
+test "group list churn does not lose stable connection" {
+    let groups = bsignalr_server.HubGroupList.new()
+    groups.add("stable", "group")
+    for w in 0..4 {
+        for _ in 0..100 {
+            groups.add("churn-$w", "group")
+            groups.remove("churn-$w", "group")
+        }
+    }
+    assert groups.members("group").len() == 1
+    assert groups.contains_member("group", "stable")
+}
+
+// ---- 3 SerializedHubMessageTests ----
+
+test "serialized hub message serializes on cache miss" {
+    let msg = bsignalr_server.SerializedHubMessage.from_message(.Invocation {
+        invocation_id: .None
+        target: "Foo"
+        arguments: []
+    })
+    let bytes = msg.get_serialized_message(.Json)?
+    assert !bytes.is_empty()
+    assert msg.get_all_serializations().len() == 1
+}
+
+test "serialized hub message returns cached serialization" {
+    let msg = bsignalr_server.SerializedHubMessage.from_message(.Invocation {
+        invocation_id: .None
+        target: "Foo"
+        arguments: []
+    })
+    let b1 = msg.get_serialized_message(.Json)?
+    let b2 = msg.get_serialized_message(.Json)?
+    assert b1 == b2
+    assert msg.get_all_serializations().len() == 1
+}
+
+test "serialized hub message caches multiple protocols independently" {
+    let msg = bsignalr_server.SerializedHubMessage.from_message(.Invocation {
+        invocation_id: .None
+        target: "Foo"
+        arguments: []
+    })
+    let j = msg.get_serialized_message(.Json)?
+    let m = msg.get_serialized_message(.MessagePack)?
+    assert j != m
+    assert msg.get_all_serializations().len() == 2
+}
+
+// ---- 10 ClientHubProxyTests (bytes argument must never be expanded) ----
+
+priv fn lm_assert_single_bytes_cmd(mut buf: bsignalr_server.ClientCommandBuffer) {
+    let cmds = buf.drain()
+    assert cmds.len() == 1
+    assert cmds[0].args.len() == 1
+    assert cmds[0].args[0] == .Bytes { bytes: std.bytes.of_str("Hello world") }
+}
+
+test "user proxy bytes arg not expanded" {
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    bsignalr_server.HubClients.new().user("u").send(mut buf, "Method", [bsignalr_server.EncodedArg.from_bytes(std.bytes.of_str("Hello world"))])
+    lm_assert_single_bytes_cmd(mut buf)
+}
+
+test "multiple user proxy bytes arg not expanded" {
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    bsignalr_server.HubClients.new().users(["u"]).send(mut buf, "Method", [bsignalr_server.EncodedArg.from_bytes(std.bytes.of_str("Hello world"))])
+    lm_assert_single_bytes_cmd(mut buf)
+}
+
+test "group proxy bytes arg not expanded" {
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    bsignalr_server.HubClients.new().group("g").send(mut buf, "Method", [bsignalr_server.EncodedArg.from_bytes(std.bytes.of_str("Hello world"))])
+    lm_assert_single_bytes_cmd(mut buf)
+}
+
+test "multiple group proxy bytes arg not expanded" {
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    bsignalr_server.HubClients.new().groups(["g"]).send(mut buf, "Method", [bsignalr_server.EncodedArg.from_bytes(std.bytes.of_str("Hello world"))])
+    lm_assert_single_bytes_cmd(mut buf)
+}
+
+test "group except proxy bytes arg not expanded" {
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    bsignalr_server.HubClients.new().group_except("g", []).send(mut buf, "Method", [bsignalr_server.EncodedArg.from_bytes(std.bytes.of_str("Hello world"))])
+    lm_assert_single_bytes_cmd(mut buf)
+}
+
+test "all client proxy bytes arg not expanded" {
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    bsignalr_server.HubClients.new().all().send(mut buf, "Method", [bsignalr_server.EncodedArg.from_bytes(std.bytes.of_str("Hello world"))])
+    lm_assert_single_bytes_cmd(mut buf)
+}
+
+test "all clients except proxy bytes arg not expanded" {
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    bsignalr_server.HubClients.new().all_except([]).send(mut buf, "Method", [bsignalr_server.EncodedArg.from_bytes(std.bytes.of_str("Hello world"))])
+    lm_assert_single_bytes_cmd(mut buf)
+}
+
+test "single client proxy bytes arg not expanded" {
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    bsignalr_server.HubClients.new().client("c").send(mut buf, "Method", [bsignalr_server.EncodedArg.from_bytes(std.bytes.of_str("Hello world"))])
+    lm_assert_single_bytes_cmd(mut buf)
+}
+
+test "multiple client proxy bytes arg not expanded" {
+    let buf = bsignalr_server.ClientCommandBuffer.new()
+    bsignalr_server.HubClients.new().clients(["c"]).send(mut buf, "Method", [bsignalr_server.EncodedArg.from_bytes(std.bytes.of_str("Hello world"))])
+    lm_assert_single_bytes_cmd(mut buf)
+}
+
+test "single client proxy invoke missing connection fails" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let res: Result<str, bsignalr_server.ServerError> = try {
+        let id = mgr.start_invoke_connection("missing", "method", [], bsignalr_server.CancellationToken.none())?
+        Result.Ok(id)
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.Io { .. } | .NotSupported { .. } | .ConnectionNotFound { .. })
+}

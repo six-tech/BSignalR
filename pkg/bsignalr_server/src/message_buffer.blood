@@ -1,0 +1,284 @@
+namespace bsignalr_server
+
+/// Server-side stateful reconnect message buffer mirroring ASP.NET Core's `MessageBuffer`
+/// (backpressure, ack-driven trimming, reconnect resend, and sequence validation).
+pub struct ServerMessageBuffer {
+    priv inner: bsignalr_protocol.StatefulMessageBuffer
+    priv protocol: bsignalr_protocol.HubProtocolKind
+    priv buffer_limit: u64
+    priv ack_timeout_ms: u64
+    priv received_count: u64
+    priv last_acked_received: u64
+}
+
+/// Creates a new `ServerMessageBuffer` with byte capacity `buffer_limit`.
+pub fn ServerMessageBuffer.new(
+    protocol: bsignalr_protocol.HubProtocolKind,
+    buffer_limit: u64,
+) -> ServerMessageBuffer fails { ServerError } {
+    let inner = try {
+        bsignalr_protocol.StatefulMessageBuffer.new(buffer_limit)?
+    } catch {
+        e => fail from_protocol_err(e)
+    }
+    ServerMessageBuffer {
+        inner
+        protocol
+        buffer_limit
+        ack_timeout_ms: 30000
+        received_count: 0
+        last_acked_received: 0
+    }
+}
+
+/// Configures the ack / resend backpressure timeout in milliseconds.
+pub fn ServerMessageBuffer.set_ack_timeout_ms(mut b: ServerMessageBuffer, timeout_ms: u64) {
+    b.ack_timeout_ms = timeout_ms
+}
+
+/// Returns the configured buffer byte limit.
+pub fn ServerMessageBuffer.buffer_limit(b: ServerMessageBuffer) -> u64 {
+    b.buffer_limit
+}
+
+/// Returns the configured ack timeout in milliseconds.
+pub fn ServerMessageBuffer.ack_timeout_ms(b: ServerMessageBuffer) -> u64 {
+    b.ack_timeout_ms
+}
+
+/// Returns the currently buffered unacknowledged byte count.
+pub fn ServerMessageBuffer.buffered_bytes(b: ServerMessageBuffer) -> u64 {
+    b.inner.buffered_bytes()
+}
+
+/// Returns the number of unacknowledged frames retained.
+pub fn ServerMessageBuffer.unacknowledged_count(b: ServerMessageBuffer) -> u64 {
+    b.inner.unacknowledged_count()
+}
+
+/// Returns whether this buffer has been disposed.
+pub fn ServerMessageBuffer.is_disposed(b: ServerMessageBuffer) -> bool {
+    b.inner.is_disposed()
+}
+
+/// Permanently disposes the underlying replay buffer.
+pub fn ServerMessageBuffer.dispose(mut b: ServerMessageBuffer) {
+    b.inner.dispose()
+}
+
+priv fn raw_bytes_to_serialized_frame(
+    bytes: [u8],
+    tf: bsignalr_protocol.TransferFormat,
+) -> bsignalr_protocol.SerializedFrame {
+    match tf {
+        .Text => .Text { bytes: copy_bytes(bytes) }
+        .Binary => .Binary { bytes: copy_bytes(bytes) }
+    }
+}
+
+/// Encodes and tracks a `ServerHubMessage`, returning the `RawFrame` to emit on the wire
+/// (or failing with `ServerError.Io` when backpressured / `ServerError.Cancelled` if cancelled).
+pub fn ServerMessageBuffer.prepare_write(
+    mut b: ServerMessageBuffer,
+    message: ServerHubMessage,
+    cancel: CancellationToken,
+) -> RawFrame fails { ServerError } {
+    if cancel.is_cancelled() {
+        fail .Cancelled
+    }
+    let msg_type = message.message_type()
+    let bytes = encode_server_hub_message(b.protocol, message)?
+    let tf = bsignalr_protocol.transfer_format_of(b.protocol)
+    if message is .Ack { sequence_id } {
+        if sequence_id > b.last_acked_received {
+            b.last_acked_received = sequence_id
+        }
+    }
+    let sframe = raw_bytes_to_serialized_frame(bytes.view_of(), tf)
+    let track = try {
+        b.inner.track(msg_type, sframe)?
+    } catch {
+        e => fail from_protocol_err(e)
+    }
+    match track {
+        .Backpressured => fail .Io { message: "Stateful reconnect message buffer limit reached." }
+        .Bypass | .Buffered { .. } | .Held { .. } => bytes_to_raw_frame(bytes.view_of(), tf)?
+    }
+}
+
+/// Tracks and returns the `RawFrame` for a cached `SerializedHubMessage`.
+pub fn ServerMessageBuffer.prepare_write_serialized(
+    mut b: ServerMessageBuffer,
+    mut message: SerializedHubMessage,
+    cancel: CancellationToken,
+) -> RawFrame fails { ServerError } {
+    if cancel.is_cancelled() {
+        fail .Cancelled
+    }
+    let bytes = message.get_serialized_message(b.protocol)?
+    let tf = bsignalr_protocol.transfer_format_of(b.protocol)
+    let msg_type = message.message_type() ?? .Invocation
+    let sframe = raw_bytes_to_serialized_frame(bytes.view_of(), tf)
+    let track = try {
+        b.inner.track(msg_type, sframe)?
+    } catch {
+        e => fail from_protocol_err(e)
+    }
+    match track {
+        .Backpressured => fail .Io { message: "Stateful reconnect message buffer limit reached." }
+        .Bypass | .Buffered { .. } | .Held { .. } => bytes_to_raw_frame(bytes.view_of(), tf)?
+    }
+}
+
+/// Writes a `ServerHubMessage` through the buffer to the provided `FrameSink` service.
+pub fn ServerMessageBuffer.write_message(
+    mut b: ServerMessageBuffer,
+    message: ServerHubMessage,
+    cancel: CancellationToken,
+) needs { FrameSink } fails { ServerError } {
+    let frame = b.prepare_write(message, cancel)?
+    FrameSink.send_frame(frame)?
+}
+
+/// Writes a `SerializedHubMessage` through the buffer to the provided `FrameSink` service.
+pub fn ServerMessageBuffer.write_serialized(
+    mut b: ServerMessageBuffer,
+    mut message: SerializedHubMessage,
+    cancel: CancellationToken,
+) needs { FrameSink } fails { ServerError } {
+    let frame = b.prepare_write_serialized(mut message, cancel)?
+    FrameSink.send_frame(frame)?
+}
+
+/// Processes an incoming client `Ack` (`sequence_id`), releasing acknowledged buffered frames.
+pub fn ServerMessageBuffer.ack(mut b: ServerMessageBuffer, sequence_id: u64) -> u64 fails { ServerError } {
+    try {
+        b.inner.acknowledge(sequence_id)?
+    } catch {
+        e => fail from_protocol_err(e)
+    }
+}
+
+/// Marks the physical transport detached prior to reconnect replay.
+pub fn ServerMessageBuffer.disconnected(mut b: ServerMessageBuffer) fails { ServerError } {
+    try {
+        b.inner.disconnected()?
+    } catch {
+        e => fail from_protocol_err(e)
+    }
+}
+
+/// Processes an incoming client `Sequence` message, validating `sequence_id > 0` and no gap.
+pub fn ServerMessageBuffer.on_sequence(mut b: ServerMessageBuffer, sequence_id: i64) fails { ServerError } {
+    if sequence_id <= 0 {
+        fail from_protocol_err(bsignalr_protocol.protocol_err("Sequence ID must be greater than zero."))
+    }
+    let seq = sequence_id.to_u64()
+    if seq > b.received_count + 1 {
+        fail from_protocol_err(bsignalr_protocol.protocol_err(
+            "Sequence ID $seq is larger than the expected next sequence ${b.received_count + 1}.",
+        ))
+    }
+    try {
+        b.inner.disconnected()?
+        b.inner.reset_incoming_sequence(seq)?
+    } catch {
+        e => fail from_protocol_err(e)
+    }
+}
+
+/// Builds the full replay frame sequence (`Sequence` control frame followed by all unacknowledged
+/// buffered frames) to send on a resumed physical transport.
+pub fn ServerMessageBuffer.build_resend_frames(
+    mut b: ServerMessageBuffer,
+    cancel: CancellationToken,
+) -> Vec<RawFrame> fails { ServerError } {
+    if cancel.is_cancelled() {
+        fail .Cancelled
+    }
+    let snap = try {
+        b.inner.begin_resend()?
+    } catch {
+        e => fail from_protocol_err(e)
+    }
+    let tf = bsignalr_protocol.transfer_format_of(b.protocol)
+    let out: Vec<RawFrame> = Vec.with_capacity(snap.frames.len() + 1)
+    let seq_res: Result<Vec<u8>, ServerError> = try {
+        let bytes = encode_server_hub_message(b.protocol, .Sequence { sequence_id: snap.starting_sequence_id })?
+        Result.Ok(move bytes)
+    } catch {
+        e => Result.Err(e)
+    }
+    let seq_bytes = match seq_res {
+        .Ok(bytes) => bytes
+        .Err(err) => {
+            let fin_res: Result<(), bsignalr_protocol.ProtocolError> = try {
+                b.inner.finish_resend(false)?
+                Result.Ok(())
+            } catch {
+                fe => Result.Err(fe)
+            }
+            let _ = fin_res
+            fail err
+        }
+    }
+    out.push(bytes_to_raw_frame(seq_bytes.view_of(), tf)?)
+    for i in 0..snap.frames.len() {
+        if cancel.is_cancelled() {
+            let fin_res: Result<(), bsignalr_protocol.ProtocolError> = try {
+                b.inner.finish_resend(false)?
+                Result.Ok(())
+            } catch {
+                fe => Result.Err(fe)
+            }
+            let _ = fin_res
+            fail .Cancelled
+        }
+        out.push(bytes_to_raw_frame(snap.frames[i].payload.bytes_view(), tf)?)
+    }
+    try {
+        b.inner.finish_resend(true)?
+    } catch {
+        e => fail from_protocol_err(e)
+    }
+    out
+}
+
+/// Replays all unacknowledged frames to the provided `FrameSink` service.
+pub fn ServerMessageBuffer.resend(
+    mut b: ServerMessageBuffer,
+    cancel: CancellationToken,
+) needs { FrameSink } fails { ServerError } {
+    let frames = b.build_resend_frames(cancel)?
+    for i in 0..frames.len() {
+        FrameSink.send_frame(frames[i].duplicate())?
+    }
+}
+
+/// Evaluates whether an automatic periodic `Ack` should be emitted for received trackable frames.
+pub fn ServerMessageBuffer.should_send_ack(b: ServerMessageBuffer) -> Option<u64> {
+    if b.received_count > b.last_acked_received {
+        .Some(b.received_count)
+    } else {
+        .None
+    }
+}
+
+/// Records receipt of a trackable inbound hub message, returning `true` if it should be processed
+/// or `false` if it is a duplicate already delivered before reconnect.
+pub fn ServerMessageBuffer.record_inbound_message(mut b: ServerMessageBuffer) -> bool {
+    let process_res: Result<bool, bsignalr_protocol.ProtocolError> = try {
+        let p = b.inner.should_process(.Invocation)?
+        Result.Ok(p)
+    } catch {
+        e => Result.Err(e)
+    }
+    let process = match process_res {
+        .Ok(p) => p
+        .Err(_) => true
+    }
+    if process {
+        b.received_count += 1
+    }
+    process
+}

@@ -1,0 +1,261 @@
+namespace bsignalr_server_tests
+
+priv fn cr_decode_json(frame: bsignalr_server.RawFrame) -> std.json.Value {
+    let text = frame.as_text() ?? ""
+    let trimmed = if text.ends_with("\u{001e}") { text[0..text.len() - 1].clone() } else { text }
+    std.json.Value.parse(trimmed) ?? .Null
+}
+
+priv fn cr_ask_handler(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = args
+    let _ = streams
+    .Ok(.Some(bsignalr_server.EncodedArg.from_str("hello")))
+}
+
+priv fn cr_echo_handler(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = streams
+    if args.is_empty() { .Ok(.None) } else { .Ok(.Some(args[0].duplicate())) }
+}
+
+priv fn cr_stream_handler(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = args
+    let _ = streams
+    .Ok([.Ok(bsignalr_server.EncodedArg.from_str("streamed-client-val"))])
+}
+
+test "client result can return result to hub" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c = bsignalr_server.TestClient.with_id("cr-1")
+    mgr.on_connected(c.connection)
+    let inv_id = mgr.start_invoke_connection("cr-1", "GetMessage", [], bsignalr_server.CancellationToken.none())?
+    let .Some(frame) = mgr.try_read("cr-1") else { assert false; return }
+    let inv = bsignalr_server.decode_json_invocation(frame)?
+    assert inv.target == "GetMessage"
+    assert inv.invocation_id == .Some(inv_id.clone())
+    mgr.set_connection_result("cr-1", inv_id, .Value { value: bsignalr_server.json_payload("hello") })?
+    let .Some(.Ok(payload)) = mgr.take_invocation_result(inv_id) else { assert false; return }
+    assert (payload.decode_json<str>()?) == "hello"
+}
+
+test "client result can return error to hub" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c = bsignalr_server.TestClient.with_id("cr-2")
+    mgr.on_connected(c.connection)
+    let inv_id = mgr.start_invoke_connection("cr-2", "GetMessage", [], bsignalr_server.CancellationToken.none())?
+    let _ = mgr.try_read("cr-2")
+    mgr.set_connection_result("cr-2", inv_id, .Error { message: "client failed" })?
+    let .Some(.Err(.Hub { exception })) = mgr.take_invocation_result(inv_id) else { assert false; return }
+    assert exception.message == "client failed"
+}
+
+test "client result throws when used in on connected before registration" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let res: Result<str, bsignalr_server.ServerError> = try {
+        let id = mgr.start_invoke_connection("unregistered", "GetMessage", [], bsignalr_server.CancellationToken.none())?
+        Result.Ok(id)
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.ConnectionNotFound { .. } | .Io { .. } | .InvalidOperation { .. })
+}
+
+test "client result throws when used in on disconnected" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c = bsignalr_server.TestClient.with_id("cr-4")
+    mgr.on_connected(c.connection)
+    mgr.on_disconnected("cr-4")
+    let res: Result<str, bsignalr_server.ServerError> = try {
+        let id = mgr.start_invoke_connection("cr-4", "GetMessage", [], bsignalr_server.CancellationToken.none())?
+        Result.Ok(id)
+    } catch { e => Result.Err(e) }
+    assert res is .Err(.ConnectionNotFound { .. } | .Io { .. } | .ConnectionClosed { .. })
+}
+
+test "client result works with hub context" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c = bsignalr_server.TestClient.with_id("cr-5")
+    mgr.on_connected(c.connection)
+    let inv_id = mgr.start_invoke_connection("cr-5", "Compute", [bsignalr_server.EncodedArg.from_i64(21)], bsignalr_server.CancellationToken.none())?
+    let .Some(frame) = mgr.try_read("cr-5") else { assert false; return }
+    let inv = bsignalr_server.decode_json_invocation(frame)?
+    assert inv.target == "Compute"
+    assert (inv.arguments[0].decode_json<i64>()?) == 21
+    mgr.set_connection_result("cr-5", inv_id, .Value { value: bsignalr_server.json_payload<i64>(42) })?
+    let .Some(.Ok(payload)) = mgr.take_invocation_result(inv_id) else { assert false; return }
+    assert (payload.decode_json<i64>()?) == 42
+}
+
+test "client result with typed proxy target" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c = bsignalr_server.TestClient.with_id("cr-6")
+    mgr.on_connected(c.connection)
+    let inv_id = mgr.start_invoke_connection("cr-6", "get_message", [], bsignalr_server.CancellationToken.none())?
+    let .Some(frame) = mgr.try_read("cr-6") else { assert false; return }
+    let inv = bsignalr_server.decode_json_invocation(frame)?
+    assert inv.target == "get_message"
+    mgr.set_connection_result("cr-6", inv_id, .Value { value: bsignalr_server.json_payload("typed") })?
+    let .Some(.Ok(payload)) = mgr.take_invocation_result(inv_id) else { assert false; return }
+    assert (payload.decode_json<str>()?) == "typed"
+}
+
+test "client result typed hub two ways caller and client" {
+    let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+    let c = bsignalr_server.TestClient.with_id("cr-7")
+    mgr.on_connected(c.connection)
+    let caller = bsignalr_server.HubCallerClients.new("cr-7").caller()
+    let id1 = mgr.start_invoke_connection(caller.connection_id, "get_message", [], bsignalr_server.CancellationToken.none())?
+    mgr.set_connection_result("cr-7", id1, .Value { value: bsignalr_server.json_payload("via-caller") })?
+    let .Some(.Ok(p1)) = mgr.take_invocation_result(id1) else { assert false; return }
+    assert (p1.decode_json<str>()?) == "via-caller"
+
+    let target = bsignalr_server.HubCallerClients.new("cr-7").client("cr-7")
+    let id2 = mgr.start_invoke_connection(target.connection_id, "get_message", [], bsignalr_server.CancellationToken.none())?
+    mgr.set_connection_result("cr-7", id2, .Value { value: bsignalr_server.json_payload("via-client") })?
+    let .Some(.Ok(p2)) = mgr.take_invocation_result(id2) else { assert false; return }
+    assert (p2.decode_json<str>()?) == "via-client"
+}
+
+test "client result does not block other invocations" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let b = bsignalr_server.HubBuilder.new("NonBlockingHub")
+        b.method("GetClientResult", cr_ask_handler)?
+        b.method("PingEcho", cr_echo_handler)?
+        let disp = bsignalr_server.DefaultHubDispatcher.new(
+            move b.build(),
+            bsignalr_server.HubOptions.new(),
+            bsignalr_server.ServiceProvider.new(),
+        )
+        let c = bsignalr_server.TestClient.with_id("cr-8")
+        disp.on_connected(c.connection)?
+        let pending_id = disp.lifetime_manager.start_invoke_connection("cr-8", "GetValue", [], bsignalr_server.CancellationToken.none())?
+        let _ = disp.drain_outbound("cr-8")
+        disp.dispatch_action(
+            c.connection,
+            .InvokeHub {
+                invocation_id: .Some("inv-2")
+                target: "PingEcho"
+                arguments: [bsignalr_server.json_payload("unblocked")]
+                headers: Map.new()
+                stream_ids: []
+            },
+        )?
+        let out = disp.drain_outbound("cr-8")
+        assert out.len() == 1
+        let comp = cr_decode_json(out[0])
+        assert json_field_str(comp, "invocationId") == .Some("inv-2")
+        assert json_field_str(comp, "result") == .Some("unblocked")
+        disp.lifetime_manager.set_connection_result("cr-8", pending_id, .Value { value: bsignalr_server.json_payload("client-done") })?
+        let .Some(.Ok(payload)) = disp.lifetime_manager.take_invocation_result(pending_id) else { assert false; return }
+        assert (payload.decode_json<str>()?) == "client-done"
+    }
+}
+
+test "client result deadline expiry avoids leaking pending entries" {
+    let crm = bsignalr_server.ClientResultsManager.new()
+    crm.add_invocation_with_deadline(
+        "c-exp",
+        "inv-exp",
+        bsignalr_server.ReturnTypeDescriptor.of("str"),
+        bsignalr_server.CancellationToken.none(),
+        .Some(500),
+    )
+    assert crm.pending_count() == 1
+    assert crm.expire_before(499) == 0
+    assert crm.expire_before(500) == 1
+    assert crm.pending_count() == 0
+    assert crm.take_result("inv-exp") is .Some(.Err(.Hub { .. }))
+    assert crm.len() == 0
+}
+
+test "client result can cancel with json and messagepack protocols" {
+    let protos: [bsignalr_protocol.HubProtocolKind; 2] = [.Json, .MessagePack]
+    for i in 0..2 {
+        let mgr = bsignalr_server.DefaultHubLifetimeManager.new()
+        let c = bsignalr_server.TestClient.with_id("cr-cancel-$i")
+        c.connection.set_protocol(protos[i])
+        mgr.on_connected(c.connection)
+        let cts = bsignalr_server.CancellationTokenSource.new()
+        cts.cancel()
+        let res: Result<str, bsignalr_server.ServerError> = try {
+            let id = mgr.start_invoke_connection("cr-cancel-$i", "GetMessage", [], cts.token())?
+            Result.Ok(id)
+        } catch { e => Result.Err(e) }
+        assert res is .Err(.Cancelled | .Hub { .. })
+    }
+}
+
+test "client result cancel active pending invocation marks error" {
+    let crm = bsignalr_server.ClientResultsManager.new()
+    crm.add_invocation("c-10", "i-10", bsignalr_server.ReturnTypeDescriptor.of("str"), bsignalr_server.CancellationToken.none())
+    assert crm.cancel_invocation("i-10")
+    assert !crm.cancel_invocation("i-10")
+    assert crm.take_result("i-10") is .Some(.Err(.Hub { .. }))
+}
+
+test "client result in upload streaming method works" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let b = bsignalr_server.HubBuilder.new("UploadResultHub")
+        b.descriptor(bsignalr_server.HubMethodDescriptor.unary("UploadAndAsk", [], cr_ask_handler).with_upload_streams(1))?
+        let disp = bsignalr_server.DefaultHubDispatcher.new(
+            move b.build(),
+            bsignalr_server.HubOptions.new(),
+            bsignalr_server.ServiceProvider.new(),
+        )
+        let c = bsignalr_server.TestClient.with_id("cr-up")
+        disp.on_connected(c.connection)?
+        disp.register_upload_streams("cr-up", ["s1"])?
+        disp.dispatch_action(c.connection, .PushClientStreamItem { stream_id: "s1", item: bsignalr_server.json_payload("a") })?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("up-1")
+            target: "UploadAndAsk"
+            arguments: []
+            headers: Map.new()
+            stream_ids: ["s1"]
+        })?
+        let out = disp.drain_outbound("cr-up")
+        assert out.len() == 1
+        let comp = cr_decode_json(out[0])
+        assert json_field_str(comp, "invocationId") == .Some("up-1")
+        assert json_field_str(comp, "result") == .Some("hello")
+    }
+}
+
+test "client result in streaming method works" {
+    provide { bsignalr_server.AuthorizationPolicyProvider.Default, bsignalr_server.HubAuthorizationService.Default } {
+        let b = bsignalr_server.HubBuilder.new("StreamResultHub")
+        b.stream_method("StreamWithResult", cr_stream_handler)?
+        let disp = bsignalr_server.DefaultHubDispatcher.new(
+            move b.build(),
+            bsignalr_server.HubOptions.new(),
+            bsignalr_server.ServiceProvider.new(),
+        )
+        let c = bsignalr_server.TestClient.with_id("cr-st")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .StartServerStream {
+            invocation_id: "st-1"
+            target: "StreamWithResult"
+            arguments: []
+            headers: Map.new()
+            stream_ids: []
+        })?
+        let out = disp.drain_outbound("cr-st")
+        assert out.len() == 2
+        assert json_field_u64(cr_decode_json(out[0]), "type") == .Some(2)
+        assert json_field_str(cr_decode_json(out[0]), "item") == .Some("streamed-client-val")
+        assert json_field_u64(cr_decode_json(out[1]), "type") == .Some(3)
+        assert json_field_str(cr_decode_json(out[1]), "invocationId") == .Some("st-1")
+    }
+}

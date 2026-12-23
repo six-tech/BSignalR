@@ -1,0 +1,597 @@
+namespace bsignalr_server
+
+/// Lightweight pure Sans-I/O cancellation token (zero locks, zero host I/O).
+@derive(Copy, Eq, Show)
+pub struct CancellationToken {
+    priv cancelled: bool
+}
+
+/// Returns an uncancelled `CancellationToken`.
+pub fn CancellationToken.none() -> CancellationToken {
+    CancellationToken { cancelled: false }
+}
+
+/// Returns an already-cancelled `CancellationToken`.
+pub fn CancellationToken.cancelled() -> CancellationToken {
+    CancellationToken { cancelled: true }
+}
+
+/// Returns `true` if cancellation has been requested.
+pub fn CancellationToken.is_cancelled(t: CancellationToken) -> bool {
+    t.cancelled
+}
+
+/// Source owning and triggering a pure `CancellationToken`.
+@derive(Copy, Eq, Show)
+pub struct CancellationTokenSource {
+    priv cancelled: bool
+}
+
+/// Creates a new uncancelled `CancellationTokenSource`.
+pub fn CancellationTokenSource.new() -> CancellationTokenSource {
+    CancellationTokenSource { cancelled: false }
+}
+
+/// Returns a snapshot `CancellationToken` reflecting the current state.
+pub fn CancellationTokenSource.token(s: CancellationTokenSource) -> CancellationToken {
+    CancellationToken { cancelled: s.cancelled }
+}
+
+/// Returns whether this source has been cancelled.
+pub fn CancellationTokenSource.is_cancelled(s: CancellationTokenSource) -> bool {
+    s.cancelled
+}
+
+/// Triggers cancellation on this source.
+pub fn CancellationTokenSource.cancel(mut s: CancellationTokenSource) {
+    s.cancelled = true
+}
+
+/// Feature indicating the transport natively keeps the connection alive (e.g. Long Polling).
+@derive(Copy, Eq, Show)
+pub struct InherentKeepAliveFeature {
+    /// Whether the transport has inherent keep-alive semantics.
+    pub has_inherent_keep_alive: bool
+}
+
+/// HTTP metadata feature exposed via `FeatureCollection` / `get_http_context()`.
+@derive(Eq, Show)
+pub struct HttpContextFeature {
+    /// Request path.
+    pub path: str = ""
+    /// Query string parameters.
+    pub query: Map<str, str> = Map.new()
+    /// HTTP request headers.
+    pub headers: Map<str, str> = Map.new()
+    /// Remote peer address string, if available.
+    pub remote_addr: Option<str> = .None
+    /// Request scheme (`"http"` or `"https"`), if available.
+    pub scheme: Option<str> = .None
+}
+
+/// Creates an empty `HttpContextFeature`.
+pub fn HttpContextFeature.new() -> HttpContextFeature {
+    HttpContextFeature {}
+}
+
+/// Clones an `HttpContextFeature`.
+pub fn HttpContextFeature.duplicate(f: HttpContextFeature) -> HttpContextFeature {
+    HttpContextFeature {
+        path: f.path.clone()
+        query: clone_str_map(f.query)
+        headers: clone_str_map(f.headers)
+        remote_addr: match f.remote_addr { .Some(s) => .Some(s.clone()), .None => .None }
+        scheme: match f.scheme { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+/// Registration entry for `ConnectionAuthenticationRefreshFeature`.
+@derive(Copy, Eq, Show)
+pub struct AuthRefreshRegistration {
+    pub id: u64
+}
+
+/// Feature tracking authentication refresh callback registrations and monotonic generations.
+@derive(Eq, Show)
+pub struct ConnectionAuthenticationRefreshFeature {
+    priv next_id: u64 = 1
+    priv has_validator: bool = false
+    priv callback_ids: Vec<u64> = []
+}
+
+/// Creates a new `ConnectionAuthenticationRefreshFeature`.
+pub fn ConnectionAuthenticationRefreshFeature.new() -> ConnectionAuthenticationRefreshFeature {
+    ConnectionAuthenticationRefreshFeature {}
+}
+
+/// Clones a `ConnectionAuthenticationRefreshFeature`.
+pub fn ConnectionAuthenticationRefreshFeature.duplicate(
+    f: ConnectionAuthenticationRefreshFeature,
+) -> ConnectionAuthenticationRefreshFeature {
+    let ids: Vec<u64> = Vec.with_capacity(f.callback_ids.len())
+    for i in 0..f.callback_ids.len() {
+        ids.push(f.callback_ids[i])
+    }
+    ConnectionAuthenticationRefreshFeature {
+        next_id: f.next_id
+        has_validator: f.has_validator
+        callback_ids: move ids
+    }
+}
+
+/// Marks whether a pre-swap validation callback is installed.
+pub fn ConnectionAuthenticationRefreshFeature.set_has_validator(
+    mut f: ConnectionAuthenticationRefreshFeature,
+    installed: bool,
+) {
+    f.has_validator = installed
+}
+
+/// Returns whether a pre-swap validation callback is installed.
+pub fn ConnectionAuthenticationRefreshFeature.has_validator(
+    f: ConnectionAuthenticationRefreshFeature,
+) -> bool {
+    f.has_validator
+}
+
+/// Registers a post-swap refreshed callback ID and returns its handle.
+pub fn ConnectionAuthenticationRefreshFeature.register_refreshed(
+    mut f: ConnectionAuthenticationRefreshFeature,
+) -> AuthRefreshRegistration {
+    let id: u64 = f.next_id
+    f.next_id += 1
+    f.callback_ids.push(id)
+    AuthRefreshRegistration { id }
+}
+
+/// Unregisters a previously registered callback handle.
+pub fn ConnectionAuthenticationRefreshFeature.unregister_refreshed(
+    mut f: ConnectionAuthenticationRefreshFeature,
+    reg: AuthRefreshRegistration,
+) {
+    let kept: Vec<u64> = []
+    for i in 0..f.callback_ids.len() {
+        if f.callback_ids[i] != reg.id {
+            kept.push(f.callback_ids[i])
+        }
+    }
+    f.callback_ids = move kept
+}
+
+/// Returns the number of registered post-swap callbacks.
+pub fn ConnectionAuthenticationRefreshFeature.refreshed_count(
+    f: ConnectionAuthenticationRefreshFeature,
+) -> u64 {
+    f.callback_ids.len()
+}
+
+/// Feature indicating stateful reconnect support on a connection.
+@derive(Copy, Eq, Show)
+pub struct StatefulReconnectFeature {
+    /// Configured buffer size in bytes.
+    pub buffer_size: u64
+    /// Whether stateful reconnect is still enabled (disabled on graceful close).
+    pub enabled: bool
+}
+
+/// Creates an enabled `StatefulReconnectFeature`.
+pub fn StatefulReconnectFeature.new(buffer_size: u64) -> StatefulReconnectFeature {
+    StatefulReconnectFeature { buffer_size, enabled: true }
+}
+
+/// Strongly-typed feature bag matching ASP.NET Core's `IFeatureCollection`.
+/// Uses `std.SecureMap` keyed by `SipKey` for custom extension entries (zero `dyn Any`).
+pub struct FeatureCollection {
+    pub http_context: Option<HttpContextFeature>
+    pub inherent_keep_alive: Option<InherentKeepAliveFeature>
+    pub auth_refresh: Option<ConnectionAuthenticationRefreshFeature>
+    pub stateful_reconnect: Option<StatefulReconnectFeature>
+    priv custom: std.SecureMap<str, str>
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates an empty `FeatureCollection` using the deterministic fallback `SipKey`.
+pub fn FeatureCollection.new() -> FeatureCollection {
+    FeatureCollection.with_sip_key(default_sip_key())
+}
+
+/// Creates an empty `FeatureCollection` using an explicit `SipKey`.
+pub fn FeatureCollection.with_sip_key(key: std.crypto.SipKey) -> FeatureCollection {
+    FeatureCollection {
+        http_context: .None
+        inherent_keep_alive: .None
+        auth_refresh: .None
+        stateful_reconnect: .None
+        custom: std.SecureMap.with_key(key)
+        sip_key: key
+    }
+}
+
+/// Clones a `FeatureCollection`.
+pub fn FeatureCollection.duplicate(fc: FeatureCollection) -> FeatureCollection {
+    FeatureCollection {
+        http_context: match fc.http_context { .Some(h) => .Some(h.duplicate()), .None => .None }
+        inherent_keep_alive: fc.inherent_keep_alive
+        auth_refresh: match fc.auth_refresh { .Some(a) => .Some(a.duplicate()), .None => .None }
+        stateful_reconnect: fc.stateful_reconnect
+        custom: clone_secure_str_map(fc.custom, fc.sip_key)
+        sip_key: fc.sip_key
+    }
+}
+
+/// Sets a custom named feature value.
+pub fn FeatureCollection.set_custom(mut fc: FeatureCollection, key: str, value: str) {
+    fc.custom.insert(key.clone(), value.clone())
+}
+
+/// Reads a custom named feature value.
+pub fn FeatureCollection.get_custom(fc: FeatureCollection, key: str) -> Option<str> {
+    fc.custom.get_cloned_str(key)
+}
+
+/// Removes a custom named feature value.
+pub fn FeatureCollection.remove_custom(mut fc: FeatureCollection, key: str) -> Option<str> {
+    fc.custom.remove(key)
+}
+
+/// Active server-side SignalR hub connection context (ASP.NET Core `HubConnectionContext`).
+/// Uses `std.SecureMap` keyed by `SipKey` for per-connection items.
+pub struct HubConnectionContext {
+    pub connection_id: str
+    pub user_identifier: Option<str>
+    pub user: ClaimsPrincipal
+    priv auth_refresh_generation: u64
+    pub protocol: Option<bsignalr_protocol.HubProtocolKind>
+    priv items: std.SecureMap<str, str>
+    pub features: FeatureCollection
+    priv aborted: bool
+    pub options: HubConnectionContextOptions
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates a new `HubConnectionContext` with the deterministic fallback `SipKey`.
+pub fn HubConnectionContext.new(
+    connection_id: str,
+    options: HubConnectionContextOptions,
+) -> HubConnectionContext {
+    HubConnectionContext.with_sip_key(connection_id, options, default_sip_key())
+}
+
+/// Creates a new `HubConnectionContext` with an explicit `SipKey`.
+pub fn HubConnectionContext.with_sip_key(
+    connection_id: str,
+    options: HubConnectionContextOptions,
+    sip_key: std.crypto.SipKey,
+) -> HubConnectionContext {
+    HubConnectionContext {
+        connection_id: connection_id.clone()
+        user_identifier: .None
+        user: ClaimsPrincipal.anonymous()
+        auth_refresh_generation: 0
+        protocol: .None
+        items: std.SecureMap.with_key(sip_key)
+        features: FeatureCollection.with_sip_key(sip_key)
+        aborted: false
+        options
+        sip_key
+    }
+}
+
+/// Clones a `HubConnectionContext`.
+pub fn HubConnectionContext.duplicate(ctx: HubConnectionContext) -> HubConnectionContext {
+    HubConnectionContext {
+        connection_id: ctx.connection_id.clone()
+        user_identifier: match ctx.user_identifier { .Some(s) => .Some(s.clone()), .None => .None }
+        user: ctx.user.duplicate()
+        auth_refresh_generation: ctx.auth_refresh_generation
+        protocol: ctx.protocol
+        items: clone_secure_str_map(ctx.items, ctx.sip_key)
+        features: ctx.features.duplicate()
+        aborted: ctx.aborted
+        options: ctx.options
+        sip_key: ctx.sip_key
+    }
+}
+
+/// Sets the per-connection `FeatureCollection`.
+pub fn HubConnectionContext.set_features(mut ctx: HubConnectionContext, features: FeatureCollection) {
+    ctx.features = features.duplicate()
+}
+
+/// Sets the resolved user identifier (`UserIdProvider`).
+pub fn HubConnectionContext.set_user_identifier(mut ctx: HubConnectionContext, user_id: Option<str>) {
+    ctx.user_identifier = user_id.clone()
+}
+
+/// Sets the `ClaimsPrincipal` bound to this connection.
+pub fn HubConnectionContext.set_user(mut ctx: HubConnectionContext, principal: ClaimsPrincipal) {
+    ctx.user = principal.duplicate()
+}
+
+/// Applies an authentication refresh update with a monotonic `generation` sequence, ignoring
+/// stale out-of-order notifications (`generation <= current`). Returns `true` if updated.
+pub fn HubConnectionContext.try_update_user_with_generation(
+    mut ctx: HubConnectionContext,
+    principal: ClaimsPrincipal,
+    generation: u64,
+) -> bool {
+    if generation <= ctx.auth_refresh_generation {
+        return false
+    }
+    ctx.auth_refresh_generation = generation
+    ctx.user = principal.duplicate()
+    true
+}
+
+/// Returns the current authentication refresh generation counter.
+pub fn HubConnectionContext.auth_refresh_generation(ctx: HubConnectionContext) -> u64 {
+    ctx.auth_refresh_generation
+}
+
+/// Sets the negotiated hub protocol kind.
+pub fn HubConnectionContext.set_protocol(
+    mut ctx: HubConnectionContext,
+    kind: bsignalr_protocol.HubProtocolKind,
+) {
+    ctx.protocol = .Some(kind)
+}
+
+/// Inserts a key-value JSON string entry into per-connection items.
+pub fn HubConnectionContext.set_item(mut ctx: HubConnectionContext, key: str, value_json: str) {
+    ctx.items.insert(key.clone(), value_json.clone())
+}
+
+/// Reads a key-value JSON string entry from per-connection items.
+pub fn HubConnectionContext.get_item(ctx: HubConnectionContext, key: str) -> Option<str> {
+    ctx.items.get_cloned_str(key)
+}
+
+/// Returns a snapshot copy of per-connection items.
+pub fn HubConnectionContext.items_snapshot(ctx: HubConnectionContext) -> Map<str, str> {
+    map_from_secure_map(ctx.items)
+}
+
+/// Returns the attached `HttpContextFeature`, if any.
+pub fn HubConnectionContext.get_http_context(ctx: HubConnectionContext) -> Option<HttpContextFeature> {
+    match ctx.features.http_context {
+        .Some(h) => .Some(h.duplicate())
+        .None => .None
+    }
+}
+
+/// Returns a `CancellationToken` reflecting whether this connection has been aborted.
+pub fn HubConnectionContext.connection_aborted(ctx: HubConnectionContext) -> CancellationToken {
+    CancellationToken { cancelled: ctx.aborted }
+}
+
+/// Immediately aborts this connection.
+pub fn HubConnectionContext.abort(mut ctx: HubConnectionContext) {
+    ctx.aborted = true
+}
+
+/// Returns whether this connection has been aborted.
+pub fn HubConnectionContext.is_aborted(ctx: HubConnectionContext) -> bool {
+    ctx.aborted
+}
+
+/// Exports the current connection state as a serializable `ConnectionSnapshot`.
+pub fn HubConnectionContext.to_snapshot(
+    ctx: HubConnectionContext,
+    connected_at_ms: i64,
+    last_activity_ms: i64,
+) -> ConnectionSnapshot {
+    let snap = ConnectionSnapshot.new(ctx.connection_id, connected_at_ms)
+    snap.last_activity_ms = last_activity_ms
+    snap.user_id = match ctx.user_identifier { .Some(s) => .Some(s.clone()), .None => .None }
+    let keys = ctx.items.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let v: str = ctx.items.get_cloned_str(k) ?? "null"
+        snap.items.push(SnapshotItem { key: k.clone(), value_json: v })
+    }
+    for i in 0..ctx.user.identities.len() {
+        let cs = ctx.user.identities[i].claims.view_of()
+        for j in 0..cs.len() {
+            snap.claims.push(SnapshotClaim {
+                claim_type: cs[j].claim_type.clone()
+                value: cs[j].value.clone()
+            })
+        }
+    }
+    if ctx.protocol is .Some(kind) {
+        snap.protocol = .Some(kind)
+        snap.protocol_version = bsignalr_protocol.hub_protocol_version(kind)
+        snap.phase = if ctx.aborted { .Closed } else { .Active }
+    }
+    snap
+}
+
+/// Registry of active `HubConnectionContext`s backed by `std.SecureMap` (ASP.NET Core
+/// `HubConnectionStore`).
+pub struct HubConnectionStore {
+    priv connections: std.SecureMap<str, HubConnectionContext>
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates an empty `HubConnectionStore` using the deterministic fallback `SipKey`.
+pub fn HubConnectionStore.new() -> HubConnectionStore {
+    HubConnectionStore.with_sip_key(default_sip_key())
+}
+
+/// Creates an empty `HubConnectionStore` with an explicit `SipKey`.
+pub fn HubConnectionStore.with_sip_key(key: std.crypto.SipKey) -> HubConnectionStore {
+    HubConnectionStore {
+        connections: std.SecureMap.with_key(key)
+        sip_key: key
+    }
+}
+
+/// Adds or replaces a connection in the store.
+pub fn HubConnectionStore.add(mut store: HubConnectionStore, connection: HubConnectionContext) {
+    let cid = connection.connection_id.clone()
+    store.connections.insert(cid, connection.duplicate())
+}
+
+/// Removes a connection from the store.
+pub fn HubConnectionStore.remove(
+    mut store: HubConnectionStore,
+    connection_id: str,
+) -> Option<HubConnectionContext> {
+    store.connections.remove(connection_id)
+}
+
+/// Returns a cloned copy of the connection with `connection_id`, if present.
+pub fn HubConnectionStore.get(
+    store: HubConnectionStore,
+    connection_id: str,
+) -> Option<HubConnectionContext> {
+    match store.connections.get_view_str(connection_id) {
+        .Some(c) => .Some(c.duplicate())
+        .None => .None
+    }
+}
+
+/// Returns whether `connection_id` is present in the store.
+pub fn HubConnectionStore.contains(store: HubConnectionStore, connection_id: str) -> bool {
+    store.connections.contains_str(connection_id)
+}
+
+/// Returns the number of active connections.
+pub fn HubConnectionStore.len(store: HubConnectionStore) -> u64 {
+    store.connections.len()
+}
+
+/// Returns `true` if no connections are registered.
+pub fn HubConnectionStore.is_empty(store: HubConnectionStore) -> bool {
+    store.connections.is_empty()
+}
+
+/// Returns a snapshot vector of all active connection IDs.
+pub fn HubConnectionStore.ids(store: HubConnectionStore) -> Vec<str> {
+    let out: Vec<str> = []
+    let kv = store.connections.keys_view()
+    for i in 0..kv.len() {
+        out.push(kv[i].clone())
+    }
+    out
+}
+
+/// Returns a snapshot vector of all active connections.
+pub fn HubConnectionStore.all(store: HubConnectionStore) -> Vec<HubConnectionContext> {
+    let out: Vec<HubConnectionContext> = []
+    let vals = store.connections.values_view()
+    for i in 0..vals.len() {
+        out.push(vals[i].duplicate())
+    }
+    out
+}
+
+/// Group-to-connection index backed by nested `std.SecureMap` (ASP.NET Core `HubGroupList`).
+/// Guarantees O(1) idempotent add/remove and removes empty groups automatically.
+pub struct HubGroupList {
+    priv groups: std.SecureMap<str, std.SecureMap<str, bool>>
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates an empty `HubGroupList` using the deterministic fallback `SipKey`.
+pub fn HubGroupList.new() -> HubGroupList {
+    HubGroupList.with_sip_key(default_sip_key())
+}
+
+/// Creates an empty `HubGroupList` with an explicit `SipKey`.
+pub fn HubGroupList.with_sip_key(key: std.crypto.SipKey) -> HubGroupList {
+    HubGroupList {
+        groups: std.SecureMap.with_key(key)
+        sip_key: key
+    }
+}
+
+/// Adds `connection_id` to `group_name`, creating the group if needed (idempotent).
+pub fn HubGroupList.add(mut list: HubGroupList, connection_id: str, group_name: str) {
+    match list.groups.index_of_str_opt(group_name.clone()) {
+        .Some(idx) => {
+            list.groups.with_value_mut(idx) { mut members =>
+                members.insert(connection_id.clone(), true)
+            }
+        }
+        .None => {
+            let members: std.SecureMap<str, bool> = std.SecureMap.with_key(list.sip_key)
+            members.insert(connection_id.clone(), true)
+            list.groups.insert(group_name.clone(), move members)
+        }
+    }
+}
+
+/// Removes `connection_id` from `group_name`, deleting the group when its last member leaves.
+pub fn HubGroupList.remove(mut list: HubGroupList, connection_id: str, group_name: str) {
+    let should_delete = false
+    if list.groups.index_of_str_opt(group_name.clone()) is .Some(idx) {
+        list.groups.with_value_mut(idx) { mut members =>
+            let _ = members.remove(connection_id.clone())
+            if members.is_empty() {
+                should_delete = true
+            }
+        }
+    }
+    if should_delete {
+        let _ = list.groups.remove(group_name)
+    }
+}
+
+/// Removes `connection_id` from every group it belongs to, deleting any empty groups.
+pub fn HubGroupList.remove_disconnected_connection(mut list: HubGroupList, connection_id: str) {
+    let empty_groups: Vec<str> = []
+    let gkeys = clone_str_vec(list.groups.keys_view())
+    for i in 0..gkeys.len() {
+        let gname: str = gkeys[i].clone()
+        if list.groups.index_of_str_opt(gname.clone()) is .Some(idx) {
+            let is_empty = false
+            list.groups.with_value_mut(idx) { mut members =>
+                let _ = members.remove(connection_id.clone())
+                if members.is_empty() {
+                    is_empty = true
+                }
+            }
+            if is_empty {
+                empty_groups.push(gname)
+            }
+        }
+    }
+    for i in 0..empty_groups.len() {
+        let _ = list.groups.remove(empty_groups[i].clone())
+    }
+}
+
+/// Returns all connection IDs currently in `group_name`.
+pub fn HubGroupList.members(list: HubGroupList, group_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if list.groups.get_view_str(group_name) is .Some(members) {
+        let mkeys = members.keys_view()
+        for i in 0..mkeys.len() {
+            out.push(mkeys[i].clone())
+        }
+    }
+    out
+}
+
+/// Returns whether `connection_id` is currently a member of `group_name`.
+pub fn HubGroupList.contains_member(
+    list: HubGroupList,
+    group_name: str,
+    connection_id: str,
+) -> bool {
+    match list.groups.get_view_str(group_name) {
+        .Some(members) => members.contains_str(connection_id)
+        .None => false
+    }
+}
+
+/// Returns the number of non-empty groups.
+pub fn HubGroupList.len(list: HubGroupList) -> u64 {
+    list.groups.len()
+}
+
+/// Returns `true` if no non-empty groups exist.
+pub fn HubGroupList.is_empty(list: HubGroupList) -> bool {
+    list.groups.is_empty()
+}

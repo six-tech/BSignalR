@@ -1,0 +1,185 @@
+namespace bsignalr_server
+
+/// Exact ASP.NET Core default handshake timeout (`15_000` ms).
+pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 15000
+/// Exact ASP.NET Core default server keep-alive interval (`15_000` ms).
+pub const DEFAULT_KEEP_ALIVE_INTERVAL_MS: u64 = 15000
+/// Exact ASP.NET Core default client timeout interval (`30_000` ms).
+pub const DEFAULT_CLIENT_TIMEOUT_INTERVAL_MS: u64 = 30000
+/// Exact ASP.NET Core default maximum receive message size (`32_768` bytes = 32 KiB).
+pub const DEFAULT_MAXIMUM_RECEIVE_MESSAGE_SIZE: u64 = 32768
+/// Exact ASP.NET Core default upload stream buffer capacity (`10` items).
+pub const DEFAULT_STREAM_BUFFER_CAPACITY: u64 = 10
+/// Exact ASP.NET Core default maximum parallel invocations per client (`1`).
+pub const DEFAULT_MAXIMUM_PARALLEL_INVOCATIONS_PER_CLIENT: u64 = 1
+/// Exact ASP.NET Core default stateful reconnect buffer size (`100_000` bytes).
+pub const DEFAULT_STATEFUL_RECONNECT_BUFFER_SIZE: u64 = 100000
+
+/// Global or per-hub server options matching ASP.NET Core's `HubOptions` and `HubOptions<THub>`.
+@derive(Eq, Show)
+pub struct HubOptions {
+    /// Time allowed for the initial client handshake (`.Some(15_000)` by default).
+    pub handshake_timeout_ms: Option<u64> = .Some(DEFAULT_HANDSHAKE_TIMEOUT_MS)
+    /// Interval at which the server sends keep-alive pings (`.Some(15_000)` by default).
+    pub keep_alive_interval_ms: Option<u64> = .Some(DEFAULT_KEEP_ALIVE_INTERVAL_MS)
+    /// Elapsed time without client messages before disconnecting (`.Some(30_000)` by default).
+    pub client_timeout_interval_ms: Option<u64> = .Some(DEFAULT_CLIENT_TIMEOUT_INTERVAL_MS)
+    /// Maximum incoming hub message size in bytes (`.Some(32_768)` by default; `.None` = unlimited).
+    pub maximum_receive_message_size: Option<u64> = .Some(DEFAULT_MAXIMUM_RECEIVE_MESSAGE_SIZE)
+    /// Whether detailed internal errors are sent to clients (`.Some(false)` by default).
+    pub enable_detailed_errors: Option<bool> = .Some(false)
+    /// Maximum buffered items per client-to-server upload stream (`.Some(10)` by default).
+    pub stream_buffer_capacity: Option<u64> = .Some(DEFAULT_STREAM_BUFFER_CAPACITY)
+    /// Maximum concurrent hub method invocations allowed per client (`1` by default).
+    pub maximum_parallel_invocations_per_client: u64 = DEFAULT_MAXIMUM_PARALLEL_INVOCATIONS_PER_CLIENT
+    /// Maximum unacknowledged bytes buffered for stateful reconnect (`100_000` by default).
+    pub stateful_reconnect_buffer_size: u64 = DEFAULT_STATEFUL_RECONNECT_BUFFER_SIZE
+    /// Allowed hub protocol names (`.None` = all default registered protocols).
+    pub supported_protocols: Option<Vec<str>> = .None
+    /// Disables implicit DI parameter resolution without explicit markers (`false` by default).
+    pub disable_implicit_from_services_parameters: bool = false
+}
+
+/// Creates `HubOptions` with exact ASP.NET Core defaults.
+pub fn HubOptions.new() -> HubOptions {
+    HubOptions {}
+}
+
+/// Clones `HubOptions`.
+pub fn HubOptions.duplicate(o: HubOptions) -> HubOptions {
+    let sp: Option<Vec<str>> = match o.supported_protocols {
+        .Some(xs) => .Some(clone_str_vec(xs.view_of()))
+        .None => .None
+    }
+    HubOptions {
+        handshake_timeout_ms: o.handshake_timeout_ms
+        keep_alive_interval_ms: o.keep_alive_interval_ms
+        client_timeout_interval_ms: o.client_timeout_interval_ms
+        maximum_receive_message_size: o.maximum_receive_message_size
+        enable_detailed_errors: o.enable_detailed_errors
+        stream_buffer_capacity: o.stream_buffer_capacity
+        maximum_parallel_invocations_per_client: o.maximum_parallel_invocations_per_client
+        stateful_reconnect_buffer_size: o.stateful_reconnect_buffer_size
+        supported_protocols: sp
+        disable_implicit_from_services_parameters: o.disable_implicit_from_services_parameters
+    }
+}
+
+/// Sets `maximum_parallel_invocations_per_client`, failing with `ServerError.ArgumentOutOfRange`
+/// if `value < 1` (matching `AddSignalRTests.ThrowsIfSetInvalidValueForMaxInvokes`).
+pub fn HubOptions.set_maximum_parallel_invocations_per_client(
+    mut options: HubOptions,
+    value: u64,
+) fails { ServerError } {
+    if value < 1 {
+        fail .ArgumentOutOfRange {
+            param: "maximum_parallel_invocations_per_client"
+            message: "MaximumParallelInvocationsPerClient must be at least 1."
+        }
+    }
+    options.maximum_parallel_invocations_per_client = value
+}
+
+/// Returns whether detailed errors are enabled (`false` when unset).
+pub fn HubOptions.detailed_errors_enabled(options: HubOptions) -> bool {
+    options.enable_detailed_errors ?? false
+}
+
+/// Converts these hub options into resolved `HubConnectionContextOptions`.
+pub fn HubOptions.to_connection_options(options: HubOptions) -> HubConnectionContextOptions {
+    let max_par: u64 = if options.maximum_parallel_invocations_per_client < 1 {
+        1
+    } else {
+        options.maximum_parallel_invocations_per_client
+    }
+    HubConnectionContextOptions {
+        keep_alive_interval_ms: options.keep_alive_interval_ms ?? DEFAULT_KEEP_ALIVE_INTERVAL_MS
+        client_timeout_interval_ms: options.client_timeout_interval_ms ?? DEFAULT_CLIENT_TIMEOUT_INTERVAL_MS
+        stream_buffer_capacity: options.stream_buffer_capacity ?? DEFAULT_STREAM_BUFFER_CAPACITY
+        maximum_receive_message_size: options.maximum_receive_message_size
+        maximum_parallel_invocations: max_par
+    }
+}
+
+/// Resolved per-connection options matching ASP.NET Core's `HubConnectionContextOptions`.
+@derive(Copy, Eq, Show)
+pub struct HubConnectionContextOptions {
+    /// Keep-alive ping interval in milliseconds.
+    pub keep_alive_interval_ms: u64
+    /// Client inactivity timeout in milliseconds.
+    pub client_timeout_interval_ms: u64
+    /// Upload stream item buffer capacity.
+    pub stream_buffer_capacity: u64
+    /// Maximum incoming message size in bytes (`.None` = unlimited).
+    pub maximum_receive_message_size: Option<u64>
+    /// Maximum parallel hub invocations for this connection.
+    pub maximum_parallel_invocations: u64
+}
+
+/// Creates default `HubConnectionContextOptions`.
+pub fn HubConnectionContextOptions.default() -> HubConnectionContextOptions {
+    HubOptions.new().to_connection_options()
+}
+
+/// Server-level SignalR builder matching ASP.NET Core's `AddSignalR` / `AddHubOptions<THub>`.
+pub struct SignalRServerBuilder {
+    priv global_options: HubOptions
+    priv hub_options: std.SecureMap<str, HubOptions>
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates a new `SignalRServerBuilder` with default options and a deterministic fallback `SipKey`.
+/// Host layers should prefer `SignalRServerBuilder.with_sip_key(std.crypto.SipKey.random())`.
+pub fn SignalRServerBuilder.new() -> SignalRServerBuilder {
+    SignalRServerBuilder.with_sip_key(default_sip_key())
+}
+
+/// Creates a new `SignalRServerBuilder` using an explicit `SipKey` for untrusted hub names.
+pub fn SignalRServerBuilder.with_sip_key(key: std.crypto.SipKey) -> SignalRServerBuilder {
+    SignalRServerBuilder {
+        global_options: HubOptions.new()
+        hub_options: std.SecureMap.with_key(key)
+        sip_key: key
+    }
+}
+
+/// Returns the `SipKey` configured on this builder.
+pub fn SignalRServerBuilder.sip_key(b: SignalRServerBuilder) -> std.crypto.SipKey {
+    b.sip_key
+}
+
+/// Configures global `HubOptions` using an inline closure.
+pub fn SignalRServerBuilder.configure_global_options(
+    mut b: SignalRServerBuilder,
+    configure: (mut HubOptions) -> () from { configure },
+) {
+    configure(mut b.global_options)
+}
+
+/// Configures per-hub `HubOptions`, inheriting defaults from global options without mutating global
+/// options.
+pub fn SignalRServerBuilder.add_hub_options(
+    mut b: SignalRServerBuilder,
+    hub_name: str,
+    configure: (mut HubOptions) -> () from { configure },
+) {
+    let existing: HubOptions = match b.hub_options.get_cloned_str(hub_name.clone()) {
+        .Some(o) => o
+        .None => b.global_options.duplicate()
+    }
+    configure(mut existing)
+    b.hub_options.insert(hub_name.clone(), move existing)
+}
+
+/// Returns a copy of the resolved global `HubOptions`.
+pub fn SignalRServerBuilder.global_options(b: SignalRServerBuilder) -> HubOptions {
+    b.global_options.duplicate()
+}
+
+/// Returns the resolved `HubOptions` for `hub_name` (falling back to global options).
+pub fn SignalRServerBuilder.options_for_hub(b: SignalRServerBuilder, hub_name: str) -> HubOptions {
+    match b.hub_options.get_cloned_str(hub_name) {
+        .Some(o) => o
+        .None => b.global_options.duplicate()
+    }
+}

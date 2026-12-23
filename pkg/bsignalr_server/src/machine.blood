@@ -1,0 +1,1111 @@
+namespace bsignalr_server
+
+/// Pure closed lifecycle phase of a SignalR server connection (never coupled booleans).
+@derive(Copy, Eq, Hash, Show)
+pub enum ConnectionPhase {
+    /// Initial transport open; awaiting the client's JSON + `0x1E` handshake request.
+    AwaitingHandshake
+    /// Handshake succeeded; actively processing hub frames.
+    Active
+    /// Transport detached while stateful reconnect window is open.
+    Reconnecting
+    /// Close handshake or protocol error initiated; draining final close frame.
+    Closing
+    /// Terminal closed state; all further frames/ticks are ignored.
+    Closed
+}
+
+/// One key-value entry persisted in a serializable `ConnectionSnapshot`.
+@derive(Eq, Show)
+pub struct SnapshotItem {
+    pub key: str
+    pub value_json: str
+}
+
+/// One `(claim_type, claim_value)` pair persisted in a serializable `ConnectionSnapshot`.
+@derive(Eq, Show)
+pub struct SnapshotClaim {
+    pub claim_type: str
+    pub value: str
+}
+
+/// Serializable pure Sans-I/O protocol state snapshot.
+@derive(Eq, Show)
+pub struct ConnectionSnapshot {
+    /// Serialization schema version for forward-compatible recovery.
+    pub schema_version: u8 = 1
+    /// Unique SignalR connection identifier.
+    pub connection_id: str
+    /// Closed connection phase.
+    pub phase: ConnectionPhase = .AwaitingHandshake
+    /// Negotiated hub protocol once the handshake succeeds.
+    pub protocol: Option<bsignalr_protocol.HubProtocolKind> = .None
+    /// Negotiated hub protocol version (`1` or `2`).
+    pub protocol_version: u8 = 0
+    /// Resolved user identifier (`UserIdProvider`).
+    pub user_id: Option<str> = .None
+    /// Flattened `(claim_type, claim_value)` pairs associated with the connection user.
+    pub claims: Vec<SnapshotClaim> = []
+    /// Per-connection JSON key-value items (`HubCallerContext.items`).
+    pub items: Vec<SnapshotItem> = []
+    /// Epoch timestamp in milliseconds when the connection was established.
+    pub connected_at_ms: i64 = 0
+    /// Epoch timestamp in milliseconds of the last received client activity.
+    pub last_activity_ms: i64 = 0
+}
+
+/// Current schema version for serialized snapshots.
+pub const SNAPSHOT_SCHEMA_VERSION: u8 = 1
+
+/// Creates a fresh pre-handshake snapshot for `connection_id`.
+pub fn ConnectionSnapshot.new(connection_id: str, connected_at_ms: i64) -> ConnectionSnapshot {
+    ConnectionSnapshot {
+        schema_version: SNAPSHOT_SCHEMA_VERSION
+        connection_id: connection_id.clone()
+        phase: .AwaitingHandshake
+        protocol: .None
+        protocol_version: 0
+        user_id: .None
+        claims: []
+        items: []
+        connected_at_ms
+        last_activity_ms: connected_at_ms
+    }
+}
+
+/// Returns whether the initial SignalR handshake has completed on this snapshot.
+pub fn ConnectionSnapshot.handshake_completed(snap: ConnectionSnapshot) -> bool {
+    match snap.phase {
+        .AwaitingHandshake => false
+        .Active | .Reconnecting | .Closing | .Closed => snap.protocol.is_some()
+    }
+}
+
+/// Clones a `ConnectionSnapshot`.
+pub fn ConnectionSnapshot.duplicate(snap: ConnectionSnapshot) -> ConnectionSnapshot {
+    let claims: Vec<SnapshotClaim> = Vec.with_capacity(snap.claims.len())
+    for i in 0..snap.claims.len() {
+        claims.push(SnapshotClaim {
+            claim_type: snap.claims[i].claim_type.clone()
+            value: snap.claims[i].value.clone()
+        })
+    }
+    let items: Vec<SnapshotItem> = Vec.with_capacity(snap.items.len())
+    for i in 0..snap.items.len() {
+        items.push(SnapshotItem {
+            key: snap.items[i].key.clone()
+            value_json: snap.items[i].value_json.clone()
+        })
+    }
+    ConnectionSnapshot {
+        schema_version: snap.schema_version
+        connection_id: snap.connection_id.clone()
+        phase: snap.phase
+        protocol: snap.protocol
+        protocol_version: snap.protocol_version
+        user_id: match snap.user_id { .Some(s) => .Some(s.clone()), .None => .None }
+        claims: move claims
+        items: move items
+        connected_at_ms: snap.connected_at_ms
+        last_activity_ms: snap.last_activity_ms
+    }
+}
+
+/// Encodes a `ConnectionSnapshot` to deterministic JSON text for hibernation/persistence.
+pub fn ConnectionSnapshot.to_json(snap: ConnectionSnapshot) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_u64("schemaVersion", snap.schema_version.to_u64())
+    w.field_str("connectionId", snap.connection_id)
+    let phase_str: str = match snap.phase {
+        .AwaitingHandshake => "AwaitingHandshake"
+        .Active => "Active"
+        .Reconnecting => "Reconnecting"
+        .Closing => "Closing"
+        .Closed => "Closed"
+    }
+    w.field_str("phase", phase_str)
+    match snap.protocol {
+        .Some(k) => w.field_str("protocol", bsignalr_protocol.protocol_name(k))
+        .None => w.field_null("protocol")
+    }
+    w.field_u64("protocolVersion", snap.protocol_version.to_u64())
+    match snap.user_id {
+        .Some(uid) => w.field_str("userId", uid)
+        .None => w.field_null("userId")
+    }
+    w.key("claims")
+    w.begin_array()
+    for i in 0..snap.claims.len() {
+        w.begin_object()
+        w.field_str("type", snap.claims[i].claim_type)
+        w.field_str("value", snap.claims[i].value)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("items")
+    w.begin_array()
+    for i in 0..snap.items.len() {
+        w.begin_object()
+        w.field_str("key", snap.items[i].key)
+        w.field_str("valueJson", snap.items[i].value_json)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_i64("connectedAtMs", snap.connected_at_ms)
+    w.field_i64("lastActivityMs", snap.last_activity_ms)
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes a `ConnectionSnapshot` from JSON text emitted by `ConnectionSnapshot.to_json`.
+pub fn ConnectionSnapshot.from_json(json_text: str) -> ConnectionSnapshot fails { ServerError } {
+    let bytes = std.bytes.of_str(json_text)
+    let outer = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        outer.next_doc()?
+    } catch {
+        e => fail .Internal { message: "invalid snapshot JSON: ${e.format()}" }
+    }
+    let .Some(doc) = doc_opt else {
+        fail .Internal { message: "empty snapshot JSON" }
+    }
+    let snap = ConnectionSnapshot.new("", 0)
+    let cur = doc
+    while true {
+        let next = try {
+            cur.next_field()?
+        } catch {
+            e => fail .Internal { message: "invalid snapshot field: ${e.format()}" }
+        }
+        let .Some(f) = next else { break }
+        let key = try { std.json.key_str(f.key_raw)? } catch { e => fail .Internal { message: e.format() } }
+        let vk = try { f.value.kind()? } catch { e => fail .Internal { message: e.format() } }
+        if key == "schemaVersion" && vk == .Number {
+            snap.schema_version = (try { f.value.as_u64()? } catch { std.json.Bad { .. } => fail .Internal { message: "invalid schemaVersion in snapshot" } }).to_u8()
+        } else if key == "connectionId" && vk == .Str {
+            snap.connection_id = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail .Internal { message: "invalid connectionId in snapshot" } }
+        } else if key == "phase" && vk == .Str {
+            let p = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail .Internal { message: "invalid phase in snapshot" } }
+            snap.phase = match p {
+                "Active" => .Active
+                "Reconnecting" => .Reconnecting
+                "Closing" => .Closing
+                "Closed" => .Closed
+                _ => .AwaitingHandshake
+            }
+        } else if key == "protocol" && vk == .Str {
+            let pn = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail .Internal { message: "invalid protocol in snapshot" } }
+            snap.protocol = bsignalr_protocol.hub_protocol_from_name(pn)
+        } else if key == "protocolVersion" && vk == .Number {
+            snap.protocol_version = (try { f.value.as_u64()? } catch { std.json.Bad { .. } => fail .Internal { message: "invalid protocolVersion in snapshot" } }).to_u8()
+        } else if key == "userId" && vk == .Str {
+            let uid = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail .Internal { message: "invalid userId in snapshot" } }
+            snap.user_id = .Some(uid)
+        } else if key == "connectedAtMs" && vk == .Number {
+            snap.connected_at_ms = try { f.value.as_i64()? } catch { std.json.Bad { .. } => fail .Internal { message: "invalid connectedAtMs in snapshot" } }
+        } else if key == "lastActivityMs" && vk == .Number {
+            snap.last_activity_ms = try { f.value.as_i64()? } catch { std.json.Bad { .. } => fail .Internal { message: "invalid lastActivityMs in snapshot" } }
+        } else if key == "claims" && vk == .Array {
+            let ac = f.value
+            while true {
+                let elem_opt = try { ac.next_elem()? } catch { e => fail .Internal { message: e.format() } }
+                let .Some(elem) = elem_opt else { break }
+                let ec = elem
+                let ct: str = ""
+                let cv: str = ""
+                while true {
+                    let ef_opt = try { ec.next_field()? } catch { e => fail .Internal { message: e.format() } }
+                    let .Some(ef) = ef_opt else { break }
+                    let ek = try { std.json.key_str(ef.key_raw)? } catch { e => fail .Internal { message: e.format() } }
+                    if ek == "type" {
+                        ct = try { ef.value.as_str()? } catch { std.json.Bad { .. } => fail .Internal { message: "invalid claim type in snapshot" } }
+                    } else if ek == "value" {
+                        cv = try { ef.value.as_str()? } catch { std.json.Bad { .. } => fail .Internal { message: "invalid claim value in snapshot" } }
+                    }
+                }
+                snap.claims.push(SnapshotClaim { claim_type: ct, value: cv })
+            }
+        } else if key == "items" && vk == .Array {
+            let ac = f.value
+            while true {
+                let elem_opt = try { ac.next_elem()? } catch { e => fail .Internal { message: e.format() } }
+                let .Some(elem) = elem_opt else { break }
+                let ec = elem
+                let ik: str = ""
+                let iv: str = ""
+                while true {
+                    let ef_opt = try { ec.next_field()? } catch { e => fail .Internal { message: e.format() } }
+                    let .Some(ef) = ef_opt else { break }
+                    let ek = try { std.json.key_str(ef.key_raw)? } catch { e => fail .Internal { message: e.format() } }
+                    if ek == "key" {
+                        ik = try { ef.value.as_str()? } catch { std.json.Bad { .. } => fail .Internal { message: "invalid item key in snapshot" } }
+                    } else if ek == "valueJson" {
+                        iv = try { ef.value.as_str()? } catch { std.json.Bad { .. } => fail .Internal { message: "invalid item valueJson in snapshot" } }
+                    }
+                }
+                snap.items.push(SnapshotItem { key: ik, value_json: iv })
+            }
+        }
+    }
+    snap
+}
+
+/// Raw transport frame exchanged between a runtime transport adapter and the server core.
+@derive(Eq, Show)
+pub enum RawFrame {
+    /// UTF-8 text frame (JSON protocol, SSE, or text WebSocket).
+    Text { text: str }
+    /// Binary frame (MessagePack protocol or binary WebSocket / Long Polling).
+    Binary { bytes: Vec<u8> }
+}
+
+/// Wraps UTF-8 text as a `RawFrame.Text`.
+pub fn RawFrame.text(text: str) -> RawFrame {
+    .Text { text: text.clone() }
+}
+
+/// Wraps raw bytes as a `RawFrame.Binary`.
+pub fn RawFrame.binary(bytes: [u8]) -> RawFrame {
+    .Binary { bytes: copy_bytes(bytes) }
+}
+
+/// Clones a `RawFrame`.
+pub fn RawFrame.duplicate(f: RawFrame) -> RawFrame {
+    match f {
+        .Text { text } => .Text { text: text.clone() }
+        .Binary { bytes } => .Binary { bytes: copy_bytes(bytes.view_of()) }
+    }
+}
+
+/// Returns the byte length of this frame.
+pub fn RawFrame.len(f: RawFrame) -> u64 {
+    match f {
+        .Text { text } => text.len()
+        .Binary { bytes } => bytes.len()
+    }
+}
+
+/// Copies this frame's raw wire bytes into an owned `Vec<u8>`.
+pub fn RawFrame.to_bytes(f: RawFrame) -> Vec<u8> {
+    match f {
+        .Text { text } => std.bytes.of_str(text)
+        .Binary { bytes } => copy_bytes(bytes.view_of())
+    }
+}
+
+/// Views this frame's payload as UTF-8 text (or fails if binary non-UTF-8).
+pub fn RawFrame.as_text(f: RawFrame) -> str fails { ServerError } {
+    match f {
+        .Text { text } => text.clone()
+        .Binary { bytes } => {
+            try {
+                std.text.from_utf8_slice(bytes.view_of())?
+            } catch {
+                std.Malformed { .. } => fail .Internal { message: "binary frame is not valid UTF-8" }
+            }
+        }
+    }
+}
+
+/// Converts a `bsignalr_protocol.SerializedFrame` into a `RawFrame`.
+pub fn serialized_to_raw_frame(frame: bsignalr_protocol.SerializedFrame) -> RawFrame {
+    match frame {
+        .Text { bytes } => {
+            let text_opt: Option<str> = try {
+                let s = std.text.from_utf8_slice(bytes.view_of())?
+                Option.Some(s)
+            } catch {
+                std.Malformed { .. } => Option.None
+            }
+            match text_opt {
+                .Some(text) => .Text { text }
+                .None => .Binary { bytes: copy_bytes(bytes.view_of()) }
+            }
+        }
+        .Binary { bytes } => .Binary { bytes: copy_bytes(bytes.view_of()) }
+    }
+}
+
+/// Converts raw bytes and a `TransferFormat` into a `RawFrame`.
+pub fn bytes_to_raw_frame(
+    bytes: [u8],
+    transfer_format: bsignalr_protocol.TransferFormat,
+) -> RawFrame fails { ServerError } {
+    match transfer_format {
+        .Text => {
+            let text = try {
+                std.text.from_utf8_slice(bytes)?
+            } catch {
+                std.Malformed { .. } => fail .Internal { message: "protocol emitted non-UTF-8 text" }
+            }
+            .Text { text }
+        }
+        .Binary => .Binary { bytes: copy_bytes(bytes) }
+    }
+}
+
+/// Deterministic output actions emitted by `ConnectionMachine` / `step_connection`.
+pub enum ServerAction {
+    /// Send a raw protocol frame to the client transport.
+    SendFrame { frame: RawFrame }
+    /// Persist the updated `ConnectionSnapshot`.
+    PersistSnapshot
+    /// Invoke a unary or client-streaming hub method.
+    InvokeHub {
+        invocation_id: Option<str>
+        target: str
+        arguments: Vec<bsignalr_protocol.Payload>
+        headers: Map<str, str>
+        stream_ids: Vec<str>
+    }
+    /// Start a server-to-client streaming hub method (`StreamInvocation`, type `4`).
+    StartServerStream {
+        invocation_id: str
+        target: str
+        arguments: Vec<bsignalr_protocol.Payload>
+        headers: Map<str, str>
+        stream_ids: Vec<str>
+    }
+    /// Push a client-to-server stream item (`StreamItem`, type `2`).
+    PushClientStreamItem {
+        stream_id: str
+        item: bsignalr_protocol.Payload
+    }
+    /// Complete a client-to-server upload stream (`Completion`, type `3`).
+    CompleteClientStream {
+        stream_id: str
+        error: Option<str>
+    }
+    /// Cancel an active server-to-client stream (`CancelInvocation`, type `5`).
+    CancelInvocation {
+        invocation_id: str
+    }
+    /// Resolve an outstanding server-to-client `Invoke` call (`Completion`, type `3`).
+    ResolveClientResult {
+        invocation_id: str
+        outcome: bsignalr_protocol.CompletionOutcome
+    }
+    /// Client acknowledged stateful messages up to `sequence_id` (`Ack`, type `8`).
+    AckReceived {
+        sequence_id: u64
+    }
+    /// Client sent a stateful reconnect sequence reset (`Sequence`, type `9`).
+    SequenceReceived {
+        sequence_id: u64
+    }
+    /// Close the connection with an optional error, reconnect hint, and optional close frame.
+    CloseConnection {
+        error: Option<str>
+        allow_reconnect: bool
+        send_close_frame: Option<RawFrame>
+    }
+}
+
+priv fn handshake_response_raw_frame(error: Option<str>) -> RawFrame {
+    serialized_to_raw_frame(bsignalr_protocol.encode_handshake_response(error))
+}
+
+priv fn encode_close_raw_frame(
+    protocol: bsignalr_protocol.HubProtocolKind,
+    error: Option<str>,
+    allow_reconnect: bool,
+) -> Option<RawFrame> {
+    let err_owned: Option<str> = match error { .Some(s) => .Some(s.clone()), .None => .None }
+    match protocol {
+        .Json => {
+            let res: Result<Vec<u8>, bsignalr_protocol.ProtocolError> = try {
+                let bytes = bsignalr_protocol.encode_json_hub_message(.Close {
+                    error: err_owned
+                    allow_reconnect: .Some(allow_reconnect)
+                })?
+                Result.Ok(move bytes)
+            } catch {
+                e => Result.Err(e)
+            }
+            match res {
+                .Ok(bytes) => {
+                    let t_opt: Option<str> = try {
+                        let s = std.text.from_utf8_slice(bytes.view_of())?
+                        Option.Some(s)
+                    } catch {
+                        std.Malformed { .. } => Option.None
+                    }
+                    match t_opt {
+                        .Some(t) => .Some(.Text { text: t })
+                        .None => .Some(.Binary { bytes: move bytes })
+                    }
+                }
+                .Err(_) => .None
+            }
+        }
+        .MessagePack => {
+            let res: Result<Vec<u8>, bsignalr_protocol.ProtocolError> = try {
+                let bytes = bsignalr_msgpack.encode_close_frame(err_owned, allow_reconnect)?
+                Result.Ok(move bytes)
+            } catch {
+                e => Result.Err(e)
+            }
+            match res {
+                .Ok(bytes) => .Some(.Binary { bytes: move bytes })
+                .Err(_) => .None
+            }
+        }
+    }
+}
+
+priv fn encode_ping_raw_frame(protocol: bsignalr_protocol.HubProtocolKind) -> RawFrame {
+    serialized_to_raw_frame(bsignalr_protocol.ping_frame(protocol))
+}
+
+priv fn clone_payload_vec(xs: [bsignalr_protocol.Payload]) -> Vec<bsignalr_protocol.Payload> {
+    let out: Vec<bsignalr_protocol.Payload> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i].duplicate())
+    }
+    out
+}
+
+priv fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    if b < 0 && a > std.i64.MAX + b {
+        std.i64.MAX
+    } else if b > 0 && a < std.i64.MIN + b {
+        std.i64.MIN
+    } else {
+        a - b
+    }
+}
+
+priv fn u64_to_i64_sat(v: u64) -> i64 {
+    if v > std.i64.MAX.to_u64() { std.i64.MAX } else { v.to_i64() }
+}
+
+/// Pure Sans-I/O protocol state machine for a single SignalR connection.
+/// Uses `ConnectionPhase` as a closed enum and `std.SecureMap` keyed by `SipKey` for active
+/// upload stream tracking.
+pub struct ConnectionMachine {
+    priv snapshot: ConnectionSnapshot
+    priv options: HubOptions
+    priv receive_buffer: Vec<u8>
+    priv last_sent_ms: i64
+    priv active_upload_streams: std.SecureMap<str, bool>
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates a new `ConnectionMachine` using a deterministic fallback `SipKey`.
+/// Host adapters serving untrusted clients should use `ConnectionMachine.with_sip_key`.
+pub fn ConnectionMachine.new(snapshot: ConnectionSnapshot, options: HubOptions) -> ConnectionMachine {
+    ConnectionMachine.with_sip_key(snapshot, options, default_sip_key())
+}
+
+/// Creates a new `ConnectionMachine` with an explicit `SipKey` for untrusted stream IDs.
+pub fn ConnectionMachine.with_sip_key(
+    snapshot: ConnectionSnapshot,
+    options: HubOptions,
+    sip_key: std.crypto.SipKey,
+) -> ConnectionMachine {
+    let last_sent_ms: i64 = snapshot.connected_at_ms
+    ConnectionMachine {
+        snapshot: snapshot.duplicate()
+        options: options.duplicate()
+        receive_buffer: []
+        last_sent_ms
+        active_upload_streams: std.SecureMap.with_key(sip_key)
+        sip_key
+    }
+}
+
+/// Returns the closed `ConnectionPhase` of this connection machine.
+pub fn ConnectionMachine.phase(m: ConnectionMachine) -> ConnectionPhase {
+    m.snapshot.phase
+}
+
+/// Returns a copy of the connection snapshot.
+pub fn ConnectionMachine.snapshot(m: ConnectionMachine) -> ConnectionSnapshot {
+    m.snapshot.duplicate()
+}
+
+/// Replaces the snapshot on this connection machine (e.g. after updating claims/items).
+pub fn ConnectionMachine.set_snapshot(mut m: ConnectionMachine, snap: ConnectionSnapshot) {
+    m.snapshot = snap.duplicate()
+}
+
+/// Returns a copy of the hub options governing this connection machine.
+pub fn ConnectionMachine.options(m: ConnectionMachine) -> HubOptions {
+    m.options.duplicate()
+}
+
+/// Returns a borrowed slice of buffered unparsed trailing bytes.
+pub fn ConnectionMachine.buffered_bytes(m: ConnectionMachine) -> [u8] {
+    m.receive_buffer.view_of()
+}
+
+/// Transitions an active connection into `ConnectionPhase.Reconnecting`.
+pub fn ConnectionMachine.begin_reconnect(mut m: ConnectionMachine) -> bool {
+    if m.snapshot.phase == .Active {
+        m.snapshot.phase = .Reconnecting
+        return true
+    }
+    false
+}
+
+/// Resumes a `Reconnecting` connection back into `ConnectionPhase.Active`.
+pub fn ConnectionMachine.resume_connection(mut m: ConnectionMachine, now_ms: i64) -> bool {
+    if m.snapshot.phase == .Reconnecting {
+        m.snapshot.phase = .Active
+        m.snapshot.last_activity_ms = now_ms
+        return true
+    }
+    false
+}
+
+priv fn ConnectionMachine.close_with_protocol_error(
+    mut m: ConnectionMachine,
+    protocol: bsignalr_protocol.HubProtocolKind,
+    message: str,
+    mut actions: Vec<ServerAction>,
+) {
+    m.snapshot.phase = .Closed
+    m.receive_buffer = []
+    let close_frame = encode_close_raw_frame(protocol, .Some(message.clone()), false)
+    actions.push(.CloseConnection {
+        error: .Some(message.clone())
+        allow_reconnect: false
+        send_close_frame: close_frame
+    })
+}
+
+priv fn ConnectionMachine.translate_inbound(
+    mut m: ConnectionMachine,
+    protocol: bsignalr_protocol.HubProtocolKind,
+    message: bsignalr_protocol.InboundMessage,
+    mut actions: Vec<ServerAction>,
+) {
+    match message {
+        .Other { .. } => {}
+        .Message { message: hub_msg } => {
+            match hub_msg {
+                .Invocation { headers, invocation_id, target, arguments, stream_ids } => {
+                    let sids = clone_str_vec(stream_ids.view_of())
+                    for i in 0..sids.len() {
+                        m.active_upload_streams.insert(sids[i].clone(), true)
+                    }
+                    actions.push(.InvokeHub {
+                        invocation_id: invocation_id.clone()
+                        target: target.clone()
+                        arguments: clone_payload_vec(arguments.view_of())
+                        headers: clone_str_map(headers)
+                        stream_ids: move sids
+                    })
+                }
+                .StreamInvocation { headers, invocation_id, target, arguments, stream_ids } => {
+                    let sids = clone_str_vec(stream_ids.view_of())
+                    for i in 0..sids.len() {
+                        m.active_upload_streams.insert(sids[i].clone(), true)
+                    }
+                    actions.push(.StartServerStream {
+                        invocation_id: invocation_id.clone()
+                        target: target.clone()
+                        arguments: clone_payload_vec(arguments.view_of())
+                        headers: clone_str_map(headers)
+                        stream_ids: move sids
+                    })
+                }
+                .StreamItem { headers, invocation_id, item } => {
+                    let _ = headers
+                    actions.push(.PushClientStreamItem {
+                        stream_id: invocation_id.clone()
+                        item: item.duplicate()
+                    })
+                }
+                .Completion { headers, invocation_id, outcome } => {
+                    let _ = headers
+                    if m.active_upload_streams.remove(invocation_id.clone()).is_some() {
+                        let err_opt: Option<str> = match outcome {
+                            .Error { message: err_text } => .Some(err_text.clone())
+                            .Void | .Value { .. } => .None
+                        }
+                        actions.push(.CompleteClientStream {
+                            stream_id: invocation_id.clone()
+                            error: err_opt
+                        })
+                    } else {
+                        actions.push(.ResolveClientResult {
+                            invocation_id: invocation_id.clone()
+                            outcome: outcome.duplicate()
+                        })
+                    }
+                }
+                .CancelInvocation { headers, invocation_id } => {
+                    let _ = headers
+                    actions.push(.CancelInvocation { invocation_id: invocation_id.clone() })
+                }
+                .Ping => {}
+                .Close { error, allow_reconnect } => {
+                    m.snapshot.phase = .Closed
+                    m.receive_buffer = []
+                    let close_frame = encode_close_raw_frame(protocol, .None, false)
+                    actions.push(.CloseConnection {
+                        error: error.clone()
+                        allow_reconnect: allow_reconnect ?? false
+                        send_close_frame: close_frame
+                    })
+                }
+                .Ack { sequence_id } => {
+                    if sequence_id < 0 {
+                        m.close_with_protocol_error(
+                            protocol,
+                            "Ack sequence ID must be non-negative.",
+                            mut actions,
+                        )
+                    } else {
+                        actions.push(.AckReceived { sequence_id: sequence_id.to_u64() })
+                    }
+                }
+                .Sequence { sequence_id } => {
+                    if sequence_id <= 0 {
+                        m.close_with_protocol_error(
+                            protocol,
+                            "Sequence ID must be greater than zero.",
+                            mut actions,
+                        )
+                    } else {
+                        actions.push(.SequenceReceived { sequence_id: sequence_id.to_u64() })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ConnectionMachine.drain_json_records(
+    mut m: ConnectionMachine,
+    mut actions: Vec<ServerAction>,
+) {
+    let limit = m.options.maximum_receive_message_size
+    while m.snapshot.phase == .Active {
+        let sep_opt = bsignalr_protocol.slice_find_byte(
+            m.receive_buffer.view_of(),
+            0,
+            bsignalr_protocol.RECORD_SEPARATOR_BYTE,
+        )
+        let .Some(pos) = sep_opt else {
+            if limit is .Some(max_size) {
+                if m.receive_buffer.len() > max_size {
+                    m.close_with_protocol_error(
+                        .Json,
+                        "The maximum message size of ${max_size}B was exceeded.",
+                        mut actions,
+                    )
+                }
+            }
+            break
+        }
+        if limit is .Some(max_size) {
+            if pos > max_size {
+                m.close_with_protocol_error(
+                    .Json,
+                    "The maximum message size of ${max_size}B was exceeded.",
+                    mut actions,
+                )
+                break
+            }
+        }
+        let record_bytes = bsignalr_protocol.copy_range(m.receive_buffer.view_of(), 0, pos)
+        let remaining = bsignalr_protocol.copy_range(
+            m.receive_buffer.view_of(),
+            pos + 1,
+            m.receive_buffer.len(),
+        )
+        m.receive_buffer = move remaining
+        if record_bytes.is_empty() {
+            continue
+        }
+        let text_opt: Option<str> = try {
+            let s = std.text.from_utf8_slice(record_bytes.view_of())?
+            Option.Some(s)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        let .Some(text) = text_opt else {
+            m.close_with_protocol_error(
+                .Json,
+                "Invalid UTF-8 in JSON hub message.",
+                mut actions,
+            )
+            break
+        }
+        let dec_res: Result<bsignalr_protocol.InboundMessage, bsignalr_protocol.ProtocolError> = try {
+            let msg = bsignalr_protocol.decode_json(text)?
+            Result.Ok(move msg)
+        } catch {
+            e => Result.Err(e)
+        }
+        match dec_res {
+            .Ok(msg) => m.translate_inbound(.Json, msg, mut actions)
+            .Err(err) => {
+                m.close_with_protocol_error(
+                    .Json,
+                    bsignalr_protocol.protocol_error_message(err),
+                    mut actions,
+                )
+                break
+            }
+        }
+    }
+}
+
+priv fn ConnectionMachine.drain_messagepack_records(
+    mut m: ConnectionMachine,
+    mut actions: Vec<ServerAction>,
+) {
+    let limit = m.options.maximum_receive_message_size
+    while m.snapshot.phase == .Active && !m.receive_buffer.is_empty() {
+        let var_res: Result<bsignalr_protocol.VarintDecode, bsignalr_protocol.ProtocolError> = try {
+            let vd = bsignalr_msgpack.decode_varint(m.receive_buffer.view_of())?
+            Result.Ok(vd)
+        } catch {
+            e => Result.Err(e)
+        }
+        let vd = match var_res {
+            .Ok(v) => v
+            .Err(_) => {
+                if m.receive_buffer.len() >= 5 {
+                    m.close_with_protocol_error(
+                        .MessagePack,
+                        "Messages over 2GB in size are not supported.",
+                        mut actions,
+                    )
+                }
+                break
+            }
+        }
+        let payload_len = vd.length
+        let prefix_len = vd.consumed
+        if limit is .Some(max_size) {
+            if payload_len > max_size {
+                m.close_with_protocol_error(
+                    .MessagePack,
+                    "The maximum message size of ${max_size}B was exceeded.",
+                    mut actions,
+                )
+                break
+            }
+        }
+        if payload_len > std.u64.MAX - prefix_len {
+            m.close_with_protocol_error(
+                .MessagePack,
+                "Message length overflow.",
+                mut actions,
+            )
+            break
+        }
+        let total_len = prefix_len + payload_len
+        if m.receive_buffer.len() < total_len {
+            break
+        }
+        let record_bytes = bsignalr_protocol.copy_range(m.receive_buffer.view_of(), prefix_len, total_len)
+        let remaining = bsignalr_protocol.copy_range(
+            m.receive_buffer.view_of(),
+            total_len,
+            m.receive_buffer.len(),
+        )
+        m.receive_buffer = move remaining
+        let dec_res: Result<bsignalr_protocol.InboundMessage, bsignalr_protocol.ProtocolError> = try {
+            let msg = bsignalr_msgpack.decode_messagepack(record_bytes.view_of())?
+            Result.Ok(move msg)
+        } catch {
+            e => Result.Err(e)
+        }
+        match dec_res {
+            .Ok(msg) => m.translate_inbound(.MessagePack, msg, mut actions)
+            .Err(err) => {
+                m.close_with_protocol_error(
+                    .MessagePack,
+                    bsignalr_protocol.protocol_error_message(err),
+                    mut actions,
+                )
+                break
+            }
+        }
+    }
+}
+
+priv fn ConnectionMachine.reject_handshake(
+    mut m: ConnectionMachine,
+    err_msg: str,
+    mut actions: Vec<ServerAction>,
+) {
+    actions.push(.SendFrame { frame: handshake_response_raw_frame(.Some(err_msg.clone())) })
+    actions.push(.CloseConnection {
+        error: .Some(err_msg.clone())
+        allow_reconnect: false
+        send_close_frame: .None
+    })
+    m.snapshot.phase = .Closed
+    m.receive_buffer = []
+}
+
+/// Feeds an inbound transport frame into the state machine and returns the resulting actions.
+pub fn ConnectionMachine.step_frame(
+    mut m: ConnectionMachine,
+    frame: RawFrame,
+    now_ms: i64,
+) -> Vec<ServerAction> {
+    if m.snapshot.phase == .Closed || m.snapshot.phase == .Closing {
+        return []
+    }
+    m.snapshot.last_activity_ms = now_ms
+    let frame_bytes = frame.to_bytes()
+    bsignalr_protocol.extend_vec(mut m.receive_buffer, frame_bytes.view_of())
+    let actions: Vec<ServerAction> = []
+
+    if m.snapshot.phase == .AwaitingHandshake {
+        let sep_opt = bsignalr_protocol.slice_find_byte(
+            m.receive_buffer.view_of(),
+            0,
+            bsignalr_protocol.RECORD_SEPARATOR_BYTE,
+        )
+        if m.options.maximum_receive_message_size is .Some(max_size) {
+            let handshake_len = sep_opt ?? m.receive_buffer.len()
+            if handshake_len > max_size {
+                m.reject_handshake(
+                    "The maximum message size of ${max_size}B was exceeded.",
+                    mut actions,
+                )
+                return actions
+            }
+        }
+        let hs_res: Result<Option<bsignalr_protocol.HandshakeRequestParse>, bsignalr_protocol.ProtocolError> = try {
+            let parsed = bsignalr_protocol.try_parse_handshake_request(m.receive_buffer.view_of())?
+            Result.Ok(move parsed)
+        } catch {
+            e => Result.Err(e)
+        }
+        match hs_res {
+            .Ok(.None) => return actions
+            .Err(err) => {
+                m.reject_handshake(
+                    bsignalr_protocol.protocol_error_message(err),
+                    mut actions,
+                )
+                return actions
+            }
+            .Ok(.Some(parsed)) => {
+                let req = parsed.request
+                if m.options.supported_protocols is .Some(supported) {
+                    if !str_vec_contains_ci(supported.view_of(), req.protocol.clone()) {
+                        m.reject_handshake(
+                            "The protocol '${req.protocol}' is not supported.",
+                            mut actions,
+                        )
+                        return actions
+                    }
+                }
+                let .Some(kind) = bsignalr_protocol.hub_protocol_from_name(req.protocol.clone()) else {
+                    m.reject_handshake(
+                        "The protocol '${req.protocol}' is not supported.",
+                        mut actions,
+                    )
+                    return actions
+                }
+                if !supports_protocol(kind) {
+                    m.reject_handshake(
+                        "The protocol '${req.protocol}' is not supported.",
+                        mut actions,
+                    )
+                    return actions
+                }
+                let version_u8: u8 = if req.version <= 255 { req.version.to_u8() } else { 255 }
+                if !bsignalr_protocol.hub_protocol_supports_version(kind, version_u8) {
+                    m.reject_handshake(
+                        "The server does not support version ${req.version} of the '${req.protocol}' protocol.",
+                        mut actions,
+                    )
+                    return actions
+                }
+                m.snapshot.protocol = .Some(kind)
+                m.snapshot.protocol_version = version_u8
+                m.snapshot.phase = .Active
+                m.last_sent_ms = now_ms
+                m.receive_buffer = move parsed.trailing
+                actions.push(.SendFrame { frame: handshake_response_raw_frame(.None) })
+                actions.push(.PersistSnapshot)
+            }
+        }
+    }
+
+    if m.snapshot.phase == .Active && !m.receive_buffer.is_empty() {
+        let protocol = m.snapshot.protocol ?? .Json
+        match protocol {
+            .Json => m.drain_json_records(mut actions)
+            .MessagePack => m.drain_messagepack_records(mut actions)
+        }
+    }
+    actions
+}
+
+/// Evaluates handshake timeout, keep-alive ping, and client timeout against `now_ms`.
+pub fn ConnectionMachine.step_tick(
+    mut m: ConnectionMachine,
+    now_ms: i64,
+) -> Vec<ServerAction> {
+    if m.snapshot.phase == .Closed || m.snapshot.phase == .Closing {
+        return []
+    }
+    let actions: Vec<ServerAction> = []
+    if m.snapshot.phase == .AwaitingHandshake {
+        if m.options.handshake_timeout_ms is .Some(timeout_ms) {
+            let elapsed = sat_sub_i64(now_ms, m.snapshot.connected_at_ms)
+            if elapsed >= u64_to_i64_sat(timeout_ms) {
+                m.snapshot.phase = .Closed
+                actions.push(.CloseConnection {
+                    error: .Some("Handshake was canceled.")
+                    allow_reconnect: false
+                    send_close_frame: .None
+                })
+            }
+        }
+        return actions
+    }
+    let protocol = m.snapshot.protocol ?? .Json
+    if m.options.client_timeout_interval_ms is .Some(timeout_ms) {
+        let elapsed = sat_sub_i64(now_ms, m.snapshot.last_activity_ms)
+        if elapsed >= u64_to_i64_sat(timeout_ms) {
+            m.close_with_protocol_error(
+                protocol,
+                "Client timeout elapsed without receiving a message from the client.",
+                mut actions,
+            )
+            return actions
+        }
+    }
+    if m.options.keep_alive_interval_ms is .Some(interval_ms) {
+        let since_sent = sat_sub_i64(now_ms, m.last_sent_ms)
+        if since_sent >= u64_to_i64_sat(interval_ms) {
+            m.last_sent_ms = now_ms
+            actions.push(.SendFrame { frame: encode_ping_raw_frame(protocol) })
+        }
+    }
+    actions
+}
+
+/// Handles transport EOF / disconnect, emitting close-with-error if partial bytes remain buffered.
+pub fn ConnectionMachine.step_disconnect(
+    mut m: ConnectionMachine,
+    now_ms: i64,
+) -> Vec<ServerAction> {
+    let _ = now_ms
+    if m.snapshot.phase == .Closed {
+        return []
+    }
+    let was_handshaked = m.snapshot.handshake_completed()
+    m.snapshot.phase = .Closed
+    let actions: Vec<ServerAction> = []
+    if !m.receive_buffer.is_empty() {
+        let err_msg: str = if was_handshaked {
+            "Connection closed with an error. Incomplete message."
+        } else {
+            "Connection closed with an error. Incomplete handshake."
+        }
+        let close_frame: Option<RawFrame> = if was_handshaked {
+            encode_close_raw_frame(m.snapshot.protocol ?? .Json, .Some(err_msg.clone()), false)
+        } else {
+            .None
+        }
+        m.receive_buffer = []
+        actions.push(.CloseConnection {
+            error: .Some(err_msg)
+            allow_reconnect: false
+            send_close_frame: close_frame
+        })
+    } else {
+        actions.push(.CloseConnection {
+            error: .None
+            allow_reconnect: false
+            send_close_frame: .None
+        })
+    }
+    actions
+}
+
+/// Stateless helper that advances a `ConnectionSnapshot` by one inbound `RawFrame`.
+pub fn step_connection(
+    mut snapshot: ConnectionSnapshot,
+    options: HubOptions,
+    frame: RawFrame,
+    now_ms: i64,
+) -> Vec<ServerAction> {
+    let machine = ConnectionMachine.new(snapshot.duplicate(), options.duplicate())
+    let actions = machine.step_frame(frame, now_ms)
+    snapshot = machine.snapshot()
+    actions
+}
+
+/// Runtime-agnostic outbound frame sink service seam.
+pub service FrameSink {
+    /// Sends a single protocol frame to the client.
+    fn send_frame(frame: RawFrame) fails { ServerError }
+    /// Closes the underlying transport with a WebSocket-compatible status code and reason.
+    fn close(code: u16, reason: str) fails { ServerError }
+}
+
+/// Runtime-agnostic group membership store service seam.
+pub service GroupStore {
+    /// Adds `conn_id` to `group`.
+    fn add(group: str, conn_id: str) fails { ServerError }
+    /// Removes `conn_id` from `group`.
+    fn remove(group: str, conn_id: str) fails { ServerError }
+    /// Removes `conn_id` from every group it belongs to.
+    fn remove_all_for_connection(conn_id: str) fails { ServerError }
+    /// Lists all connection IDs currently belonging to `group`.
+    fn members(group: str) -> Vec<str> fails { ServerError }
+}
+
+/// Runtime-agnostic timer scheduler service seam.
+pub service TimerScheduler {
+    /// Schedules a timer identified by `timer_id` to fire at `fire_at_ms` with opaque `payload`.
+    fn schedule(timer_id: str, fire_at_ms: i64, payload: Vec<u8>) fails { ServerError }
+    /// Cancels a previously scheduled timer if it has not fired.
+    fn cancel(timer_id: str) fails { ServerError }
+}
+
+/// Pure wall-clock service seam in epoch milliseconds (avoids `std.sys.Clock` cap in pure core).
+pub service ServerClock {
+    /// Returns the current timestamp in Unix epoch milliseconds.
+    fn now_epoch_ms() -> i64
+}
+
+/// Deterministic manually-controlled clock for unit and timeout parity tests.
+@derive(Copy, Eq, Show)
+pub struct ManualClock {
+    priv now_ms: i64
+}
+
+/// Creates a manual clock starting at `initial_ms`.
+pub fn ManualClock.new(initial_ms: i64) -> ManualClock {
+    ManualClock { now_ms: initial_ms }
+}
+
+/// Advances the clock by `delta_ms` milliseconds and returns the new timestamp.
+pub fn ManualClock.advance_ms(mut c: ManualClock, delta_ms: i64) -> i64 {
+    c.now_ms += delta_ms
+    c.now_ms
+}
+
+/// Sets the clock to an exact epoch millisecond timestamp.
+pub fn ManualClock.set_ms(mut c: ManualClock, value_ms: i64) {
+    c.now_ms = value_ms
+}
+
+/// Returns the current epoch millisecond timestamp.
+pub fn ManualClock.now_epoch_ms(c: ManualClock) -> i64 {
+    c.now_ms
+}
+
+/// Fixed `ServerClock` layer returning a constant epoch millisecond timestamp.
+pub layer ServerClock.Fixed(now_ms: i64): ServerClock {
+    fn now_epoch_ms() -> i64 {
+        now_ms
+    }
+}

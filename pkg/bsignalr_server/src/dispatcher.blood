@@ -1,0 +1,831 @@
+namespace bsignalr_server
+
+priv struct ConnectionDispatchState {
+    upload_streams: StreamTracker
+    active_server_streams: std.SecureMap<str, bool>
+    cancelled_server_streams: std.SecureMap<str, bool>
+    in_flight_invocations: u64
+}
+
+priv fn ConnectionDispatchState.new(stream_cap: u64, sip_key: std.crypto.SipKey) -> ConnectionDispatchState {
+    ConnectionDispatchState {
+        upload_streams: StreamTracker.with_sip_key(stream_cap, sip_key)
+        active_server_streams: std.SecureMap.with_key(sip_key)
+        cancelled_server_streams: std.SecureMap.with_key(sip_key)
+        in_flight_invocations: 0
+    }
+}
+
+/// Pure Sans-I/O hub dispatcher implementing full ASP.NET Core SignalR dispatch semantics:
+/// case-insensitive method lookup, onion `HubFilterHooks` pipeline, hub/method authorization,
+/// upload/server streaming, duplicate stream ID rejection, client results, activity span emission,
+/// error masking (`HubException` vs internal errors), and `DefaultHubLifetimeManager` flushing.
+pub struct DefaultHubDispatcher {
+    pub descriptor: HubDescriptor
+    pub options: HubOptions
+    pub services: ServiceProvider
+    pub lifetime_manager: DefaultHubLifetimeManager
+    priv filters: Vec<HubFilterHooks>
+    priv activities: Vec<HubActivityEvent>
+    priv connections: std.SecureMap<str, ConnectionDispatchState>
+    priv sip_key: std.crypto.SipKey
+    priv on_connected_hook: Option<fn(mut HubMethodContext) -> Result<(), ServerError>>
+    priv on_disconnected_hook: Option<fn(mut HubMethodContext, Option<ServerError>) -> Result<(), ServerError>>
+    priv on_auth_refreshed_hook: Option<fn(mut HubMethodContext) -> Result<(), ServerError>>
+}
+
+/// Creates a new `DefaultHubDispatcher` using the deterministic fallback `SipKey`.
+pub fn DefaultHubDispatcher.new(
+    move descriptor: HubDescriptor,
+    options: HubOptions,
+    services: ServiceProvider,
+) -> DefaultHubDispatcher {
+    DefaultHubDispatcher.with_sip_key(move descriptor, options, services, default_sip_key())
+}
+
+/// Creates a new `DefaultHubDispatcher` with an explicit `SipKey`.
+pub fn DefaultHubDispatcher.with_sip_key(
+    move descriptor: HubDescriptor,
+    options: HubOptions,
+    services: ServiceProvider,
+    sip_key: std.crypto.SipKey,
+) -> DefaultHubDispatcher {
+    DefaultHubDispatcher {
+        descriptor
+        options: options.duplicate()
+        services: services.duplicate()
+        lifetime_manager: DefaultHubLifetimeManager.with_sip_key(sip_key)
+        filters: []
+        activities: []
+        connections: std.SecureMap.with_key(sip_key)
+        sip_key
+        on_connected_hook: .None
+        on_disconnected_hook: .None
+        on_auth_refreshed_hook: .None
+    }
+}
+
+/// Appends a `HubFilterHooks` entry to the filter pipeline.
+pub fn DefaultHubDispatcher.add_filter(mut d: DefaultHubDispatcher, filter: HubFilterHooks) {
+    d.filters.push(filter.duplicate())
+}
+
+/// Sets optional lifecycle hooks (`OnConnectedAsync`, `OnDisconnectedAsync`,
+/// `OnAuthenticationRefreshedAsync`).
+pub fn DefaultHubDispatcher.set_lifecycle_hooks(
+    mut d: DefaultHubDispatcher,
+    on_connected: Option<fn(mut HubMethodContext) -> Result<(), ServerError>>,
+    on_disconnected: Option<fn(mut HubMethodContext, Option<ServerError>) -> Result<(), ServerError>>,
+    on_auth_refreshed: Option<fn(mut HubMethodContext) -> Result<(), ServerError>>,
+) {
+    d.on_connected_hook = on_connected
+    d.on_disconnected_hook = on_disconnected
+    d.on_auth_refreshed_hook = on_auth_refreshed
+}
+
+/// Drains recorded `HubActivityEvent` spans emitted by this dispatcher.
+pub fn DefaultHubDispatcher.drain_activities(mut d: DefaultHubDispatcher) -> Vec<HubActivityEvent> {
+    std.mem.take(mut d.activities)
+}
+
+/// Drains outbound `RawFrame`s queued for `connection_id`.
+pub fn DefaultHubDispatcher.drain_outbound(
+    mut d: DefaultHubDispatcher,
+    connection_id: str,
+) -> Vec<RawFrame> {
+    d.lifetime_manager.drain_outbound(connection_id)
+}
+
+priv fn DefaultHubDispatcher.ensure_conn_state(mut d: DefaultHubDispatcher, conn_id: str) {
+    if !d.connections.contains_str(conn_id.clone()) {
+        let cap = d.options.stream_buffer_capacity ?? DEFAULT_STREAM_BUFFER_CAPACITY
+        d.connections.insert(conn_id.clone(), ConnectionDispatchState.new(cap, d.sip_key))
+    }
+}
+
+priv fn DefaultHubDispatcher.emit_activity(
+    mut d: DefaultHubDispatcher,
+    connection: HubConnectionContext,
+    method_name: str,
+    headers: Map<str, str>,
+    error: Option<ServerError>,
+) {
+    let tags: Map<str, str> = Map.new()
+    tags.insert("rpc.system", "signalr")
+    tags.insert("rpc.service", d.descriptor.hub_name.clone())
+    tags.insert("rpc.method", method_name.clone())
+    if connection.get_http_context() is .Some(http) {
+        if http.remote_addr is .Some(addr) {
+            tags.insert("server.address", addr)
+        }
+    }
+    let ev = HubActivityEvent {
+        name: "${d.descriptor.hub_name}/$method_name"
+        traceparent: headers.lookup("traceparent")
+        tracestate: headers.lookup("tracestate")
+        tags
+        error: match error { .Some(e) => .Some(server_error_message(e)), .None => .None }
+    }
+    d.activities.push(ev)
+}
+
+priv fn DefaultHubDispatcher.flush_method_context(
+    mut d: DefaultHubDispatcher,
+    mut ctx: HubMethodContext,
+) {
+    let gcmds = ctx.groups.drain()
+    for i in 0..gcmds.len() {
+        match gcmds[i] {
+            .Add { connection_id, group_name } => d.lifetime_manager.add_to_group(connection_id, group_name)
+            .Remove { connection_id, group_name } => d.lifetime_manager.remove_from_group(connection_id, group_name)
+        }
+    }
+    let ccmds = ctx.client_commands.drain()
+    for i in 0..ccmds.len() {
+        d.lifetime_manager.apply_client_command(ccmds[i].duplicate())
+    }
+    let updated_conn = ctx.context.connection()
+    if d.lifetime_manager.connections.contains(updated_conn.connection_id) {
+        d.lifetime_manager.connections.add(updated_conn)
+    }
+}
+
+priv fn DefaultHubDispatcher.write_server_message(
+    mut d: DefaultHubDispatcher,
+    connection: HubConnectionContext,
+    msg: ServerHubMessage,
+) {
+    let kind = connection.protocol ?? .Json
+    let bytes_res: Result<Vec<u8>, ServerError> = try {
+        let b = encode_server_hub_message(kind, msg)?
+        Result.Ok(move b)
+    } catch {
+        e => Result.Err(e)
+    }
+    if bytes_res is .Ok(bytes) {
+        let tf = bsignalr_protocol.transfer_format_of(kind)
+        let frame_res: Result<RawFrame, ServerError> = try {
+            let rf = bytes_to_raw_frame(bytes.view_of(), tf)?
+            Result.Ok(move rf)
+        } catch {
+            e => Result.Err(e)
+        }
+        if frame_res is .Ok(frame) {
+            let _ = d.lifetime_manager.push_raw_frame(connection.connection_id, frame)
+        }
+    }
+}
+
+priv fn decode_payload_args(arguments: [bsignalr_protocol.Payload]) -> Vec<EncodedArg> fails { ServerError } {
+    let out: Vec<EncodedArg> = Vec.with_capacity(arguments.len())
+    for i in 0..arguments.len() {
+        out.push(EncodedArg.from_payload(arguments[i].duplicate())?)
+    }
+    out
+}
+
+/// Authorizes `connection` for `method_name` using the provided `AuthorizationPolicyProvider` and
+/// `HubAuthorizationService`.
+pub fn DefaultHubDispatcher.authorize_method_by_name(
+    mut d: DefaultHubDispatcher,
+    connection: HubConnectionContext,
+    method_name: str,
+) needs { AuthorizationPolicyProvider, HubAuthorizationService } fails { ServerError } {
+    let pair = d.descriptor.resolve_and_cache_policy(method_name)?
+    let resolved_name = pair.0
+    let .Some(policy) = pair.1 else {
+        return
+    }
+    let resource = HubInvocationResource {
+        hub_name: d.descriptor.hub_name.clone()
+        method_name: resolved_name.clone()
+        connection_id: connection.connection_id.clone()
+        properties: Map.new()
+    }
+    let allowed = HubAuthorizationService.authorize(
+        connection.user.duplicate(),
+        .Some(resource),
+        policy,
+    )?
+    if !allowed {
+        fail .Unauthorized {
+            message: "Failed to invoke '$resolved_name' because user is unauthorized."
+        }
+    }
+}
+
+/// Authorizes `connection` for `method` using the provided `AuthorizationPolicyProvider` and
+/// `HubAuthorizationService`.
+pub fn DefaultHubDispatcher.authorize_method(
+    mut d: DefaultHubDispatcher,
+    connection: HubConnectionContext,
+    mut method: HubMethodDescriptor,
+) needs { AuthorizationPolicyProvider, HubAuthorizationService } fails { ServerError } {
+    let policy_opt = method.get_authorization_policy()?
+    d.descriptor.update_method(method.duplicate())
+    let .Some(policy) = policy_opt else {
+        return
+    }
+    let resource = HubInvocationResource {
+        hub_name: d.descriptor.hub_name.clone()
+        method_name: method.name.clone()
+        connection_id: connection.connection_id.clone()
+        properties: Map.new()
+    }
+    let allowed = HubAuthorizationService.authorize(
+        connection.user.duplicate(),
+        .Some(resource),
+        policy,
+    )?
+    if !allowed {
+        fail .Unauthorized {
+            message: "Failed to invoke '${method.name}' because user is unauthorized."
+        }
+    }
+}
+
+/// Registers client-to-server upload stream IDs synchronously before invocation dispatch so
+/// coalesced `PushClientStreamItem` / `CompleteClientStream` actions never race.
+pub fn DefaultHubDispatcher.register_upload_streams(
+    mut d: DefaultHubDispatcher,
+    conn_id: str,
+    stream_ids: [str],
+) fails { ServerError } {
+    d.ensure_conn_state(conn_id)
+    let .Some(idx) = d.connections.index_of_str_opt(conn_id) else {
+        return
+    }
+    let added: Vec<str> = []
+    let dup_err: Option<ServerError> = .None
+    d.connections.with_value_mut(idx) { mut st =>
+        for i in 0..stream_ids.len() {
+            let sid = stream_ids[i].clone()
+            let res: Result<(), ServerError> = try {
+                st.upload_streams.add_stream(
+                    sid,
+                    StreamItemDescriptor.new("Payload", "ChannelReader"),
+                )?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            match res {
+                .Ok(()) => added.push(sid)
+                .Err(err) => {
+                    dup_err = .Some(err)
+                    break
+                }
+            }
+        }
+        if dup_err.is_some() {
+            for i in 0..added.len() {
+                let comp_res: Result<ClientStreamReceiver, ServerError> = try {
+                    let rx = st.upload_streams.complete(added[i], .None)?
+                    Result.Ok(move rx)
+                } catch {
+                    e => Result.Err(e)
+                }
+                let _ = comp_res
+            }
+        }
+    }
+    if dup_err is .Some(err) {
+        fail err
+    }
+}
+
+priv fn DefaultHubDispatcher.take_upload_receivers(
+    mut d: DefaultHubDispatcher,
+    conn_id: str,
+    stream_ids: [str],
+) -> Vec<ClientStreamReceiver> {
+    let out: Vec<ClientStreamReceiver> = []
+    let .Some(idx) = d.connections.index_of_str_opt(conn_id) else {
+        return out
+    }
+    d.connections.with_value_mut(idx) { mut st =>
+        for i in 0..stream_ids.len() {
+            let sid = stream_ids[i].clone()
+            let rx_res: Result<ClientStreamReceiver, ServerError> = try {
+                let rx = st.upload_streams.complete(sid, .None)?
+                Result.Ok(move rx)
+            } catch {
+                e => Result.Err(e)
+            }
+            if rx_res is .Ok(rx) {
+                out.push(move rx)
+            } else {
+                out.push(ClientStreamReceiver.new(sid))
+            }
+        }
+    }
+    out
+}
+
+/// Returns the number of active upload streams tracked for `conn_id`.
+pub fn DefaultHubDispatcher.active_upload_stream_count(
+    d: DefaultHubDispatcher,
+    conn_id: str,
+) -> u64 {
+    match d.connections.get_view_str(conn_id) {
+        .Some(st) => st.upload_streams.active_count()
+        .None => 0
+    }
+}
+
+/// Returns whether a server-to-client stream `invocation_id` has been cancelled.
+pub fn DefaultHubDispatcher.is_stream_cancelled(
+    d: DefaultHubDispatcher,
+    conn_id: str,
+    invocation_id: str,
+) -> bool {
+    match d.connections.get_view_str(conn_id) {
+        .Some(st) => st.cancelled_server_streams.contains_str(invocation_id)
+        .None => false
+    }
+}
+
+priv fn clone_opt_err(opt: Option<ServerError>) -> Option<ServerError> {
+    match opt {
+        .Some(e) => .Some(e.clone())
+        .None => .None
+    }
+}
+
+/// Dispatches `on_connected` through all configured `HubFilterHooks` and records activity.
+pub fn DefaultHubDispatcher.on_connected(
+    mut d: DefaultHubDispatcher,
+    connection: HubConnectionContext,
+) fails { ServerError } {
+    d.ensure_conn_state(connection.connection_id.clone())
+    d.lifetime_manager.on_connected(connection.duplicate())
+    let lctx = HubLifetimeContext {
+        context: HubCallerContext.new(connection.duplicate())
+        services: d.services.duplicate()
+        hub_name: d.descriptor.hub_name.clone()
+    }
+    let filter_err: Option<ServerError> = .None
+    let ran_count: u64 = 0
+    for i in 0..d.filters.len() {
+        ran_count += 1
+        let f = d.filters[i].before_connected
+        let err_opt = clone_opt_err(f(mut lctx))
+        if err_opt.is_some() {
+            filter_err = err_opt
+            break
+        }
+    }
+    let body_has_err = false
+    let body_err_val: ServerError = .Cancelled
+    if filter_err is .Some(e) {
+        body_has_err = true
+        body_err_val = e.clone()
+    } else if d.on_connected_hook is .Some(hook) {
+        let mctx = HubMethodContext.new(lctx.context.connection(), d.services.duplicate())
+        let res = hook(mut mctx)
+        match res {
+            .Ok(()) => {}
+            .Err(e) => {
+                body_has_err = true
+                body_err_val = e.clone()
+            }
+        }
+        d.flush_method_context(mut mctx)
+    }
+    let cur_err: Option<ServerError> = if body_has_err { .Some(body_err_val.clone()) } else { .None }
+    let rev_i = ran_count
+    while rev_i > 0 {
+        rev_i -= 1
+        let f = d.filters[rev_i].after_connected
+        let next_err: Option<ServerError> = clone_opt_err(f(
+            HubLifetimeContext {
+                context: lctx.context.duplicate()
+                services: lctx.services.duplicate()
+                hub_name: lctx.hub_name.clone()
+            },
+            cur_err.clone(),
+        ))
+        cur_err = next_err
+    }
+    d.emit_activity(connection, "OnConnectedAsync", Map.new(), cur_err.clone())
+    match cur_err.clone() {
+        .Some(err) => fail err.clone()
+        .None => {}
+    }
+}
+
+/// Dispatches `on_disconnected` through all configured `HubFilterHooks`, cleans up streams and
+/// lifetime manager state, and records activity.
+pub fn DefaultHubDispatcher.on_disconnected(
+    mut d: DefaultHubDispatcher,
+    connection: HubConnectionContext,
+    error: Option<ServerError>,
+) fails { ServerError } {
+    let cid = connection.connection_id.clone()
+    if d.connections.remove(cid.clone()) is .Some(st) {
+        let _ = st.upload_streams.complete_all(.None)
+    }
+    let lctx = HubLifetimeContext {
+        context: HubCallerContext.new(connection.duplicate())
+        services: d.services.duplicate()
+        hub_name: d.descriptor.hub_name.clone()
+    }
+    let cur_err: Option<ServerError> = error.clone()
+    let ran_count: u64 = 0
+    for i in 0..d.filters.len() {
+        ran_count += 1
+        let f = d.filters[i].before_disconnected
+        cur_err = f(mut lctx, cur_err.clone()).clone()
+    }
+    if d.on_disconnected_hook is .Some(hook) {
+        let mctx = HubMethodContext.new(lctx.context.connection(), d.services.duplicate())
+        let res = hook(mut mctx, cur_err.clone())
+        let hook_err: Option<ServerError> = match res {
+            .Ok(()) => .None
+            .Err(e) => .Some(e.clone())
+        }
+        d.flush_method_context(mut mctx)
+        if hook_err.is_some() {
+            cur_err = hook_err
+        }
+    }
+    let rev_i = ran_count
+    while rev_i > 0 {
+        rev_i -= 1
+        let f = d.filters[rev_i].after_disconnected
+        cur_err = f(
+            HubLifetimeContext {
+                context: lctx.context.duplicate()
+                services: lctx.services.duplicate()
+                hub_name: lctx.hub_name.clone()
+            },
+            cur_err.clone(),
+        ).clone()
+    }
+    d.emit_activity(connection, "OnDisconnectedAsync", Map.new(), cur_err.clone())
+    if cur_err.clone() is .Some(err) {
+        d.lifetime_manager.on_disconnected(cid)
+        fail err.clone()
+    }
+    d.lifetime_manager.on_disconnected(cid)
+}
+
+/// Dispatches `on_authentication_refreshed` hook for `connection`.
+pub fn DefaultHubDispatcher.on_authentication_refreshed(
+    mut d: DefaultHubDispatcher,
+    connection: HubConnectionContext,
+) fails { ServerError } {
+    if d.on_auth_refreshed_hook is .Some(hook) {
+        let mctx = HubMethodContext.new(connection, d.services.duplicate())
+        let res = hook(mut mctx)
+        let hook_err: Option<ServerError> = match res {
+            .Ok(()) => .None
+            .Err(err) => .Some(err.clone())
+        }
+        d.flush_method_context(mut mctx)
+        if hook_err is .Some(err) {
+            fail err.clone()
+        }
+    }
+}
+
+/// Dispatches a single `ServerAction` emitted by `ConnectionMachine`.
+/// Non-blocking invocations (`invocation_id == .None`) never receive a `Completion` frame.
+pub fn DefaultHubDispatcher.dispatch_action(
+    mut d: DefaultHubDispatcher,
+    connection: HubConnectionContext,
+    action: ServerAction,
+) needs { AuthorizationPolicyProvider, HubAuthorizationService } fails { ServerError } {
+    let cid = connection.connection_id.clone()
+    match action {
+        .SendFrame { frame } => {
+            let _ = d.lifetime_manager.push_raw_frame(cid, frame)
+        }
+        .PersistSnapshot => {}
+        .PushClientStreamItem { stream_id, item } => {
+            d.ensure_conn_state(cid.clone())
+            if d.connections.index_of_str_opt(cid) is .Some(idx) {
+                let write_err: Option<ServerError> = .None
+                d.connections.with_value_mut(idx) { mut st =>
+                    let res: Result<(), ServerError> = try {
+                        st.upload_streams.write_item(stream_id.clone(), item.duplicate())?
+                        Result.Ok(())
+                    } catch {
+                        e => Result.Err(e)
+                    }
+                    if res is .Err(e) {
+                        write_err = .Some(e)
+                    }
+                }
+                if write_err is .Some(err) {
+                    fail err
+                }
+            }
+        }
+        .CompleteClientStream { stream_id, error } => {
+            d.ensure_conn_state(cid.clone())
+            if d.connections.index_of_str_opt(cid) is .Some(idx) {
+                d.connections.with_value_mut(idx) { mut st =>
+                    let comp_res: Result<ClientStreamReceiver, ServerError> = try {
+                        let rx = st.upload_streams.complete(stream_id, error)?
+                        Result.Ok(move rx)
+                    } catch {
+                        e => Result.Err(e)
+                    }
+                    let _ = comp_res
+                }
+            }
+        }
+        .CancelInvocation { invocation_id } => {
+            d.ensure_conn_state(cid.clone())
+            if d.connections.index_of_str_opt(cid) is .Some(idx) {
+                d.connections.with_value_mut(idx) { mut st =>
+                    let _ = st.active_server_streams.remove(invocation_id.clone())
+                    st.cancelled_server_streams.insert(invocation_id.clone(), true)
+                }
+            }
+        }
+        .ResolveClientResult { invocation_id, outcome } => {
+            d.lifetime_manager.set_connection_result(cid, invocation_id, outcome)?
+        }
+        .AckReceived { .. } | .SequenceReceived { .. } => {}
+        .CloseConnection { error, allow_reconnect, send_close_frame } => {
+            let _ = allow_reconnect
+            if send_close_frame is .Some(frame) {
+                let _ = d.lifetime_manager.push_raw_frame(cid, frame)
+            }
+            if error is .Some(err_msg) {
+                fail .Internal { message: err_msg.clone() }
+            }
+        }
+        .InvokeHub { invocation_id, target, arguments, headers, stream_ids } => {
+            d.dispatch_invoke_hub(connection, invocation_id, target.clone(), arguments, headers, stream_ids)?
+        }
+        .StartServerStream { invocation_id, target, arguments, headers, stream_ids } => {
+            d.dispatch_server_stream(connection, invocation_id, target, arguments, headers, stream_ids)?
+        }
+    }
+}
+
+priv fn DefaultHubDispatcher.dispatch_invoke_hub(
+    mut d: DefaultHubDispatcher,
+    connection: HubConnectionContext,
+    invocation_id: Option<str>,
+    move target: str,
+    arguments: Vec<bsignalr_protocol.Payload>,
+    headers: Map<str, str>,
+    stream_ids: Vec<str>,
+) needs { AuthorizationPolicyProvider, HubAuthorizationService } fails { ServerError } {
+    let cid = connection.connection_id.clone()
+    let resolved_name = match d.descriptor.get_method(target.clone()) {
+        .Some(m) => m.name
+        .None => target.clone()
+    }
+    let decoded_res: Result<Vec<EncodedArg>, ServerError> = try {
+        let a = decode_payload_args(arguments.view_of())?
+        Result.Ok(move a)
+    } catch {
+        e => Result.Err(e)
+    }
+    let encoded_args = match decoded_res {
+        .Ok(a) => a
+        .Err(err) => {
+            if invocation_id is .Some(inv_id) {
+                d.write_server_message(connection.duplicate(), .Completion {
+                    invocation_id: inv_id.clone()
+                    error: .Some(err.wire_message(d.options.detailed_errors_enabled()))
+                    result: .None
+                })
+            }
+            d.emit_activity(connection, resolved_name, headers, .Some(err.clone()))
+            fail err.clone()
+        }
+    }
+    let upload_receivers = d.take_upload_receivers(cid, stream_ids.view_of())
+    let inv_ctx = HubInvocationContext {
+        context: HubCallerContext.new(connection.duplicate())
+        services: d.services.duplicate()
+        hub_name: d.descriptor.hub_name.clone()
+        hub_method_name: move target
+        hub_method_arguments: move encoded_args
+    }
+    let ran_count: u64 = 0
+    let short_res: Option<Result<Option<EncodedArg>, ServerError>> = .None
+    for i in 0..d.filters.len() {
+        ran_count += 1
+        let f = d.filters[i].before_invoke
+        match f(mut inv_ctx) {
+            .Continue => {}
+            .ShortCircuit { result } => {
+                short_res = .Some(.Ok(result.clone()))
+                break
+            }
+            .Fail { error } => {
+                short_res = .Some(.Err(error.clone()))
+                break
+            }
+        }
+    }
+    let body_res: Result<Option<EncodedArg>, ServerError> = match short_res {
+        .Some(r) => r
+        .None => {
+            let auth_res: Result<(), ServerError> = try {
+                d.authorize_method_by_name(inv_ctx.context.connection(), inv_ctx.hub_method_name.clone())?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e.clone())
+            }
+            match auth_res {
+                .Err(err) => .Err(err.clone())
+                .Ok(()) => {
+                    let method_opt = d.descriptor.get_method(inv_ctx.hub_method_name.clone())
+                    match method_opt {
+                        .None => .Err(.MethodNotFound { name: inv_ctx.hub_method_name.clone() })
+                        .Some(method) => {
+                            if method.stream_parameter_count != upload_receivers.len() {
+                                .Err(.InvalidArguments {
+                                    message: "Method '${method.name}' expects ${method.stream_parameter_count} stream(s), received ${upload_receivers.len()}."
+                                })
+                            } else {
+                                let mctx = HubMethodContext.new(
+                                    inv_ctx.context.connection(),
+                                    d.services.duplicate(),
+                                )
+                                let call_res: Result<Option<EncodedArg>, ServerError> = try {
+                                    let val = method.invoke_unary(
+                                        mut mctx,
+                                        inv_ctx.hub_method_arguments.view_of(),
+                                        mut upload_receivers,
+                                    )?
+                                    Result.Ok(move val)
+                                } catch {
+                                    e => Result.Err(e.clone())
+                                }
+                                d.flush_method_context(mut mctx)
+                                call_res
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cur_res: Result<Option<EncodedArg>, ServerError> = match body_res {
+        .Ok(v) => .Ok(v.clone())
+        .Err(e) => .Err(e.clone())
+    }
+    let rev_i = ran_count
+    while rev_i > 0 {
+        rev_i -= 1
+        let f = d.filters[rev_i].after_invoke
+        let next_res: Result<Option<EncodedArg>, ServerError> = match f(
+            HubInvocationContext {
+                context: inv_ctx.context.duplicate()
+                services: inv_ctx.services.duplicate()
+                hub_name: inv_ctx.hub_name.clone()
+                hub_method_name: inv_ctx.hub_method_name.clone()
+                hub_method_arguments: clone_encoded_args(inv_ctx.hub_method_arguments.view_of())
+            },
+            cur_res.clone(),
+        ) {
+            .Ok(v) => .Ok(v.clone())
+            .Err(e) => .Err(e.clone())
+        }
+        cur_res = next_res
+    }
+    let act_err: Option<ServerError> = match cur_res.clone() { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+    d.emit_activity(connection.duplicate(), resolved_name, headers, act_err)
+    match cur_res.clone() {
+        .Ok(val) => {
+            if invocation_id is .Some(inv_id) {
+                d.write_server_message(connection, .Completion {
+                    invocation_id: inv_id.clone()
+                    error: .None
+                    result: val.clone()
+                })
+            }
+        }
+        .Err(err) => {
+            if invocation_id is .Some(inv_id) {
+                d.write_server_message(connection, .Completion {
+                    invocation_id: inv_id.clone()
+                    error: .Some(err.wire_message(d.options.detailed_errors_enabled()))
+                    result: .None
+                })
+            }
+            fail err.clone()
+        }
+    }
+}
+
+priv fn DefaultHubDispatcher.dispatch_server_stream(
+    mut d: DefaultHubDispatcher,
+    connection: HubConnectionContext,
+    invocation_id: str,
+    target: str,
+    arguments: Vec<bsignalr_protocol.Payload>,
+    headers: Map<str, str>,
+    stream_ids: Vec<str>,
+) needs { AuthorizationPolicyProvider, HubAuthorizationService } fails { ServerError } {
+    let cid = connection.connection_id.clone()
+    let auth_res: Result<(), ServerError> = try {
+        d.authorize_method_by_name(connection.duplicate(), target.clone())?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e.clone())
+    }
+    if auth_res is .Err(err) {
+        d.write_server_message(connection.duplicate(), .Completion {
+            invocation_id: invocation_id.clone()
+            error: .Some(err.wire_message(d.options.detailed_errors_enabled()))
+            result: .None
+        })
+        d.emit_activity(connection, target, headers, .Some(err.clone()))
+        fail err.clone()
+    }
+    let .Some(method_view) = d.descriptor.get_method(target.clone()) else {
+        let err: ServerError = .MethodNotFound { name: target.clone() }
+        d.write_server_message(connection.duplicate(), .Completion {
+            invocation_id: invocation_id.clone()
+            error: .Some(err.wire_message(d.options.detailed_errors_enabled()))
+            result: .None
+        })
+        d.emit_activity(connection, target, headers, .Some(err.clone()))
+        fail err
+    }
+    let method = method_view.duplicate()
+    let resolved_name = method.name.clone()
+    let encoded_args = decode_payload_args(arguments.view_of())?
+    let upload_receivers = d.take_upload_receivers(cid, stream_ids.view_of())
+    d.ensure_conn_state(cid.clone())
+    let is_dup = false
+    if d.connections.index_of_str_opt(cid.clone()) is .Some(idx) {
+        d.connections.with_value_mut(idx) { mut st =>
+            if st.active_server_streams.contains_str(invocation_id.clone()) {
+                is_dup = true
+            } else {
+                st.active_server_streams.insert(invocation_id.clone(), true)
+            }
+        }
+    }
+    if is_dup {
+        let err: ServerError = .DuplicateStreamId { stream_id: invocation_id.clone() }
+        d.write_server_message(connection.duplicate(), .Completion {
+            invocation_id: invocation_id.clone()
+            error: .Some(err.wire_message(d.options.detailed_errors_enabled()))
+            result: .None
+        })
+        fail err
+    }
+    let mctx = HubMethodContext.new(connection.duplicate(), d.services.duplicate())
+    let stream_res: Result<Vec<Result<EncodedArg, ServerError>>, ServerError> = try {
+        let items = method.invoke_stream(mut mctx, encoded_args.view_of(), mut upload_receivers)?
+        Result.Ok(move items)
+    } catch {
+        e => Result.Err(e.clone())
+    }
+    d.flush_method_context(mut mctx)
+    let final_err: Option<ServerError> = .None
+    match stream_res {
+        .Err(err) => {
+            final_err = .Some(err.clone())
+        }
+        .Ok(items) => {
+            for i in 0..items.len() {
+                if connection.is_aborted() || d.is_stream_cancelled(cid, invocation_id) {
+                    break
+                }
+                match items[i] {
+                    .Ok(item) => {
+                        d.write_server_message(connection.duplicate(), .StreamItem {
+                            invocation_id: invocation_id.clone()
+                            item: item.duplicate()
+                        })
+                    }
+                    .Err(err) => {
+                        final_err = .Some(err.clone())
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if d.connections.index_of_str_opt(cid) is .Some(idx) {
+        d.connections.with_value_mut(idx) { mut st =>
+            let _ = st.active_server_streams.remove(invocation_id.clone())
+        }
+    }
+    let err_wire: Option<str> = match final_err {
+        .Some(e) => .Some(e.wire_message(d.options.detailed_errors_enabled()))
+        .None => .None
+    }
+    d.write_server_message(connection.duplicate(), .Completion {
+        invocation_id: invocation_id.clone()
+        error: err_wire
+        result: .None
+    })
+    d.emit_activity(connection, resolved_name, headers, final_err.clone())
+    if final_err is .Some(err) {
+        fail err.clone()
+    }
+}
