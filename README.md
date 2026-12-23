@@ -16,14 +16,15 @@ Documentation: https://six-tech.github.io/BSignalR/
 | `bsignalr_gen` | `pkg/bsignalr_gen` | `[.Fs, .Env, .Process, .Stdio]` | 2-stage codegen CLI consuming `blood --json map --sig --docs` (and `--all`) to validate and emit deterministic `*_gen.blood` hubs and typed proxies |
 | `bsignalr_server_http` | `pkg/bsignalr_server_http` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | Native HTTP/1.1 SignalR host over Blood `pkg/http` (`WsServer`, SSE, Long Polling, `/negotiate`, `/refresh`, `/health`, multi-hub `bind_routes`) |
 | `bsignalr_client` | `pkg/bsignalr_client` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | Native SignalR client with Sans-I/O lifecycle, `ClientHandler` + `Channel<HubEvent>`, WS/SSE/LP transports, streaming, and reconnect |
+| `bsignalr_cloudflare` | `pkg/bsignalr_cloudflare` | `[]` | Cloudflare Workers & SQLite Durable Objects adapter (WebSocket hibernation, edge JSON ping auto-response, zero-alloc MsgPack ping fast-path, HMAC-SHA256 stateless `/negotiate`, multiplexed alarms, multi-shard coordinator) |
 
-## Aspire, .NET Interop & Examples
+## Aspire, .NET Interop, Cloudflare/`workerd` & Performance
 
-- **`dotnet/` + `BSignalR.slnx` + `aspire.config.json`**: Aspire `17.0.1` AppHost orchestrating `BSignalR.TestService` (ASP.NET Core SignalR server), `BSignalR.TestProxy` (fault-injecting HTTP CONNECT proxy), `tests/blood-test-server`, and `dotnet/BSignalR.E2E.Tests` covering **all three directions**:
-  - `.NET` official `HubConnection` → Blood `blood-test-server`
-  - Blood `blood-interop-client` → `.NET` `BSignalR.TestService`
-  - Blood `blood-interop-client` → Blood `blood-test-server`
-- **`tests/blood-test-server` & `tests/blood-interop-client`**: native Blood interop server and CLI driver matching the `.NET` `TestHub` contract across WebSockets, SSE, Long Polling, JSON, MessagePack, auth refresh, redirects, and stateful reconnect.
+- **`dotnet/` + `BSignalR.slnx` + `aspire.config.json`**: Aspire `17.0.1` AppHost orchestrating `BSignalR.TestService` (ASP.NET Core SignalR server + `/perf`), `BSignalR.TestProxy` (fault-injecting HTTP CONNECT proxy), `tests/blood-test-server`, optional `wrangler dev` Cloudflare Worker (`Servers:Cloudflare=true`), and `dotnet/BSignalR.E2E.Tests` covering:
+  - Bidirectional E2E: `.NET` official `HubConnection` → Blood, Blood → `.NET`, and Blood → Blood (`46/46`)
+  - 4-way Performance Comparison (`Category=Performance`, `BSIGNALR_PERF_WORKLOADS=all`, `BSIGNALR_PERF_SCALE=quick|full`): `dotnet->dotnet`, `blood->blood`, `blood->dotnet`, and `dotnet->blood` (`artifacts-temp/perf/comparison-<scale>.{json,md}`)
+- **`tests/`**: `blood-test-server`, `blood-interop-client`, `perf` (`bsignalr_perf`), `e2e-scenarios` (`bsignalr_e2e_scenarios`), `cloudflare-fixture` (Blood `wasm32-unknown-unknown` `bsignalr_cf.wasm` inside Workers + SQLite DO), `wasm-fixture` (`bsignalr_wasm_fixture.wasm`), and `parity/`. See [tests/README.md](tests/README.md).
+- **`tools-node/`**: `@cloudflare/vitest-plugin` `workerd` runtime tests (`pnpm --dir tools-node test:workerd`), official `@microsoft/signalr` JS client interop (`test:interop`), `wasm-host/`, and Playwright browser smoke test.
 - **`examples/`**: **11 standalone, Aspire-orchestrated real-world Blood examples** (5 client + 6 server), each with `aspire.config.json`, `apphost/`, `server/`, `client/` (`--smoke` and live dashboard modes), `web/index.html`, and `README.md`. See [examples/README.md](examples/README.md).
 
 > **Security caveat:** Blood's `pkg/tls` and `std.crypto` are pre-alpha and unaudited. Do not treat TLS/crypto layers as production-audited.

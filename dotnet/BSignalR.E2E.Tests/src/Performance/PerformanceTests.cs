@@ -72,7 +72,9 @@ public sealed class PerformanceTests(AspireEnvironment environment, ITestOutputH
       Assert.Equal(PerformanceRunner.Rounds, result.Rounds.Count);
       Assert.All(
         PerformanceRunner.ExpectedMetrics[selected.Workload],
-        metric => Assert.True(result.Metrics[metric] > 0, $"{result.Pairing} {metric}"));
+        metric => Assert.True(
+          PerformanceRunner.IsValidMetric(metric, result.Metrics[metric]),
+          $"{result.Pairing} {metric}={result.Metrics[metric]}"));
     }
   }
 }

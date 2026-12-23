@@ -69,6 +69,65 @@ jobs:
           dotnet build BSignalR.slnx --configuration Release
           dotnet test dotnet/BSignalR.E2E.Tests --no-build --configuration Release --filter Category=Unit
 
+      - name: Setup Node & pnpm (tools-node)
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: tools-node/pnpm-lock.yaml
+
+      - name: Build Blood WASM fixtures & run workerd Durable Objects tests
+        run: |
+          set -euo pipefail
+          (cd tests/wasm-fixture && blood build bsignalr_wasm_fixture --target wasm32-unknown-unknown --emit cdylib -o bsignalr_wasm_fixture.wasm && ls -lh bsignalr_wasm_fixture.wasm)
+          pnpm --dir tools-node install --frozen-lockfile
+          node tests/cloudflare-fixture/build.mjs
+          pnpm --dir tools-node test:workerd
+
+      - name: Run official @microsoft/signalr JS client interop vs blood-test-server & workerd
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts-temp/bin
+          blood build blood_test_server.main -o artifacts-temp/bin/blood-test-server --release
+          PORT=0 artifacts-temp/bin/blood-test-server > artifacts-temp/bin/bts.log 2>&1 &
+          BPID=$!
+          BURL=""
+          for i in $(seq 1 60); do
+            if ! kill -0 "$BPID" 2>/dev/null; then cat artifacts-temp/bin/bts.log; exit 1; fi
+            BURL=$(grep -oEm1 'http://127\.0\.0\.1:[0-9]+' artifacts-temp/bin/bts.log || true)
+            if [ -n "$BURL" ]; then break; fi
+            sleep 0.25
+          done
+          set +e
+          BSIGNALR_E2E_SERVICE_URL="$BURL" BSIGNALR_E2E_SERVER="blood" pnpm --dir tools-node test:interop
+          BRC=$?
+          set -e
+          kill "$BPID" 2>/dev/null || true
+          wait "$BPID" 2>/dev/null || true
+          if [ "$BRC" -ne 0 ]; then cat artifacts-temp/bin/bts.log; exit "$BRC"; fi
+
+          node tools-node/node_modules/wrangler/bin/wrangler.js dev --config tests/cloudflare-fixture/wrangler.toml --local --ip 127.0.0.1 --port 18787 --persist-to artifacts-temp/wrangler-state > artifacts-temp/bin/wr.log 2>&1 &
+          WPID=$!
+          READY=""
+          for i in $(seq 1 80); do
+            if ! kill -0 "$WPID" 2>/dev/null; then cat artifacts-temp/bin/wr.log; exit 1; fi
+            if curl -sf http://127.0.0.1:18787/health >/dev/null 2>&1; then READY=1; break; fi
+            sleep 0.25
+          done
+          if [ -z "$READY" ]; then kill "$WPID" 2>/dev/null || true; cat artifacts-temp/bin/wr.log; exit 1; fi
+          set +e
+          BSIGNALR_E2E_SERVICE_URL="http://127.0.0.1:18787" BSIGNALR_E2E_SERVER="cloudflare" pnpm --dir tools-node test:interop
+          WRC=$?
+          set -e
+          kill "$WPID" 2>/dev/null || true
+          wait "$WPID" 2>/dev/null || true
+          if [ "$WRC" -ne 0 ]; then cat artifacts-temp/bin/wr.log; exit "$WRC"; fi
+
       - name: Run bidirectional .NET <-> Blood E2E tests via Aspire
         run: dotnet test dotnet/BSignalR.E2E.Tests --filter Category=E2E --logger "console;verbosity=normal"
 

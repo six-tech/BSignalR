@@ -1,0 +1,94 @@
+name: Performance
+
+on:
+  workflow_dispatch:
+    inputs:
+      scale:
+        description: "Benchmark scale (quick or full)"
+        required: false
+        default: "quick"
+        type: choice
+        options:
+          - quick
+          - full
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  DOTNET_NOLOGO: "true"
+  BSIGNALR_BUILD_PROFILE: release
+  BSIGNALR_PERF_WORKLOADS: all
+  BSIGNALR_PERF_SCALE: ${{ inputs.scale || 'quick' }}
+
+jobs:
+  compare:
+    name: perf / .NET vs Blood (${{ inputs.scale || 'quick' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Install Aspire CLI
+        run: dotnet tool install --global Aspire.Cli --version 17.0.1
+
+      - name: Ensure Clang 16+
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-v${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o "$tmp/install.sh"
+          sh "$tmp/install.sh" --version "$BLOOD_VERSION"
+
+      - name: Add Blood to PATH & fetch packages
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+          "$HOME/.blood/bin/blood" pkg fetch
+
+      - name: Run 4-way .NET vs Blood Aspire perf comparison
+        run: dotnet test dotnet/BSignalR.E2E.Tests --filter Category=Performance --logger "console;verbosity=normal"
+
+      - name: Publish comparison summary
+        if: always()
+        run: |
+          if [ -f "artifacts-temp/perf/comparison-${BSIGNALR_PERF_SCALE}.md" ]; then
+            cat "artifacts-temp/perf/comparison-${BSIGNALR_PERF_SCALE}.md" >> "$GITHUB_STEP_SUMMARY"
+            cat "artifacts-temp/perf/comparison-${BSIGNALR_PERF_SCALE}.md"
+          fi
+
+      - name: Upload performance report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-report-${{ inputs.scale || 'quick' }}
+          path: artifacts-temp/perf
+          if-no-files-found: warn
+          retention-days: 30

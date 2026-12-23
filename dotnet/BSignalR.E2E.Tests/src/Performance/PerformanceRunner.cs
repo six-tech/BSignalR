@@ -46,7 +46,11 @@ public static class PerformanceRunner
   /// <summary>Interleaved rounds per pairing and row.</summary>
   public const int Rounds = 3;
 
-  /// <summary>The positive metrics every client must report per workload.</summary>
+  /// <summary>
+  /// The metrics every client must report per workload. All metrics must be finite and strictly
+  /// positive except <c>cpu_us_per_op</c>, which may be zero on fast Windows bursts smaller than
+  /// the OS CPU-time clock quantum (~15.625 ms).
+  /// </summary>
   public static readonly IReadOnlyDictionary<string, string[]> ExpectedMetrics = new Dictionary<string, string[]>
   {
     ["invoke-latency"] = ["calls", "p50_us", "p99_us", "max_us", "warmup_calls", "warmup_ms", "cpu_us_per_op"],
@@ -145,6 +149,10 @@ public static class PerformanceRunner
     return medians;
   }
 
+  /// <summary>Returns whether a reported metric value satisfies its validity bound.</summary>
+  public static bool IsValidMetric(string metric, double value) =>
+    double.IsFinite(value) && (string.Equals(metric, "cpu_us_per_op", StringComparison.Ordinal) ? value >= 0 : value > 0);
+
   /// <summary>Parses and validates one client's single-line JSON output.</summary>
   public static (IReadOnlyDictionary<string, double> Metrics, string BuildProfile) ParseResult(
     string output,
@@ -175,10 +183,10 @@ public static class PerformanceRunner
       metrics[metric.Name] = metric.Value.GetDouble();
     }
 
-    string[] missing = [.. ExpectedMetrics[row.Workload].Where(metric => !metrics.TryGetValue(metric, out double value) || value <= 0)];
-    if (missing.Length > 0)
+    string[] invalid = [.. ExpectedMetrics[row.Workload].Where(metric => !metrics.TryGetValue(metric, out double value) || !IsValidMetric(metric, value))];
+    if (invalid.Length > 0)
     {
-      throw new InvalidOperationException($"{client} reported no positive {string.Join(", ", missing)} for {row.Id}.");
+      throw new InvalidOperationException($"{client} reported invalid {string.Join(", ", invalid)} for {row.Id}.");
     }
 
     return (metrics, root.GetProperty("build_profile").GetString() ?? string.Empty);
