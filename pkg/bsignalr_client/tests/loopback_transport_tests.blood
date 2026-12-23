@@ -312,3 +312,65 @@ test "loopback LpSession performs GET 200, POST, GET 204, and DELETE on stop" {
         assert cli_ok
     }
 }
+
+test "loopback WsSession.abort drops TCP socket without sending RFC 6455 Close frame" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4i32, reuse_port: false },
+        ) catch { e => { assert "$e" == ""; return } }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) catch { e => { assert "$e" == ""; return } }
+
+        let (saw_clean_eof_no_close, cli_ok): (bool, bool) = scope {
+            let srv = fork {
+                try {
+                    let conn = std.sys.Net.accept(listener)?
+                    let ok = try {
+                        let req = lp_read_http_req(conn)?
+                        let key = ws_extract_key(req)
+                        let accept = http.websocket_accept_key(key)
+                        let upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+                        std.sys.Net.send(conn, std.bytes.of_str(upgrade).view_of())?
+                        let rx = std.bytes.Bytes.new()
+                        let n = std.sys.Net.recv(conn, mut rx)?
+                        // Abrupt abort must send zero bytes (never an 0x88 Close frame).
+                        n == 0u64
+                    } catch {
+                        std.sys.IoError { .. } => false
+                        std.Malformed { .. } => false
+                    }
+                    std.sys.Net.close_quiet(move conn)
+                    ok
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+            let req = TransportOpenRequest {
+                kind: .WebSockets
+                url: "ws://127.0.0.1:$port/chat"
+                http_url: "http://127.0.0.1:$port/chat"
+                protocol: .Json
+                headers: []
+                connect_timeout_ms: 5_000u64
+                long_polling_timeout_ms: 5_000u64
+                max_message_size: .None
+                allow_insecure: true
+                allow_private_ips: true
+            }
+            let ok = try {
+                let session = WsSession.open(req, bsignalr_protocol.LivenessConfig.default())?
+                WsSession.abort(move session)
+                true
+            } catch {
+                err => {
+                    let _ = err.message
+                    false
+                }
+            }
+            (srv.join_ok(), ok)
+        }
+        assert saw_clean_eof_no_close
+        assert cli_ok
+    }
+}

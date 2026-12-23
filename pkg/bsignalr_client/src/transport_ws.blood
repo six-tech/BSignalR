@@ -822,3 +822,40 @@ pub fn WsSession.close(move s: WsSession)
     }
     std.sys.Net.close_quiet(move fd)
 }
+
+/// Abruptly closes the WebSocket transport without sending an RFC 6455 `Close(1000)` frame.
+/// Used by stateful reconnect (`drop_transport` / `resume_live`) so the server preserves the
+/// logical connection instead of treating the disconnect as graceful termination.
+pub fn WsSession.abort(move s: WsSession)
+    needs { std.sys.Net, std.sys.Poll } {
+    let WsSession {
+        fd,
+        client: _,
+        slot,
+        io_src,
+        cmd_ch,
+        cmd_src,
+        cmd_sink,
+        cmd_closed: _,
+        cancel_src: _,
+        cancel_sig,
+        timer_src: _,
+        liveness: _,
+        protocol: _,
+        want_write: _,
+        pending: _,
+        rx_buf: _,
+        closed: _,
+    } = move s
+    // Remove descriptor from poller BEFORE closing fd.
+    let _ = try { slot.remove(io_src)? } catch { std.sys.IoError { .. } => false }
+    let _ = slot.remove_chan(move cmd_src)
+    let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+    cmd_sink.release()
+    cmd_ch.release()
+    match move cancel_sig {
+        .Some(sig) => sig.release()
+        .None => ()
+    }
+    std.sys.Net.close_quiet(move fd)
+}

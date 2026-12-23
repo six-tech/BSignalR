@@ -967,14 +967,33 @@ pub fn SignalRClient.resume(mut client: SignalRClient)
     }
 }
 
-/// Drops the active physical transport without sending a hub `Close` frame, keeping
-/// `connection_token`, `last_socket_url`, and `StatefulMessageBuffer` intact so `resume_live()`
-/// can reconnect seamlessly on the same stateful logical connection.
+priv fn abort_active_transport(move transport: ActiveTransport)
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    match move transport {
+        .None => ()
+        .Service { handle, .. } => {
+            let _closed: bool = try { ClientTransport.close(handle)?; true } catch {
+                err => {
+                    let _ = err.message
+                    false
+                }
+            }
+        }
+        .LiveWs { session } => WsSession.abort(move session)
+        .LiveSse { session } => SseSession.close(move session)
+        .LiveLp { session } => LpSession.close(mut session)
+    }
+}
+
+/// Drops the active physical transport without sending a hub `Close` frame (or an RFC 6455
+/// `Close(1000)` frame on WebSockets), keeping `connection_token`, `last_socket_url`, and
+/// `StatefulMessageBuffer` intact so `resume_live()` can reconnect seamlessly on the same
+/// stateful logical connection.
 pub fn SignalRClient.drop_transport(mut client: SignalRClient)
     needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { Error } {
     let old = std.mem.replace(mut client.transport, .None)
-    close_active_transport(move old)
+    abort_active_transport(move old)
     client.active_kind = .None
     if client.stateful_enabled {
         if client.stateful_buffer is .Some(buf) {
@@ -998,7 +1017,7 @@ pub fn SignalRClient.resume_live(mut client: SignalRClient)
     }
     let gen = if client.lifecycle.current_status() is .Connected {
         let old = std.mem.replace(mut client.transport, .None)
-        provide { NoopClientTransport } { close_active_transport(move old) }
+        provide { NoopClientTransport } { abort_active_transport(move old) }
         client.active_kind = .None
         if client.stateful_buffer is .Some(buf) {
             try { buf.disconnected()? } catch {
