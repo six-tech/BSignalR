@@ -384,7 +384,6 @@ priv fn session_has_all_uploads_done(sess: LiveHubSession, stream_ids: [str]) ->
 priv fn flush_ready_live_uploads(
     mut sess: LiveHubSession,
     mut disp: bsignalr_server.DefaultHubDispatcher,
-    ids: [str],
     mut out: Vec<(str, bsignalr_server.RawFrame)>,
 ) needs { bsignalr_server.AuthorizationPolicyProvider, bsignalr_server.HubAuthorizationService } {
     let pending = std.mem.replace(mut sess.pending_uploads, [])
@@ -426,7 +425,7 @@ priv fn flush_ready_live_uploads(
             }
             if (try disp.dispatch_action(sess.hub_conn.duplicate(), comp_act)) is .Err(_) { () }
         }
-        let emitted = drain_all_lm_outbound(mut disp.lifetime_manager, ids)
+        let emitted = disp.lifetime_manager.drain_all_outbound()
         for k in 0..emitted.len() {
             let (ecid, ef) = emitted[k]
             out.push((ecid.clone(), ef.duplicate()))
@@ -474,6 +473,7 @@ priv fn build_temp_dispatcher(
         services,
         sip_key,
     )
+    disp.record_activities = false
     disp.lifetime_manager = move lm
     disp
 }
@@ -577,21 +577,6 @@ pub fn LiveHubHost.release(move h: LiveHubHost) {
     std.sync.Shared.release_mutex<LiveHubState>(move inner)
 }
 
-priv fn drain_all_lm_outbound(
-    mut lm: bsignalr_server.DefaultHubLifetimeManager,
-    ids: [str],
-) -> Vec<(str, bsignalr_server.RawFrame)> {
-    let out: Vec<(str, bsignalr_server.RawFrame)> = []
-    for i in 0..ids.len() {
-        let cid = ids[i].clone()
-        let frames = lm.drain_outbound(cid)
-        for j in 0..frames.len() {
-            out.push((cid.clone(), frames[j].duplicate()))
-        }
-    }
-    out
-}
-
 priv fn remove_connected_id(mut st: LiveHubState, cid: str) {
     let next: Vec<str> = []
     for i in 0..st.connected_ids.len() {
@@ -683,7 +668,7 @@ pub fn LiveHubHost.step_frame(
     frame: bsignalr_server.RawFrame,
     now_ms: i64,
 ) -> (Vec<(str, bsignalr_server.RawFrame)>, bool) {
-    let extracted = std.sync.Shared.with_mutex<LiveHubState, Option<(LiveHubSession, u64, bsignalr_server.DefaultHubLifetimeManager, bsignalr_server.ServiceProvider, bsignalr_server.HubOptions, Vec<str>)>>(h.inner, |mut st: LiveHubState| -> Option<(LiveHubSession, u64, bsignalr_server.DefaultHubLifetimeManager, bsignalr_server.ServiceProvider, bsignalr_server.HubOptions, Vec<str>)> {
+    let extracted = std.sync.Shared.with_mutex<LiveHubState, Option<(LiveHubSession, u64, bsignalr_server.DefaultHubLifetimeManager, bsignalr_server.ServiceProvider, bsignalr_server.HubOptions)>>(h.inner, |mut st: LiveHubState| -> Option<(LiveHubSession, u64, bsignalr_server.DefaultHubLifetimeManager, bsignalr_server.ServiceProvider, bsignalr_server.HubOptions)> {
         let .Some(idx) = st.index.get_cloned_str(conn_id) else {
             return .None
         }
@@ -695,10 +680,9 @@ pub fn LiveHubHost.step_frame(
             return .None
         }
         let lm = std.mem.replace(mut st.lifetime_manager, bsignalr_server.DefaultHubLifetimeManager.with_sip_key(st.sip_key))
-        let ids = bsignalr_server.clone_str_vec(st.connected_ids.view_of())
-        .Some((sess, idx, move lm, st.services.duplicate(), st.options.duplicate(), ids))
+        .Some((sess, idx, move lm, st.services.duplicate(), st.options.duplicate()))
     })
-    let .Some((sess, idx, lm, services, options, ids)) = move extracted else {
+    let .Some((sess, idx, lm, services, options)) = move extracted else {
         return ([], true)
     }
 
@@ -770,7 +754,7 @@ pub fn LiveHubHost.step_frame(
                         continue
                     }
                     if (try disp.dispatch_action(sess.hub_conn.duplicate(), actions[j])) is .Err(_) { () }
-                    let emitted = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+                    let emitted = disp.lifetime_manager.drain_all_outbound()
                     for k in 0..emitted.len() {
                         let (ecid, ef) = emitted[k]
                         out.push((ecid.clone(), ef.duplicate()))
@@ -790,7 +774,7 @@ pub fn LiveHubHost.step_frame(
                         continue
                     }
                     if (try disp.dispatch_action(sess.hub_conn.duplicate(), actions[j])) is .Err(_) { () }
-                    let emitted = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+                    let emitted = disp.lifetime_manager.drain_all_outbound()
                     for k in 0..emitted.len() {
                         let (ecid, ef) = emitted[k]
                         out.push((ecid.clone(), ef.duplicate()))
@@ -804,11 +788,11 @@ pub fn LiveHubHost.step_frame(
                         let err_cp: Option<str> = match error { .Some(s) => .Some(s.clone()), .None => .None }
                         sess.upload_errors.insert(stream_id.clone(), err_cp)
                         sess.upload_done.insert(stream_id.clone(), true)
-                        flush_ready_live_uploads(mut sess, mut disp, ids.view_of(), mut out)
+                        flush_ready_live_uploads(mut sess, mut disp, mut out)
                         continue
                     }
                     if (try disp.dispatch_action(sess.hub_conn.duplicate(), actions[j])) is .Err(_) { () }
-                    let emitted = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+                    let emitted = disp.lifetime_manager.drain_all_outbound()
                     for k in 0..emitted.len() {
                         let (ecid, ef) = emitted[k]
                         out.push((ecid.clone(), ef.duplicate()))
@@ -819,7 +803,7 @@ pub fn LiveHubHost.step_frame(
                         continue
                     }
                     if (try disp.dispatch_action(sess.hub_conn.duplicate(), actions[j])) is .Err(_) { () }
-                    let emitted = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+                    let emitted = disp.lifetime_manager.drain_all_outbound()
                     for k in 0..emitted.len() {
                         let (ecid, ef) = emitted[k]
                         out.push((ecid.clone(), ef.duplicate()))
@@ -830,7 +814,7 @@ pub fn LiveHubHost.step_frame(
                         continue
                     }
                     if (try disp.dispatch_action(sess.hub_conn.duplicate(), actions[j])) is .Err(_) { () }
-                    let emitted = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+                    let emitted = disp.lifetime_manager.drain_all_outbound()
                     for k in 0..emitted.len() {
                         let (ecid, ef) = emitted[k]
                         out.push((ecid.clone(), ef.duplicate()))
@@ -847,7 +831,7 @@ pub fn LiveHubHost.step_frame(
                 }
                 _ => {
                     if (try disp.dispatch_action(sess.hub_conn.duplicate(), actions[j])) is .Err(_) { () }
-                    let emitted = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+                    let emitted = disp.lifetime_manager.drain_all_outbound()
                     for k in 0..emitted.len() {
                         let (ecid, ef) = emitted[k]
                         out.push((ecid.clone(), ef.duplicate()))
@@ -858,7 +842,7 @@ pub fn LiveHubHost.step_frame(
                 sess.lifetime_connected = true
                 let conn_res = try disp.on_connected(sess.hub_conn.duplicate())
                 sess.hub_connected = true
-                let emitted_conn = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+                let emitted_conn = disp.lifetime_manager.drain_all_outbound()
                 for k in 0..emitted_conn.len() {
                     let (ecid, ef) = emitted_conn[k]
                     out.push((ecid.clone(), ef.duplicate()))
@@ -886,7 +870,7 @@ pub fn LiveHubHost.step_frame(
 
     if closed_now && sess.hub_connected {
         if (try disp.on_disconnected(sess.hub_conn.duplicate(), .None)) is .Err(_) { () }
-        let emitted_disc = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+        let emitted_disc = disp.lifetime_manager.drain_all_outbound()
         for k in 0..emitted_disc.len() {
             let (ecid, ef) = emitted_disc[k]
             out.push((ecid.clone(), ef.duplicate()))
@@ -928,7 +912,7 @@ pub fn LiveHubHost.disconnect(
     conn_id: str,
     now_ms: i64,
 ) -> Vec<(str, bsignalr_server.RawFrame)> {
-    let extracted = std.sync.Shared.with_mutex(h.inner, |mut st: LiveHubState| -> Option<(LiveHubSession, u64, bsignalr_server.DefaultHubLifetimeManager, bsignalr_server.ServiceProvider, bsignalr_server.HubOptions, Vec<str>)> {
+    let extracted = std.sync.Shared.with_mutex(h.inner, |mut st: LiveHubState| -> Option<(LiveHubSession, u64, bsignalr_server.DefaultHubLifetimeManager, bsignalr_server.ServiceProvider, bsignalr_server.HubOptions)> {
         let .Some(idx) = st.index.remove(conn_id) else {
             return .None
         }
@@ -937,11 +921,10 @@ pub fn LiveHubHost.disconnect(
             remove_connected_id(mut st, conn_id)
             return .None
         }
-        let ids = bsignalr_server.clone_str_vec(st.connected_ids.view_of())
         let lm = std.mem.replace(mut st.lifetime_manager, bsignalr_server.DefaultHubLifetimeManager.with_sip_key(st.sip_key))
-        .Some((sess, idx, move lm, st.services.duplicate(), st.options.duplicate(), ids))
+        .Some((sess, idx, move lm, st.services.duplicate(), st.options.duplicate()))
     })
-    let .Some((sess, idx, lm, services, options, ids)) = move extracted else {
+    let .Some((sess, idx, lm, services, options)) = move extracted else {
         return []
     }
 
@@ -959,7 +942,7 @@ pub fn LiveHubHost.disconnect(
     let disp = build_temp_dispatcher(h.descriptor, options, services, h.sip_key, move lm)
     if sess.hub_connected {
         if (try disp.on_disconnected(sess.hub_conn.duplicate(), .None)) is .Err(_) { () }
-        let emitted = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+        let emitted = disp.lifetime_manager.drain_all_outbound()
         for k in 0..emitted.len() {
             let (ecid, ef) = emitted[k]
             out.push((ecid.clone(), ef.duplicate()))

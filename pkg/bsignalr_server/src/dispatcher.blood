@@ -40,6 +40,7 @@ pub struct DefaultHubDispatcher {
     pub options: HubOptions
     pub services: ServiceProvider
     pub lifetime_manager: DefaultHubLifetimeManager
+    pub record_activities: bool
     priv filters: Vec<HubFilterHooks>
     priv activities: Vec<HubActivityEvent>
     priv connections: std.SecureMap<str, ConnectionDispatchState>
@@ -70,6 +71,7 @@ pub fn DefaultHubDispatcher.with_sip_key(
         options: options.duplicate()
         services: services.duplicate()
         lifetime_manager: DefaultHubLifetimeManager.with_sip_key(sip_key)
+        record_activities: true
         filters: []
         activities: []
         connections: std.SecureMap.with_key(sip_key)
@@ -125,6 +127,9 @@ priv fn DefaultHubDispatcher.emit_activity(
     headers: Map<str, str>,
     error: Option<ServerError>,
 ) {
+    if !d.record_activities {
+        return
+    }
     let tags: Map<str, str> = Map.new()
     tags.insert("rpc.system", "signalr")
     tags.insert("rpc.service", d.descriptor.hub_name.clone())
@@ -428,28 +433,30 @@ priv fn DefaultHubDispatcher.write_server_message(
     msg: ServerHubMessage,
 ) {
     let cid = connection.connection_id.clone()
-    let buffered_frame: Option<RawFrame> = .None
-    let handled_by_buf = false
-    if d.connections.remove(cid.clone()) is .Some(st) {
-        match std.mem.replace(mut st.message_buffer, .None) {
-            .Some(buf) => {
-                handled_by_buf = true
-                let frame_res: Result<RawFrame, ServerError> = try {
-                    let rf = buf.prepare_write(msg.duplicate(), CancellationToken.none())?
-                    Result.Ok(move rf)
-                } catch {
-                    e => Result.Err(e)
-                }
-                if frame_res is .Ok(frame) {
-                    buffered_frame = .Some(move frame)
-                }
-                st.message_buffer = .Some(move buf)
-            }
-            .None => {}
-        }
-        d.connections.insert(cid.clone(), move st)
+    let has_buf = match d.connections.get_view_str(cid) {
+        .Some(st) => st.message_buffer.is_some()
+        .None => false
     }
-    if handled_by_buf {
+    if has_buf {
+        let buffered_frame: Option<RawFrame> = .None
+        if d.connections.remove(cid.clone()) is .Some(st) {
+            match std.mem.replace(mut st.message_buffer, .None) {
+                .Some(buf) => {
+                    let frame_res: Result<RawFrame, ServerError> = try {
+                        let rf = buf.prepare_write(msg.duplicate(), CancellationToken.none())?
+                        Result.Ok(move rf)
+                    } catch {
+                        e => Result.Err(e)
+                    }
+                    if frame_res is .Ok(frame) {
+                        buffered_frame = .Some(move frame)
+                    }
+                    st.message_buffer = .Some(move buf)
+                }
+                .None => {}
+            }
+            d.connections.insert(cid.clone(), move st)
+        }
         if buffered_frame is .Some(frame) {
             let _ = d.lifetime_manager.push_raw_frame(cid, frame)
         }
@@ -1087,6 +1094,116 @@ priv fn DefaultHubDispatcher.execute_invoke_hub(
     headers: Map<str, str>,
     move upload_receivers: Vec<ClientStreamReceiver>,
 ) needs { AuthorizationPolicyProvider, HubAuthorizationService } fails { ServerError } {
+    if d.filters.is_empty() {
+        let decoded_res: Result<Vec<EncodedArg>, ServerError> = try {
+            let a = decode_payload_args(arguments.view_of())?
+            Result.Ok(move a)
+        } catch {
+            e => Result.Err(e)
+        }
+        let encoded_args = match decoded_res {
+            .Ok(a) => a
+            .Err(err) => {
+                let resolved_name = match d.descriptor.get_method(target.clone()) {
+                    .Some(m) => m.name
+                    .None => target.clone()
+                }
+                if invocation_id is .Some(inv_id) {
+                    d.write_server_message(connection.duplicate(), .Completion {
+                        invocation_id: inv_id.clone()
+                        outcome: .Error { message: err.wire_message(d.options.detailed_errors_enabled()) }
+                    })
+                }
+                if d.record_activities {
+                    d.emit_activity(connection, resolved_name, headers, .Some(err.clone()))
+                }
+                fail err.clone()
+            }
+        }
+        let resolved_name = target.clone()
+        let call_res: Result<Option<EncodedArg>, ServerError> = match d.descriptor.get_method(target.clone()) {
+            .None => .Err(.MethodNotFound { name: target.clone() })
+            .Some(method) => {
+                resolved_name = method.name.clone()
+                let auth_res: Result<(), ServerError> = try {
+                    let pol_opt = method.get_authorization_policy()?
+                    if pol_opt is .Some(policy) {
+                        let resource = HubInvocationResource {
+                            hub_name: d.descriptor.hub_name.clone()
+                            method_name: method.name.clone()
+                            connection_id: connection.connection_id.clone()
+                            properties: Map.new()
+                        }
+                        let allowed = HubAuthorizationService.authorize(
+                            connection.user.duplicate(),
+                            .Some(resource),
+                            policy,
+                        )?
+                        if !allowed {
+                            fail .Unauthorized {
+                                message: "Failed to invoke '${method.name}' because user is unauthorized."
+                            }
+                        }
+                    }
+                    Result.Ok(())
+                } catch {
+                    e => Result.Err(e.clone())
+                }
+                match auth_res {
+                    .Err(err) => .Err(err)
+                    .Ok(()) => {
+                        if method.stream_parameter_count != upload_receivers.len() {
+                            .Err(.InvalidArguments {
+                                message: "Method '${method.name}' expects ${method.stream_parameter_count} stream(s), received ${upload_receivers.len()}."
+                            })
+                        } else {
+                            let mctx = HubMethodContext.new(connection.duplicate(), d.services.duplicate())
+                            let r: Result<Option<EncodedArg>, ServerError> = try {
+                                let val = method.invoke_unary(
+                                    mut mctx,
+                                    encoded_args.view_of(),
+                                    mut upload_receivers,
+                                )?
+                                Result.Ok(move val)
+                            } catch {
+                                e => Result.Err(e.clone())
+                            }
+                            d.flush_method_context(mut mctx)
+                            r
+                        }
+                    }
+                }
+            }
+        }
+        if d.record_activities {
+            let act_err: Option<ServerError> = match call_res.clone() { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+            d.emit_activity(connection.duplicate(), resolved_name, headers, act_err)
+        }
+        match call_res {
+            .Ok(val) => {
+                if invocation_id is .Some(inv_id) {
+                    let comp_outcome: ServerCompletionOutcome = match val {
+                        .Some(v) => .Value { value: v }
+                        .None => .Void
+                    }
+                    d.write_server_message(connection, .Completion {
+                        invocation_id: inv_id.clone()
+                        outcome: comp_outcome
+                    })
+                }
+                return
+            }
+            .Err(err) => {
+                if invocation_id is .Some(inv_id) {
+                    d.write_server_message(connection, .Completion {
+                        invocation_id: inv_id.clone()
+                        outcome: .Error { message: err.wire_message(d.options.detailed_errors_enabled()) }
+                    })
+                }
+                fail err
+            }
+        }
+    }
     let resolved_name = match d.descriptor.get_method(target.clone()) {
         .Some(m) => m.name
         .None => target.clone()

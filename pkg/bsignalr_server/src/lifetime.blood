@@ -32,6 +32,7 @@ pub struct DefaultHubLifetimeManager {
     pub groups: HubGroupList
     pub client_results: ClientResultsManager
     priv outboxes: std.SecureMap<str, Vec<RawFrame>>
+    priv dirty_outboxes: Vec<str>
     priv fail_writes: std.SecureMap<str, str>
     priv next_invocation_id: u64
     priv sip_key: std.crypto.SipKey
@@ -56,6 +57,7 @@ pub fn DefaultHubLifetimeManager.with_sip_key(sip_key: std.crypto.SipKey) -> Def
         groups: HubGroupList.with_sip_key(sip_key)
         client_results: ClientResultsManager.with_sip_key(sip_key)
         outboxes: std.SecureMap.with_key(sip_key)
+        dirty_outboxes: []
         fail_writes: std.SecureMap.with_key(sip_key)
         next_invocation_id: 1
         sip_key
@@ -90,12 +92,18 @@ pub fn DefaultHubLifetimeManager.push_raw_frame(
     }
     match m.outboxes.index_of_str_opt(conn_id.clone()) {
         .Some(idx) => {
+            let was_empty = false
             m.outboxes.with_value_mut(idx) { mut q =>
+                was_empty = q.is_empty()
                 q.push(frame.duplicate())
+            }
+            if was_empty {
+                m.dirty_outboxes.push(conn_id.clone())
             }
         }
         .None => {
             m.outboxes.insert(conn_id.clone(), [frame.duplicate()])
+            m.dirty_outboxes.push(conn_id.clone())
         }
     }
     true
@@ -115,6 +123,30 @@ pub fn DefaultHubLifetimeManager.try_read(
             q.reverse()
             out = try { Option.Some(q.pop()?) } catch { std.NotFound { .. } => Option.None }
             q.reverse()
+        }
+    }
+    out
+}
+
+/// Drains all non-empty outboxes across all connections in O(dirty) time.
+pub fn DefaultHubLifetimeManager.drain_all_outbound(
+    mut m: DefaultHubLifetimeManager,
+) -> Vec<(str, RawFrame)> {
+    let dirty = std.mem.take(mut m.dirty_outboxes)
+    if dirty.is_empty() {
+        return []
+    }
+    let out: Vec<(str, RawFrame)> = Vec.with_capacity(dirty.len())
+    for i in 0..dirty.len() {
+        let cid = dirty[i].clone()
+        if m.outboxes.index_of_str_opt(cid.clone()) is .Some(idx) {
+            let frames: Vec<RawFrame> = []
+            m.outboxes.with_value_mut(idx) { mut q =>
+                frames = std.mem.take(mut q)
+            }
+            for j in 0..frames.len() {
+                out.push((cid.clone(), frames[j].duplicate()))
+            }
         }
     }
     out
