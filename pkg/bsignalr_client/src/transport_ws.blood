@@ -32,14 +32,22 @@ priv fn ws_random_nonce() -> [u8; 16] needs { std.sys.Random } fails { Error } {
     out
 }
 
-priv fn ws_random_mask() -> [u8; 4] needs { std.sys.Random } fails { Error } {
-    let raw = try { std.sys.Random.bytes(4u64)? } catch {
-        err => fail Error.transport_failure(.Some(.WebSockets), "random mask failed: $err")
+priv const WS_MASK_POOL_BYTES: u64 = 4_096u64
+
+priv fn ws_next_mask(mut pool: Vec<u8>, mut pos: u64) -> [u8; 4] needs { std.sys.Random } fails { Error } {
+    if pos + 4u64 > pool.len() {
+        let raw = try { std.sys.Random.bytes(WS_MASK_POOL_BYTES)? } catch {
+            err => fail Error.transport_failure(.Some(.WebSockets), "random mask failed: $err")
+        }
+        if raw.len() < 4u64 {
+            fail Error.transport_failure(.Some(.WebSockets), "short random mask")
+        }
+        pool = move raw
+        pos = 0u64
     }
-    if raw.len() < 4u64 {
-        fail Error.transport_failure(.Some(.WebSockets), "short random mask")
-    }
-    [raw[0], raw[1], raw[2], raw[3]]
+    let m: [u8; 4] = [pool[pos], pool[pos + 1u64], pool[pos + 2u64], pool[pos + 3u64]]
+    pos += 4u64
+    m
 }
 
 priv fn ws_interest(want_write: bool) -> std.sys.Interest {
@@ -184,20 +192,23 @@ priv fn ws_connect_fd_nonblocking(
 priv fn ws_flush_tx(
     fd: std.os.Fd,
     mut client: http.WsClient,
+    mut tx_scratch: std.bytes.Bytes,
+    mut mask_pool: Vec<u8>,
+    mut mask_pos: u64,
 ) -> bool
     needs { std.sys.Net, std.sys.Random }
     fails { Error } {
     while client.has_pending_reply() {
-        let mask = ws_random_mask()?
+        let mask = ws_next_mask(mut mask_pool, mut mask_pos)?
         let _ = client.encode_next_reply(mask)
     }
     while client.has_tx() {
         let tx = client.tx_view()
         if tx.is_empty() { break }
-        let buf = std.bytes.Bytes.with_capacity(tx.len())
-        buf.push_bytes(tx)
+        tx_scratch.clear()
+        tx_scratch.push_bytes(tx)
         let sent_res: Result<u64, std.sys.IoError> = try {
-            .Ok(std.sys.Net.send_from(fd, buf, 0u64)?)
+            .Ok(std.sys.Net.send_from(fd, tx_scratch, 0u64)?)
         } catch {
             err => .Err(err)
         }
@@ -211,26 +222,57 @@ priv fn ws_flush_tx(
     false
 }
 
+priv fn ws_send_scratch_now(
+    fd: std.os.Fd,
+    mut client: http.WsClient,
+    tx_scratch: std.bytes.Bytes,
+) -> bool
+    needs { std.sys.Net }
+    fails { Error } {
+    let total = tx_scratch.len()
+    let sent: u64 = 0u64
+    while sent < total {
+        let sent_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, tx_scratch, sent)?)
+        } catch {
+            err => .Err(err)
+        }
+        match sent_res {
+            .Ok(0u64) => {
+                client.push_unsent_tx(tx_scratch.view_range(sent, total))
+                return true
+            }
+            .Ok(n) => sent += n
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                client.push_unsent_tx(tx_scratch.view_range(sent, total))
+                return true
+            }
+            .Err(err) => fail Error.transport_failure(.Some(.WebSockets), "WebSocket send failed: $err")
+        }
+    }
+    false
+}
+
 priv fn ws_convert_events(
-    events: [http.WsEvent],
+    move events: Vec<http.WsEvent>,
     mut pending: Vec<TransportFrame>,
 ) -> bool {
     let opened = false
-    for i in 0u64..events.len() {
-        match events[i] {
+    for ev in move events {
+        match move ev {
             http.WsEvent.Opened { .. } => opened = true
             http.WsEvent.Message(http.WsMessage.Text(text)) => {
-                pending.push(.Text { text: text.clone() })
+                pending.push(.Text { text })
             }
             http.WsEvent.Message(http.WsMessage.Binary(bytes)) => {
-                pending.push(.Binary { bytes: copy_bytes(bytes.view_of()) })
+                pending.push(.Binary { bytes })
             }
             http.WsEvent.Ping(_) | http.WsEvent.Pong(_) => ()
             http.WsEvent.Closed(http.WsClosed.Clean(http.WsClose.NoStatus)) => {
                 pending.push(.Closed { clean: true, code: 1005u16, reason: "" })
             }
             http.WsEvent.Closed(http.WsClosed.Clean(http.WsClose.Status { code, reason })) => {
-                pending.push(.Closed { clean: true, code, reason: reason.clone() })
+                pending.push(.Closed { clean: true, code, reason })
             }
             http.WsEvent.Closed(http.WsClosed.Abnormal) => {
                 pending.push(.Closed { clean: false, code: 1006u16, reason: "unexpected EOF" })
@@ -254,11 +296,16 @@ pub linear struct WsSession {
     priv cancel_src: std.sync.WaitSource
     priv cancel_sig: Option<std.sync.InboxSignal>
     priv timer_src: std.sync.WaitSource
+    priv last_timer_ms: u64
     priv liveness: bsignalr_protocol.LivenessTracker
     priv protocol: bsignalr_protocol.HubProtocolKind
     priv want_write: bool
     priv pending: Vec<TransportFrame>
+    priv pending_head: u64
     priv rx_buf: std.bytes.Bytes
+    priv tx_scratch: std.bytes.Bytes
+    priv mask_pool: Vec<u8>
+    priv mask_pos: u64
     priv closed: bool
 }
 
@@ -275,16 +322,41 @@ pub fn WsSession.cancel_signal(s: WsSession) -> Option<std.sync.InboxSignal> {
     }
 }
 
-priv fn ws_rearm_io(
+priv fn ws_rearm_io_if_changed(
     mut slot: std.sync.IoSlot,
     fd: std.os.Fd,
     mut io_src: std.sync.WaitSource,
-    want_write: bool,
+    mut cur_want_write: bool,
+    new_want_write: bool,
 ) needs { std.sys.Poll } fails { Error } {
+    if cur_want_write == new_want_write {
+        return
+    }
     let _ = try { slot.remove(io_src)? } catch { std.sys.IoError { .. } => false }
-    io_src = try { slot.io(fd.borrow(), ws_interest(want_write))? } catch {
+    io_src = try { slot.io(fd.borrow(), ws_interest(new_want_write))? } catch {
         err => fail Error.transport_failure(.Some(.WebSockets), "poll rearm failed: $err")
     }
+    cur_want_write = new_want_write
+}
+
+priv fn ws_pop_pending(mut pending: Vec<TransportFrame>, mut head: u64) -> Option<TransportFrame> {
+    if head >= pending.len() {
+        return .None
+    }
+    let frame = std.mem.replace(mut pending[head], .Text { text: "" })
+    head += 1u64
+    if head >= pending.len() {
+        pending.clear()
+        head = 0u64
+    } else if head >= 256u64 && head * 2u64 >= pending.len() {
+        let rest: Vec<TransportFrame> = Vec.with_capacity(pending.len() - head)
+        for i in head..pending.len() {
+            rest.push(std.mem.replace(mut pending[i], .Text { text: "" }))
+        }
+        pending = move rest
+        head = 0u64
+    }
+    .Some(move frame)
 }
 
 priv fn ws_read_and_receive(
@@ -309,7 +381,7 @@ priv fn ws_read_and_receive(
             .Ok(0u64) => {
                 let events: Vec<http.WsEvent> = []
                 client.on_eof(mut events)
-                if ws_convert_events(events.view_of(), mut pending) {
+                if ws_convert_events(move events, mut pending) {
                     opened = true
                 }
                 got_eof = true
@@ -323,7 +395,7 @@ priv fn ws_read_and_receive(
                     err => fail Error.protocol("WebSocket frame error: $err")
                 }
                 liveness.on_received(ws_now_ms())
-                if ws_convert_events(events.view_of(), mut pending) {
+                if ws_convert_events(move events, mut pending) {
                     opened = true
                 }
             }
@@ -382,9 +454,13 @@ pub fn WsSession.open(
     let cancel_sig = slot.inbox_signal(cancel_src)
     let now_ms = ws_now_ms()
     let liveness = bsignalr_protocol.LivenessTracker.new(liveness_cfg, now_ms)
-    let timer_ns = liveness.ping_deadline() * 1_000_000u64
+    let last_timer_ms = liveness.ping_deadline()
+    let timer_ns = last_timer_ms * 1_000_000u64
     let timer_src = slot.timer(timer_ns)
-    let want_write = try { ws_flush_tx(fd, mut client)? } catch {
+    let tx_scratch = std.bytes.Bytes.with_capacity(16_384u64)
+    let mask_pool: Vec<u8> = []
+    let mask_pos: u64 = 0u64
+    let want_write = try { ws_flush_tx(fd, mut client, mut tx_scratch, mut mask_pool, mut mask_pos)? } catch {
         err => {
             let _ = slot.remove_chan(move cmd_src)
             let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
@@ -407,7 +483,7 @@ pub fn WsSession.open(
         }
     }
     let pending: Vec<TransportFrame> = []
-    let rx_buf = std.bytes.Bytes.with_capacity(16_384u64)
+    let rx_buf = std.bytes.Bytes.with_capacity(65_536u64)
     let hs_deadline = ws_deadline_ns(req.connect_timeout_ms)
     let opened = false
     while !opened {
@@ -457,7 +533,7 @@ pub fn WsSession.open(
                 fail Error.canceled("upgrade canceled")
             }
             .Some(_) => {
-                want_write = try { ws_flush_tx(fd, mut client)? } catch {
+                let new_ww = try { ws_flush_tx(fd, mut client, mut tx_scratch, mut mask_pool, mut mask_pos)? } catch {
                     err => {
                         let _ = try { slot.remove(io_src)? } catch { std.sys.IoError { .. } => false }
                         let _ = slot.remove_chan(move cmd_src)
@@ -477,6 +553,15 @@ pub fn WsSession.open(
                 match step_res {
                     .Ok((did_open, got_eof)) => {
                         if did_open || client.phase() is http.WsPhase.Open {
+                            let _rearmed: bool = try {
+                                ws_rearm_io_if_changed(mut slot, fd, mut io_src, mut want_write, new_ww)?
+                                true
+                            } catch {
+                                err => {
+                                    let _ = err.message
+                                    false
+                                }
+                            }
                             opened = true
                         } else if got_eof {
                             let _ = try { slot.remove(io_src)? } catch { std.sys.IoError { .. } => false }
@@ -489,7 +574,7 @@ pub fn WsSession.open(
                             fail Error.handshake("server closed connection before completing WebSocket upgrade")
                         } else {
                             let _rearmed: bool = try {
-                                ws_rearm_io(mut slot, fd, mut io_src, want_write)?
+                                ws_rearm_io_if_changed(mut slot, fd, mut io_src, mut want_write, new_ww)?
                                 true
                             } catch {
                                 err => {
@@ -513,15 +598,6 @@ pub fn WsSession.open(
             }
         }
     }
-    let _rearmed_final: bool = try {
-        ws_rearm_io(mut slot, fd, mut io_src, want_write)?
-        true
-    } catch {
-        err => {
-            let _ = err.message
-            false
-        }
-    }
     WsSession {
         fd
         client
@@ -534,11 +610,16 @@ pub fn WsSession.open(
         cancel_src
         cancel_sig
         timer_src
+        last_timer_ms
         liveness
         protocol: req.protocol
         want_write
         pending
+        pending_head: 0u64
         rx_buf
+        tx_scratch
+        mask_pool
+        mask_pos
         closed: false
     }
 }
@@ -596,18 +677,51 @@ pub fn WsSession.send(mut s: WsSession, frame: TransportFrame)
     if s.closed {
         fail Error.closed_locally()
     }
-    let mask = ws_random_mask()?
-    let should_close = match frame {
-        .Text { text } => ws_apply_cmd(mut s.client, .SendText { text: text.clone() }, mask)?
-        .Binary { bytes } => ws_apply_cmd(mut s.client, .SendBinary { bytes: copy_bytes(bytes.view_of()) }, mask)?
-        .Closed { .. } => ws_apply_cmd(mut s.client, .Close, mask)?
+    let mask = ws_next_mask(mut s.mask_pool, mut s.mask_pos)?
+    let fast_direct = !s.client.has_tx() && !s.client.has_pending_reply() && s.client.phase() is http.WsPhase.Open
+    let new_ww: bool = if fast_direct {
+        match frame {
+            .Text { text } => {
+                s.tx_scratch.clear()
+                try { s.client.send_text_into(text, mask, mut s.tx_scratch)? } catch {
+                    err => fail Error.transport_failure(.Some(.WebSockets), "send_text failed: $err")
+                }
+                ws_send_scratch_now(s.fd, mut s.client, s.tx_scratch)?
+            }
+            .Binary { bytes } => {
+                s.tx_scratch.clear()
+                http.ws_encode_frame_into(mut s.tx_scratch, true, http.WS_OPCODE_BINARY, bytes.view_of(), .Some(mask))
+                ws_send_scratch_now(s.fd, mut s.client, s.tx_scratch)?
+            }
+            .Closed { .. } => {
+                let _ = ws_apply_cmd(mut s.client, .Close, mask)?
+                s.closed = true
+                ws_flush_tx(s.fd, mut s.client, mut s.tx_scratch, mut s.mask_pool, mut s.mask_pos)?
+            }
+        }
+    } else {
+        let should_close = match frame {
+            .Text { text } => {
+                try { s.client.send_text(text, mask)? } catch {
+                    err => fail Error.transport_failure(.Some(.WebSockets), "send_text failed: $err")
+                }
+                false
+            }
+            .Binary { bytes } => {
+                try { s.client.send_binary(bytes.view_of(), mask)? } catch {
+                    err => fail Error.transport_failure(.Some(.WebSockets), "send_binary failed: $err")
+                }
+                false
+            }
+            .Closed { .. } => ws_apply_cmd(mut s.client, .Close, mask)?
+        }
+        if should_close {
+            s.closed = true
+        }
+        ws_flush_tx(s.fd, mut s.client, mut s.tx_scratch, mut s.mask_pool, mut s.mask_pos)?
     }
-    s.want_write = ws_flush_tx(s.fd, mut s.client)?
     s.liveness.on_sent(ws_now_ms())
-    ws_rearm_io(mut s.slot, s.fd, mut s.io_src, s.want_write)?
-    if should_close {
-        s.closed = true
-    }
+    ws_rearm_io_if_changed(mut s.slot, s.fd, mut s.io_src, mut s.want_write, new_ww)?
 }
 
 /// Waits up to `timeout_ms` via `std.sync.wait_any` multiplexing cancel inbox, outbound command
@@ -615,14 +729,8 @@ pub fn WsSession.send(mut s: WsSession, frame: TransportFrame)
 pub fn WsSession.recv(mut s: WsSession, timeout_ms: u64) -> Option<TransportFrame>
     needs { std.sys.Net, std.sys.Poll, std.sys.Random }
     fails { Error } {
-    if !s.pending.is_empty() {
-        let first = s.pending[0].duplicate()
-        let rest: Vec<TransportFrame> = Vec.with_capacity(s.pending.len())
-        for i in 1u64..s.pending.len() {
-            rest.push(s.pending[i].duplicate())
-        }
-        s.pending = rest
-        return .Some(first)
+    if ws_pop_pending(mut s.pending, mut s.pending_head) is .Some(frame) {
+        return .Some(move frame)
     }
     if s.closed {
         return .Some(.Closed { clean: true, code: 1000u16, reason: "" })
@@ -630,21 +738,26 @@ pub fn WsSession.recv(mut s: WsSession, timeout_ms: u64) -> Option<TransportFram
     let deadline = ws_deadline_ns(timeout_ms)
     loop {
         let next_t = s.liveness.ping_deadline()
-        let _ = s.slot.set_timer(s.timer_src, next_t * 1_000_000u64)
-        let sources: Vec<std.sync.WaitSource> = if s.cmd_closed {
-            [s.cancel_src, s.io_src, s.timer_src]
-        } else {
-            [s.cancel_src, s.io_src, s.cmd_src.source(), s.timer_src]
+        if next_t != s.last_timer_ms {
+            let _ = s.slot.set_timer(s.timer_src, next_t * 1_000_000u64)
+            s.last_timer_ms = next_t
         }
-        let ready: Option<u32> = try {
-            std.sync.wait_any(
-                mut s.slot,
-                sources.view_of(),
-                deadline,
-            )?
-        } catch {
-            std.sys.IoError { .. } => fail Error.transport_failure(.Some(.WebSockets), "wait_any failed")
-            std.tasks.Cancelled { .. } => fail Error.canceled("WebSocket receive canceled")
+        let ready: Option<u32> = if s.cmd_closed {
+            let srcs: [std.sync.WaitSource; 3] = [s.cancel_src, s.io_src, s.timer_src]
+            try {
+                std.sync.wait_any(mut s.slot, srcs, deadline)?
+            } catch {
+                std.sys.IoError { .. } => fail Error.transport_failure(.Some(.WebSockets), "wait_any failed")
+                std.tasks.Cancelled { .. } => fail Error.canceled("WebSocket receive canceled")
+            }
+        } else {
+            let srcs: [std.sync.WaitSource; 4] = [s.cancel_src, s.io_src, s.cmd_src.source(), s.timer_src]
+            try {
+                std.sync.wait_any(mut s.slot, srcs, deadline)?
+            } catch {
+                std.sys.IoError { .. } => fail Error.transport_failure(.Some(.WebSockets), "wait_any failed")
+                std.tasks.Cancelled { .. } => fail Error.canceled("WebSocket receive canceled")
+            }
         }
         let winner = match ready {
             .None => return .None
@@ -661,7 +774,7 @@ pub fn WsSession.recv(mut s: WsSession, timeout_ms: u64) -> Option<TransportFram
                 loop {
                     match s.slot.chan_recv(s.cmd_src) {
                         .Ok(cmd) => {
-                            let mask = ws_random_mask()?
+                            let mask = ws_next_mask(mut s.mask_pool, mut s.mask_pos)?
                             if ws_apply_cmd(mut s.client, cmd, mask)? {
                                 s.closed = true
                             }
@@ -674,14 +787,18 @@ pub fn WsSession.recv(mut s: WsSession, timeout_ms: u64) -> Option<TransportFram
                         .Err(std.sync.TryRecvError.Empty) => break
                     }
                 }
-                s.want_write = ws_flush_tx(s.fd, mut s.client)?
-                ws_rearm_io(mut s.slot, s.fd, mut s.io_src, s.want_write)?
+                let new_ww = ws_flush_tx(s.fd, mut s.client, mut s.tx_scratch, mut s.mask_pool, mut s.mask_pos)?
+                ws_rearm_io_if_changed(mut s.slot, s.fd, mut s.io_src, mut s.want_write, new_ww)?
                 if s.closed {
                     return .Some(.Closed { clean: true, code: 1000u16, reason: "" })
                 }
             }
             1u32 => {
-                s.want_write = ws_flush_tx(s.fd, mut s.client)?
+                let new_ww = if s.client.has_pending_reply() || s.client.has_tx() {
+                    ws_flush_tx(s.fd, mut s.client, mut s.tx_scratch, mut s.mask_pool, mut s.mask_pos)?
+                } else {
+                    false
+                }
                 let (_, got_eof) = ws_read_and_receive(
                     s.fd,
                     mut s.client,
@@ -690,20 +807,14 @@ pub fn WsSession.recv(mut s: WsSession, timeout_ms: u64) -> Option<TransportFram
                     mut s.liveness,
                 )?
                 if s.client.has_pending_reply() || s.client.has_tx() {
-                    s.want_write = ws_flush_tx(s.fd, mut s.client)?
+                    new_ww = ws_flush_tx(s.fd, mut s.client, mut s.tx_scratch, mut s.mask_pool, mut s.mask_pos)?
                 }
-                ws_rearm_io(mut s.slot, s.fd, mut s.io_src, s.want_write)?
+                ws_rearm_io_if_changed(mut s.slot, s.fd, mut s.io_src, mut s.want_write, new_ww)?
                 if got_eof {
                     s.closed = true
                 }
-                if !s.pending.is_empty() {
-                    let first = s.pending[0].duplicate()
-                    let rest: Vec<TransportFrame> = Vec.with_capacity(s.pending.len())
-                    for i in 1u64..s.pending.len() {
-                        rest.push(s.pending[i].duplicate())
-                    }
-                    s.pending = rest
-                    return .Some(first)
+                if ws_pop_pending(mut s.pending, mut s.pending_head) is .Some(frame) {
+                    return .Some(move frame)
                 }
                 if s.closed {
                     return .Some(.Closed { clean: false, code: 1006u16, reason: "unexpected EOF" })
@@ -773,15 +884,20 @@ pub fn WsSession.close(move s: WsSession)
         cancel_src: _,
         cancel_sig,
         timer_src: _,
+        last_timer_ms: _,
         liveness: _,
         protocol: _,
         want_write: _,
         pending: _,
+        pending_head: _,
         rx_buf: _,
+        tx_scratch,
+        mask_pool,
+        mask_pos,
         closed,
     } = move s
     if !closed {
-        let mask_res: Result<[u8; 4], Error> = try { .Ok(ws_random_mask()?) } catch { e => .Err(e) }
+        let mask_res: Result<[u8; 4], Error> = try { .Ok(ws_next_mask(mut mask_pool, mut mask_pos)?) } catch { e => .Err(e) }
         if mask_res is .Ok(mask) {
             let _close_ok: bool = try { client.close(http.WsClose.normal(), mask)?; true } catch {
                 http.WsError.InvalidState => false
@@ -800,7 +916,7 @@ pub fn WsSession.close(move s: WsSession)
                 http.WsError.TooLarge { .. } => false
             }
             let _flush_ok: bool = try {
-                let _ = ws_flush_tx(fd, mut client)?
+                let _ = ws_flush_tx(fd, mut client, mut tx_scratch, mut mask_pool, mut mask_pos)?
                 true
             } catch {
                 err => {
@@ -840,11 +956,16 @@ pub fn WsSession.abort(move s: WsSession)
         cancel_src: _,
         cancel_sig,
         timer_src: _,
+        last_timer_ms: _,
         liveness: _,
         protocol: _,
         want_write: _,
         pending: _,
+        pending_head: _,
         rx_buf: _,
+        tx_scratch: _,
+        mask_pool: _,
+        mask_pos: _,
         closed: _,
     } = move s
     // Remove descriptor from poller BEFORE closing fd.

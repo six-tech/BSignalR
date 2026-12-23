@@ -34,9 +34,11 @@ pub linear struct SignalRClient {
     priv invocations: InvocationRegistry
     priv callbacks: CallbackRegistry
     priv events: Vec<HubEvent>
+    priv events_head: u64
     priv event_sink: Option<std.sync.Sink<HubEvent>>
     priv liveness: bsignalr_protocol.LivenessTracker
     priv pending_frames: Vec<TransportFrame>
+    priv pending_frames_head: u64
     priv last_disconnect_error: Option<Error>
 }
 
@@ -65,9 +67,11 @@ pub fn SignalRClient.new(config: ConnectionConfiguration) -> SignalRClient
         invocations
         callbacks
         events: []
+        events_head: 0u64
         event_sink: .None
         liveness: bsignalr_protocol.LivenessTracker.new(config.liveness, 0u64)
         pending_frames: []
+        pending_frames_head: 0u64
         last_disconnect_error: .None
     }
 }
@@ -158,16 +162,23 @@ pub fn SignalRClient.unregister_callbacks(mut client: SignalRClient, target: str
 
 /// Pops the next queued `HubEvent` in arrival order, if available.
 pub fn SignalRClient.take_event(mut client: SignalRClient) -> Option<HubEvent> {
-    if client.events.is_empty() {
+    if client.events_head >= client.events.len() {
         return .None
     }
-    let first = client.events[0].duplicate()
-    let rest: Vec<HubEvent> = Vec.with_capacity(client.events.len())
-    for i in 1u64..client.events.len() {
-        rest.push(client.events[i].duplicate())
+    let first = std.mem.replace(mut client.events[client.events_head], .Paused)
+    client.events_head += 1u64
+    if client.events_head >= client.events.len() {
+        client.events.clear()
+        client.events_head = 0u64
+    } else if client.events_head >= 256u64 && client.events_head * 2u64 >= client.events.len() {
+        let rest: Vec<HubEvent> = Vec.with_capacity(client.events.len() - client.events_head)
+        for i in client.events_head..client.events.len() {
+            rest.push(std.mem.replace(mut client.events[i], .Paused))
+        }
+        client.events = move rest
+        client.events_head = 0u64
     }
-    client.events = rest
-    .Some(first)
+    .Some(move first)
 }
 
 priv fn emit_event(mut client: SignalRClient, ev: HubEvent) {
@@ -394,6 +405,7 @@ priv fn finalize_open(
     client.text_records.clear()
     client.binary_records.clear()
     client.pending_frames.clear()
+    client.pending_frames_head = 0u64
     try {
         perform_handshake(mut client, data.use_stateful_reconnect)?
     } catch {
@@ -790,13 +802,13 @@ priv fn process_transport_frame(
 pub fn SignalRClient.poll_once(mut client: SignalRClient, timeout_ms: u64) -> u64
     needs { ClientTransport, ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { Error } {
-    if !client.pending_frames.is_empty() {
-        let first = client.pending_frames[0].duplicate()
-        let rest: Vec<TransportFrame> = Vec.with_capacity(client.pending_frames.len())
-        for i in 1u64..client.pending_frames.len() {
-            rest.push(client.pending_frames[i].duplicate())
+    if client.pending_frames_head < client.pending_frames.len() {
+        let first = std.mem.replace(mut client.pending_frames[client.pending_frames_head], .Text { text: "" })
+        client.pending_frames_head += 1u64
+        if client.pending_frames_head >= client.pending_frames.len() {
+            client.pending_frames.clear()
+            client.pending_frames_head = 0u64
         }
-        client.pending_frames = rest
         return process_transport_frame(mut client, first)?
     }
     let frame_opt = recv_raw_frame(mut client.transport, timeout_ms)?
@@ -1163,6 +1175,7 @@ pub fn SignalRClient.resume_live(mut client: SignalRClient)
     client.text_records.clear()
     client.binary_records.clear()
     client.pending_frames.clear()
+    client.pending_frames_head = 0u64
     let resend_err: Option<Error> = .None
     match std.mem.replace(mut client.stateful_buffer, .None) {
         .Some(buf) => {
@@ -1270,9 +1283,11 @@ pub fn SignalRClient.close(move client: SignalRClient)
         invocations: _,
         callbacks: _,
         events: _,
+        events_head: _,
         event_sink,
         liveness: _,
         pending_frames: _,
+        pending_frames_head: _,
         last_disconnect_error: _,
     } = move client
     close_active_transport(move transport)
