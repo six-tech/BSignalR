@@ -878,6 +878,9 @@ pub fn run_ws_duplex_direct(
                                 break
                             }
                             ws.feed(read_buf.view_of())
+                            if !d.is_tls() && n < WS_READ_CHUNK_BYTES {
+                                break
+                            }
                         }
                         .Blocked => break
                         .Ended => {

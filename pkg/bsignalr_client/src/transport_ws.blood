@@ -33,6 +33,7 @@ priv fn ws_random_nonce() -> [u8; 16] needs { std.sys.Random } fails { Error } {
 }
 
 priv const WS_MASK_POOL_BYTES: u64 = 4_096u64
+priv const WS_READ_CHUNK_BYTES: u64 = 65_536u64
 priv const WS_PIPE_HIGH_WATER: u64 = 262_144u64
 priv const WS_PIPE_CHUNK_CAP: u64 = 65_536u64
 
@@ -493,11 +494,12 @@ priv fn ws_send_scratch_now(
 }
 
 priv fn ws_convert_events(
-    move events: Vec<http.WsEvent>,
+    mut events: Vec<http.WsEvent>,
     mut pending: Vec<TransportFrame>,
 ) -> bool {
     let opened = false
-    for ev in move events {
+    for ev_slot in mut events {
+        let ev = std.mem.replace(mut ev_slot, http.WsEvent.Pong([]))
         match move ev {
             http.WsEvent.Opened { .. } => opened = true
             http.WsEvent.Message(http.WsMessage.Text(text)) => {
@@ -518,6 +520,7 @@ priv fn ws_convert_events(
             }
         }
     }
+    events.clear()
     opened
 }
 
@@ -532,6 +535,7 @@ pub linear struct WsSession {
     priv cmd_src: std.sync.ChanSource<WsOutboundCmd>
     priv cmd_sink: std.sync.Sink<WsOutboundCmd>
     priv cmd_closed: bool
+    priv watch_flags: std.sync.Shared<std.sync.Atomic<u64>>
     priv cancel_src: std.sync.WaitSource
     priv cancel_sig: Option<std.sync.InboxSignal>
     priv timer_src: std.sync.WaitSource
@@ -543,6 +547,7 @@ pub linear struct WsSession {
     priv pending_head: u64
     priv rx_buf: std.bytes.Bytes
     priv tx_scratch: std.bytes.Bytes
+    priv events_scratch: Vec<http.WsEvent>
     priv mask_pool: Vec<u8>
     priv mask_pos: u64
     priv write_pipe: Option<WsWritePipe>
@@ -579,11 +584,17 @@ pub fn WsSession.detach_write_pipe(mut s: WsSession) -> Option<WsWritePipe> {
 
 /// Returns a thread-safe outbound command sink feeding this `WsSession`'s `IoSlot`.
 pub fn WsSession.command_sink(s: WsSession) -> std.sync.Sink<WsOutboundCmd> {
+    let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(s.watch_flags, |a: std.sync.Atomic<u64>| -> u64 {
+        a.fetch_or(1u64, std.sync.Ordering.Relaxed)
+    })
     s.cmd_sink.share()
 }
 
 /// Returns an immediate wake/cancel signal registered on this `WsSession`'s `IoSlot`.
 pub fn WsSession.cancel_signal(s: WsSession) -> Option<std.sync.InboxSignal> {
+    let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(s.watch_flags, |a: std.sync.Atomic<u64>| -> u64 {
+        a.fetch_or(2u64, std.sync.Ordering.Relaxed)
+    })
     match s.cancel_sig {
         .Some(sig) => .Some(sig.share())
         .None => .None
@@ -631,6 +642,7 @@ priv fn ws_read_and_receive(
     fd: std.os.Fd,
     mut client: http.WsClient,
     mut rx_buf: std.bytes.Bytes,
+    mut events: Vec<http.WsEvent>,
     mut pending: Vec<TransportFrame>,
     mut liveness: bsignalr_protocol.LivenessTracker,
 ) -> (bool, bool)
@@ -641,30 +653,33 @@ priv fn ws_read_and_receive(
     loop {
         rx_buf.clear()
         let read_res: Result<u64, std.sys.IoError> = try {
-            .Ok(std.sys.Net.recv(fd, mut rx_buf)?)
+            .Ok(std.sys.Net.recv_upto(fd, mut rx_buf, WS_READ_CHUNK_BYTES)?)
         } catch {
             err => .Err(err)
         }
         match read_res {
             .Ok(0u64) => {
-                let events: Vec<http.WsEvent> = []
+                events.clear()
                 client.on_eof(mut events)
-                if ws_convert_events(move events, mut pending) {
+                if ws_convert_events(mut events, mut pending) {
                     opened = true
                 }
                 got_eof = true
                 break
             }
-            .Ok(_) => {
-                let events: Vec<http.WsEvent> = []
+            .Ok(n) => {
+                events.clear()
                 try {
                     client.receive(rx_buf.view_of(), mut events)?
                 } catch {
                     err => fail Error.protocol("WebSocket frame error: $err")
                 }
                 liveness.on_received(ws_now_ms())
-                if ws_convert_events(move events, mut pending) {
+                if ws_convert_events(mut events, mut pending) {
                     opened = true
+                }
+                if n < WS_READ_CHUNK_BYTES {
+                    break
                 }
             }
             .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break
@@ -751,7 +766,8 @@ pub fn WsSession.open(
         }
     }
     let pending: Vec<TransportFrame> = []
-    let rx_buf = std.bytes.Bytes.with_capacity(65_536u64)
+    let rx_buf = std.bytes.Bytes.with_capacity(WS_READ_CHUNK_BYTES)
+    let events_scratch: Vec<http.WsEvent> = Vec.with_capacity(16u64)
     let hs_deadline = ws_deadline_ns(req.connect_timeout_ms)
     let opened = false
     while !opened {
@@ -814,7 +830,7 @@ pub fn WsSession.open(
                     }
                 }
                 let step_res: Result<(bool, bool), Error> = try {
-                    .Ok(ws_read_and_receive(fd, mut client, mut rx_buf, mut pending, mut liveness)?)
+                    .Ok(ws_read_and_receive(fd, mut client, mut rx_buf, mut events_scratch, mut pending, mut liveness)?)
                 } catch {
                     err => .Err(err)
                 }
@@ -875,6 +891,7 @@ pub fn WsSession.open(
         cmd_src
         cmd_sink
         cmd_closed: false
+        watch_flags: std.sync.Shared.new_atomic<u64>(0u64)
         cancel_src
         cancel_sig
         timer_src
@@ -886,6 +903,7 @@ pub fn WsSession.open(
         pending_head: 0u64
         rx_buf
         tx_scratch
+        events_scratch
         mask_pool
         mask_pos
         write_pipe: .None
@@ -1071,31 +1089,67 @@ pub fn WsSession.recv(mut s: WsSession, timeout_ms: u64) -> Option<TransportFram
     let deadline = ws_deadline_ns(timeout_ms)
     loop {
         let next_t = s.liveness.ping_deadline()
-        if next_t != s.last_timer_ms {
+        if next_t < s.last_timer_ms || (next_t > s.last_timer_ms && next_t - s.last_timer_ms >= 250u64) {
             let _ = s.slot.set_timer(s.timer_src, next_t * 1_000_000u64)
             s.last_timer_ms = next_t
         }
-        let ready: Option<u32> = if s.cmd_closed {
-            let srcs: [std.sync.WaitSource; 3] = [s.cancel_src, s.io_src, s.timer_src]
-            try {
+        let flags = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(s.watch_flags, |a: std.sync.Atomic<u64>| -> u64 {
+            a.load(std.sync.Ordering.Relaxed)
+        })
+        let use_cmd = !s.cmd_closed && (flags & 1u64) != 0u64
+        let use_cancel = (flags & 2u64) != 0u64
+        let winner: u32 = if !use_cmd && !use_cancel {
+            let srcs: [std.sync.WaitSource; 2] = [s.io_src, s.timer_src]
+            let ready: Option<u32> = try {
                 std.sync.wait_any(mut s.slot, srcs, deadline)?
             } catch {
                 std.sys.IoError { .. } => fail Error.transport_failure(.Some(.WebSockets), "wait_any failed")
                 std.tasks.Cancelled { .. } => fail Error.canceled("WebSocket receive canceled")
+            }
+            match ready {
+                .None => return .None
+                .Some(0u32) => 1u32
+                .Some(_) => 3u32
+            }
+        } else if !use_cmd {
+            let srcs: [std.sync.WaitSource; 3] = [s.cancel_src, s.io_src, s.timer_src]
+            let ready: Option<u32> = try {
+                std.sync.wait_any(mut s.slot, srcs, deadline)?
+            } catch {
+                std.sys.IoError { .. } => fail Error.transport_failure(.Some(.WebSockets), "wait_any failed")
+                std.tasks.Cancelled { .. } => fail Error.canceled("WebSocket receive canceled")
+            }
+            match ready {
+                .None => return .None
+                .Some(0u32) => 0u32
+                .Some(1u32) => 1u32
+                .Some(_) => 3u32
+            }
+        } else if !use_cancel {
+            let srcs: [std.sync.WaitSource; 3] = [s.io_src, s.cmd_src.source(), s.timer_src]
+            let ready: Option<u32> = try {
+                std.sync.wait_any(mut s.slot, srcs, deadline)?
+            } catch {
+                std.sys.IoError { .. } => fail Error.transport_failure(.Some(.WebSockets), "wait_any failed")
+                std.tasks.Cancelled { .. } => fail Error.canceled("WebSocket receive canceled")
+            }
+            match ready {
+                .None => return .None
+                .Some(0u32) => 1u32
+                .Some(1u32) => 2u32
+                .Some(_) => 3u32
             }
         } else {
             let srcs: [std.sync.WaitSource; 4] = [s.cancel_src, s.io_src, s.cmd_src.source(), s.timer_src]
-            try {
+            let ready: Option<u32> = try {
                 std.sync.wait_any(mut s.slot, srcs, deadline)?
             } catch {
                 std.sys.IoError { .. } => fail Error.transport_failure(.Some(.WebSockets), "wait_any failed")
                 std.tasks.Cancelled { .. } => fail Error.canceled("WebSocket receive canceled")
             }
-        }
-        let winner = match ready {
-            .None => return .None
-            .Some(idx) => {
-                if s.cmd_closed && idx >= 2u32 { 3u32 } else { idx }
+            match ready {
+                .None => return .None
+                .Some(idx) => idx
             }
         }
         match winner {
@@ -1136,6 +1190,7 @@ pub fn WsSession.recv(mut s: WsSession, timeout_ms: u64) -> Option<TransportFram
                     s.fd,
                     mut s.client,
                     mut s.rx_buf,
+                    mut s.events_scratch,
                     mut s.pending,
                     mut s.liveness,
                 )?
@@ -1229,6 +1284,7 @@ pub fn WsSession.close(move s: WsSession)
         cmd_src,
         cmd_sink,
         cmd_closed: _,
+        watch_flags,
         cancel_src: _,
         cancel_sig,
         timer_src: _,
@@ -1240,11 +1296,13 @@ pub fn WsSession.close(move s: WsSession)
         pending_head: _,
         rx_buf: _,
         tx_scratch,
+        events_scratch: _,
         mask_pool,
         mask_pos,
         write_pipe,
         closed,
     } = move s
+    std.sync.Shared.release_atomic<u64>(move watch_flags)
     if move write_pipe is .Some(p) {
         p.release()
     }
@@ -1305,6 +1363,7 @@ pub fn WsSession.abort(move s: WsSession)
         cmd_src,
         cmd_sink,
         cmd_closed: _,
+        watch_flags,
         cancel_src: _,
         cancel_sig,
         timer_src: _,
@@ -1316,11 +1375,13 @@ pub fn WsSession.abort(move s: WsSession)
         pending_head: _,
         rx_buf: _,
         tx_scratch: _,
+        events_scratch: _,
         mask_pool: _,
         mask_pos: _,
         write_pipe,
         closed: _,
     } = move s
+    std.sync.Shared.release_atomic<u64>(move watch_flags)
     if move write_pipe is .Some(p) {
         p.release()
     }
