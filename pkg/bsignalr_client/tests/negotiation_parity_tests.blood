@@ -1,0 +1,531 @@
+namespace bsignalr_client
+
+// Upstream parity tests from `src/communication/negotiation.rs` and `negotiate_http.rs`.
+
+priv struct NpState {
+    priv calls: u64
+    priv urls: Vec<str>
+    priv auths: Vec<Option<str>>
+    priv responses: Vec<HttpExchangeResponse>
+}
+
+priv service NpCtrl {
+    fn count() -> u64
+    fn url_at(idx: u64) -> str
+    fn auth_at(idx: u64) -> Option<str>
+}
+
+priv fn np_pop(st: view std.sync.Shared<std.sync.Mutex<NpState>>, req: HttpExchangeRequest) -> HttpExchangeResponse fails { Error } {
+    let outcome: Result<HttpExchangeResponse, Error> = st.with_mutex { s =>
+        let idx = s.calls
+        s.calls += 1u64
+        s.urls.push(req.url.clone())
+        s.auths.push(find_header_ci(req.headers.view_of(), "Authorization"))
+        if idx >= s.responses.len() {
+            .Err(Error.negotiate(.Some(500u16), "missing canned response"))
+        } else {
+            let r = s.responses[idx]
+            .Ok(HttpExchangeResponse {
+                status: r.status
+                reason: r.reason.clone()
+                headers: copy_headers(r.headers.view_of())
+                body: copy_bytes(r.body.view_of())
+            })
+        }
+    }
+    match outcome {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+}
+
+priv fn np_count(st: view std.sync.Shared<std.sync.Mutex<NpState>>) -> u64 {
+    st.with_mutex { s => s.calls }
+}
+
+priv fn np_url(st: view std.sync.Shared<std.sync.Mutex<NpState>>, idx: u64) -> str {
+    st.with_mutex { s => s.urls[idx].clone() }
+}
+
+priv fn np_auth(st: view std.sync.Shared<std.sync.Mutex<NpState>>, idx: u64) -> Option<str> {
+    st.with_mutex { s =>
+        match s.auths[idx] {
+            .Some(v) => .Some(v.clone())
+            .None => .None
+        }
+    }
+}
+
+priv layer NpHttp(st: view std.sync.Shared<std.sync.Mutex<NpState>>): HttpTransport, NpCtrl {
+    fn exchange(req: HttpExchangeRequest) -> HttpExchangeResponse fails { Error } {
+        np_pop(st, req)?
+    }
+    fn count() -> u64 { np_count(st) }
+    fn url_at(idx: u64) -> str { np_url(st, idx) }
+    fn auth_at(idx: u64) -> Option<str> { np_auth(st, idx) }
+}
+
+priv fn np_json(body: str) -> HttpExchangeResponse {
+    HttpExchangeResponse {
+        status: 200u16
+        reason: "OK"
+        headers: [("Content-Type", "application/json")]
+        body: std.bytes.of_str(body)
+    }
+}
+
+priv fn np_run(
+    cfg: ConnectionConfiguration,
+    responses: Vec<HttpExchangeResponse>,
+) -> (Result<ConnectionData, Error>, u64, Vec<str>, Vec<Option<str>>) {
+    let st = std.sync.Shared.new_mutex<NpState>(NpState {
+        calls: 0u64
+        urls: []
+        auths: []
+        responses: responses.clone()
+    })
+    let res: Result<ConnectionData, Error> = provide { NpHttp(st), NoTokenProvider } {
+        try { .Ok(negotiate(cfg)?) } catch { e => .Err(e) }
+    }
+    let cnt = provide { NpHttp(st) } { NpCtrl.count() }
+    let urls: Vec<str> = []
+    let auths: Vec<Option<str>> = []
+    for i in 0u64..cnt {
+        let u = provide { NpHttp(st) } { NpCtrl.url_at(i) }
+        let a = provide { NpHttp(st) } { NpCtrl.auth_at(i) }
+        urls.push(u)
+        auths.push(a)
+    }
+    st.release_mutex()
+    (res, cnt, urls, auths)
+}
+
+priv fn np_v1_all() -> str {
+    "{\"negotiateVersion\":1,\"connectionId\":\"cid-1\",\"connectionToken\":\"tok+1/=\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\",\"Binary\"]},{\"transport\":\"ServerSentEvents\",\"transferFormats\":[\"Text\"]},{\"transport\":\"LongPolling\",\"transferFormats\":[\"Text\",\"Binary\"]}]}"
+}
+
+test "negotiation_parses_connection_redirect_and_error_outcomes" {
+    let cfg = ConnectionConfiguration.new("hub.example", "chat")
+    let (res, cnt, _, _) = np_run(cfg, [np_json(np_v1_all())])
+    assert cnt == 1u64
+    assert res is .Ok(ConnectionData { connection_id: "cid-1", connection_token: "tok+1/=", .. })
+
+    let (r_err, _, _, _) = np_run(cfg, [np_json("{\"error\":\"denied by hub\"}")])
+    assert r_err is .Err(Error { kind: .Negotiate, .. })
+    if r_err is .Err(e) {
+        assert e.message.contains("denied by hub")
+    }
+
+    let (r_redir, cnt_redir, _, _) = np_run(cfg, [
+        np_json("{\"url\":\"https://azure.example/client\",\"accessToken\":\"jwt-abc\"}")
+        np_json(np_v1_all())
+    ])
+    assert cnt_redir == 2u64
+    assert r_redir is .Ok(_)
+}
+
+test "negotiation_rejects_unrecognized_bodies_naming_the_endpoint" {
+    let cfg = ConnectionConfiguration.new("weird.example", "hub")
+    let (res, _, _, _) = np_run(cfg, [np_json("{\"unexpected\":true}")])
+    assert res is .Err(Error { kind: .Negotiate, .. })
+}
+
+test "negotiation_v0_uses_the_connection_id_and_v1_the_token" {
+    let v0 = "{\"connectionId\":\"v0-only\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\"]}]}"
+    let cfg = ConnectionConfiguration.new("host.example", "h")
+    let (r0, _, _, _) = np_run(cfg, [np_json(v0)])
+    match r0 {
+        .Ok(d) => {
+            assert d.connection_id == "v0-only"
+            assert d.connection_token == "v0-only"
+            assert d.socket_url.contains("?id=v0-only")
+        }
+        .Err(e) => assert e.message == ""
+    }
+    let (r1, _, _, _) = np_run(cfg, [np_json(np_v1_all())])
+    match r1 {
+        .Ok(d) => {
+            assert d.connection_id == "cid-1"
+            assert d.connection_token == "tok+1/="
+            assert d.socket_url.contains("?id=tok%2B1%2F%3D")
+        }
+        .Err(e) => assert e.message == ""
+    }
+}
+
+test "negotiation_error_responses_fail_connect_with_the_server_text" {
+    let cfg = ConnectionConfiguration.new("err.example", "h")
+    let (res, _, _, _) = np_run(cfg, [np_json("{\"error\":\"maintenance window\"}")])
+    match res {
+        .Err(e) => {
+            assert e.kind is .Negotiate
+            assert e.message.contains("maintenance window")
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "negotiation_follows_redirects_with_the_redirect_token" {
+    let cfg = ConnectionConfiguration.new("start.example", "chat")
+    cfg.authenticate_bearer("orig-token")
+    let (res, cnt, urls, auths) = np_run(cfg, [
+        np_json("{\"url\":\"https://hop1.example/hub?r=1\",\"accessToken\":\"hop1-token\"}")
+        np_json("{\"url\":\"https://hop2.example/hub\",\"accessToken\":\"hop2-token\"}")
+        np_json(np_v1_all())
+    ])
+    assert cnt == 3u64
+    assert urls[0].starts_with("https://start.example/chat/negotiate")
+    assert urls[1].starts_with("https://hop1.example/hub/negotiate?r=1")
+    assert urls[2].starts_with("https://hop2.example/hub/negotiate")
+    assert auths[0] == .Some("Bearer orig-token")
+    assert auths[1] == .Some("Bearer hop1-token")
+    assert auths[2] == .Some("Bearer hop2-token")
+    assert res is .Ok(_)
+}
+
+test "negotiation_redirects_keep_the_stateful_flag" {
+    let cfg = ConnectionConfiguration.new("s.example", "chat")
+    cfg.with_stateful_reconnect(StatefulReconnectConfig.default())
+    let (res, cnt, urls, _) = np_run(cfg, [
+        np_json("{\"url\":\"https://s2.example/chat\"}")
+        np_json("{\"negotiateVersion\":1,\"connectionId\":\"c\",\"connectionToken\":\"t\",\"useStatefulReconnect\":true,\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\"]}]}")
+    ])
+    assert cnt == 2u64
+    assert urls[0].contains("useStatefulReconnect=true")
+    assert urls[1].contains("useStatefulReconnect=true")
+    match res {
+        .Ok(d) => assert d.use_stateful_reconnect
+        .Err(e) => assert e.message == ""
+    }
+}
+
+test "negotiation_stops_after_too_many_redirects" {
+    let resps: Vec<HttpExchangeResponse> = []
+    for _i in 0u64..102u64 {
+        resps.push(np_json("{\"url\":\"https://loop.example/hub\"}"))
+    }
+    let cfg = ConnectionConfiguration.new("loop.example", "hub")
+    let (res, cnt, _, _) = np_run(cfg, resps)
+    assert cnt == 101u64
+    assert res is .Err(Error { kind: .Negotiate, .. })
+}
+
+test "negotiation_urls_and_socket_urls_follow_the_official_clients" {
+    assert negotiate_url("https://host/hub", false) == "https://host/hub/negotiate?negotiateVersion=1"
+    assert negotiate_url("https://host/hub/", false) == "https://host/hub/negotiate?negotiateVersion=1"
+    assert negotiate_url("https://host/hub?foo=bar", true) == "https://host/hub/negotiate?foo=bar&negotiateVersion=1&useStatefulReconnect=true"
+    assert negotiate_url("https://host/hub?negotiateVersion=0", false) == "https://host/hub/negotiate?negotiateVersion=0"
+    assert build_socket_url("http://host/hub", [("id", "1")]) == "ws://host/hub?id=1"
+    assert build_socket_url("https://host/hub", [("id", "1")]) == "wss://host/hub?id=1"
+    assert build_socket_url("HTTP://host/hub?a=1", [("id", "2")]) == "ws://host/hub?a=1&id=2"
+    assert build_socket_url("HTTPS://host/hub", []) == "wss://host/hub"
+}
+
+test "negotiation_percent_encodes_tokens_in_the_socket_url" {
+    assert encode_query_value("abcXYZ012-._~") == "abcXYZ012-._~"
+    assert encode_query_value("+/= ?&#") == "%2B%2F%3D%20%3F%26%23"
+    assert build_socket_url("https://h/c", [("id", "x+y/z=")]) == "wss://h/c?id=x%2By%2Fz%3D"
+}
+
+test "negotiation_errors_never_echo_tokens_from_the_endpoint" {
+    let err = negotiate_failure_error(500u16, "ERR", std.bytes.of_str("access_token=supersecret").view_of())
+    assert !err.message.contains("supersecret")
+    assert err.message.contains("access_token=[redacted]")
+}
+
+test "skip_negotiation_connects_directly_without_a_request" {
+    let cfg = ConnectionConfiguration.new("127.0.0.1", "hub")
+    cfg.unsecure()
+    cfg.with_port(5050u16)
+    cfg.with_transports(bsignalr_protocol.Transports.web_sockets())
+    cfg.set_skip_negotiation(true)
+    let (res, cnt, _, _) = np_run(cfg, [])
+    assert cnt == 0u64
+    match res {
+        .Ok(d) => {
+            assert d.socket_url == "ws://127.0.0.1:5050/hub"
+            assert d.connection_id == ""
+            assert d.selection.candidates.len() == 1u64
+            assert d.selection.candidates[0] is .WebSockets
+        }
+        .Err(e) => assert e.message == ""
+    }
+}
+
+test "negotiate_parity_skip_negotiation_disables_stateful_reconnect" {
+    let cfg = ConnectionConfiguration.new("127.0.0.1", "hub")
+    cfg.unsecure()
+    cfg.with_transports(bsignalr_protocol.Transports.web_sockets())
+    cfg.set_skip_negotiation(true)
+    cfg.with_stateful_reconnect(StatefulReconnectConfig.default())
+    let data = direct_connection(cfg)?
+    assert !data.use_stateful_reconnect
+    assert data.stateful_config is .None
+}
+
+test "negotiate_parity_a_response_without_a_version_is_version_0" {
+    let body = "{\"connectionId\":\"legacy-id\",\"availableTransports\":[{\"transport\":\"LongPolling\",\"transferFormats\":[\"Text\"]}]}"
+    let cfg = ConnectionConfiguration.new("h.example", "hub")
+    let (res, _, _, _) = np_run(cfg, [np_json(body)])
+    match res {
+        .Ok(d) => {
+            assert d.connection_id == "legacy-id"
+            assert d.connection_token == "legacy-id"
+        }
+        .Err(e) => assert e.message == ""
+    }
+}
+
+test "negotiate_parity_a_classic_signalr_server_gets_its_own_error" {
+    let body = "{\"ProtocolVersion\":\"1.5\",\"ConnectionId\":\"old\"}"
+    let cfg = ConnectionConfiguration.new("old.example", "hub")
+    let (res, _, _, _) = np_run(cfg, [np_json(body)])
+    assert res is .Err(Error { kind: .Negotiate, .. })
+}
+
+test "token_placement_native_websockets_carry_bearer_token_only_in_header" {
+    let cfg = ConnectionConfiguration.new("h.example", "chat")
+    cfg.authenticate_bearer("secret-jwt")
+    let (res, _, _, auths) = np_run(cfg, [np_json(np_v1_all())])
+    assert auths[0] == .Some("Bearer secret-jwt")
+    match res {
+        .Ok(d) => assert !d.socket_url.contains("access_token=") && !d.socket_url.contains("secret-jwt")
+        .Err(e) => assert e.message == ""
+    }
+}
+
+test "token_placement_a_redirect_token_travels_in_the_header_natively" {
+    let cfg = ConnectionConfiguration.new("h.example", "chat")
+    let (res, _, _, _) = np_run(cfg, [
+        np_json("{\"url\":\"https://redir.example/hub\",\"accessToken\":\"redir-jwt\"}")
+        np_json(np_v1_all())
+    ])
+    match res {
+        .Ok(d) => {
+            assert !d.socket_url.contains("redir-jwt")
+            assert d.auth_override is .Some(AuthConfig.Bearer { token: "redir-jwt" })
+        }
+        .Err(e) => assert e.message == ""
+    }
+}
+
+test "token_placement_skip_negotiation_keeps_token_out_of_native_url" {
+    let cfg = ConnectionConfiguration.new("h.example", "chat")
+    cfg.authenticate_bearer("native-jwt")
+    cfg.with_transports(bsignalr_protocol.Transports.web_sockets())
+    cfg.set_skip_negotiation(true)
+    let data = direct_connection(cfg)?
+    assert !data.socket_url.contains("access_token=")
+    assert !data.socket_url.contains("native-jwt")
+}
+
+test "access_token_factory_a_redirect_token_wins_and_401_retries_once" {
+    let st = std.sync.Shared.new_mutex<NpState>(NpState {
+        calls: 0u64
+        urls: []
+        auths: []
+        responses: [
+            HttpExchangeResponse { status: 401u16, reason: "Unauthorized", headers: [], body: [] }
+            np_json("{\"url\":\"https://r.example/hub\",\"accessToken\":\"winner\"}")
+            np_json(np_v1_all())
+        ]
+    })
+    let cfg = ConnectionConfiguration.new("h.example", "chat")
+    cfg.with_access_token_service()
+    let data_res: Result<ConnectionData, Error> = provide { NpHttp(st), StaticTokenProvider("factory-tok") } {
+        try { .Ok(negotiate(cfg)?) } catch { e => .Err(e) }
+    }
+    let cnt = provide { NpHttp(st) } { NpCtrl.count() }
+    let a0 = provide { NpHttp(st) } { NpCtrl.auth_at(0u64) }
+    let a1 = provide { NpHttp(st) } { NpCtrl.auth_at(1u64) }
+    let a2 = provide { NpHttp(st) } { NpCtrl.auth_at(2u64) }
+    st.release_mutex()
+    assert data_res is .Ok(ConnectionData { auth_override: .Some(AuthConfig.Bearer { token: "winner" }), .. })
+    assert cnt == 3u64
+    assert a0 == .Some("Bearer factory-tok")
+    assert a1 == .Some("Bearer factory-tok")
+    assert a2 == .Some("Bearer winner")
+}
+
+test "access_token_factory_errors_fail_negotiate_as_authentication" {
+    let st = std.sync.Shared.new_mutex<NpState>(NpState {
+        calls: 0u64
+        urls: []
+        auths: []
+        responses: []
+    })
+    let cfg = ConnectionConfiguration.new("h.example", "chat")
+    cfg.with_access_token_service()
+    let res: Result<ConnectionData, Error> = provide { NpHttp(st), NoTokenProvider } {
+        try { .Ok(negotiate(cfg)?) } catch { e => .Err(e) }
+    }
+    let cnt = provide { NpHttp(st) } { NpCtrl.count() }
+    st.release_mutex()
+    assert cnt == 0u64
+    assert res is .Err(Error { kind: .Authentication, .. })
+}
+
+test "transport_selection_follows_the_server_order" {
+    let offered: Vec<bsignalr_protocol.TransportSpec> = [
+        bsignalr_protocol.TransportSpec { transport: "LongPolling", transfer_formats: ["Text", "Binary"] }
+        bsignalr_protocol.TransportSpec { transport: "ServerSentEvents", transfer_formats: ["Text"] }
+        bsignalr_protocol.TransportSpec { transport: "WebSockets", transfer_formats: ["Text", "Binary"] }
+    ]
+    let sel = select_transports(offered.view_of(), bsignalr_protocol.Transports.all(), .Json)
+    assert sel.candidates.len() == 3u64
+    assert sel.candidates[0] is .LongPolling
+    assert sel.candidates[1] is .ServerSentEvents
+    assert sel.candidates[2] is .WebSockets
+}
+
+test "transport_selection_keeps_the_configured_set" {
+    let offered: Vec<bsignalr_protocol.TransportSpec> = [
+        bsignalr_protocol.TransportSpec { transport: "WebSockets", transfer_formats: ["Text"] }
+        bsignalr_protocol.TransportSpec { transport: "ServerSentEvents", transfer_formats: ["Text"] }
+        bsignalr_protocol.TransportSpec { transport: "LongPolling", transfer_formats: ["Text"] }
+    ]
+    let only_sse = bsignalr_protocol.Transports.server_sent_events()
+    let sel = select_transports(offered.view_of(), only_sse, .Json)
+    assert sel.candidates.len() == 1u64
+    assert sel.candidates[0] is .ServerSentEvents
+    assert sel.skipped.len() == 2u64
+}
+
+test "transport_selection_never_pairs_server_sent_events_with_binary" {
+    // Even if a broken server advertises Binary on SSE, client MUST skip SSE for MessagePack.
+    let offered: Vec<bsignalr_protocol.TransportSpec> = [
+        bsignalr_protocol.TransportSpec { transport: "ServerSentEvents", transfer_formats: ["Text", "Binary"] }
+        bsignalr_protocol.TransportSpec { transport: "WebSockets", transfer_formats: ["Text", "Binary"] }
+    ]
+    let sel = select_transports(offered.view_of(), bsignalr_protocol.Transports.all(), .MessagePack)
+    assert sel.candidates.len() == 1u64
+    assert sel.candidates[0] is .WebSockets
+    assert sel.skipped.len() == 1u64
+    assert sel.skipped[0].transport is .ServerSentEvents
+}
+
+test "transport_selection_requires_the_transfer_format" {
+    let offered: Vec<bsignalr_protocol.TransportSpec> = [
+        bsignalr_protocol.TransportSpec { transport: "WebSockets", transfer_formats: ["Text"] }
+        bsignalr_protocol.TransportSpec { transport: "LongPolling", transfer_formats: ["Binary"] }
+    ]
+    let sel = select_transports(offered.view_of(), bsignalr_protocol.Transports.all(), .MessagePack)
+    assert sel.candidates.len() == 1u64
+    assert sel.candidates[0] is .LongPolling
+    assert sel.skipped[0].transport is .WebSockets
+}
+
+test "transport_selection_ignores_unknown_and_repeated_transports" {
+    let offered: Vec<bsignalr_protocol.TransportSpec> = [
+        bsignalr_protocol.TransportSpec { transport: "CarrierPigeon", transfer_formats: ["Text"] }
+        bsignalr_protocol.TransportSpec { transport: "WebSockets", transfer_formats: ["Text"] }
+        bsignalr_protocol.TransportSpec { transport: "WebSockets", transfer_formats: ["Text", "Binary"] }
+    ]
+    let sel = select_transports(offered.view_of(), bsignalr_protocol.Transports.all(), .Json)
+    assert sel.candidates.len() == 1u64
+    assert sel.skipped.is_empty()
+}
+
+test "transport_selection_covers_every_bitmask_and_protocol" {
+    let offered: Vec<bsignalr_protocol.TransportSpec> = [
+        bsignalr_protocol.TransportSpec { transport: "WebSockets", transfer_formats: ["Text", "Binary"] }
+        bsignalr_protocol.TransportSpec { transport: "ServerSentEvents", transfer_formats: ["Text"] }
+        bsignalr_protocol.TransportSpec { transport: "LongPolling", transfer_formats: ["Text", "Binary"] }
+    ]
+    for mask in 0u8..8u8 {
+        let configured = bsignalr_protocol.Transports { bits: mask }
+        let sj = select_transports(offered.view_of(), configured, .Json)
+        let sm = select_transports(offered.view_of(), configured, .MessagePack)
+        assert sj.candidates.len() + sj.skipped.len() == 3u64
+        assert sm.candidates.len() + sm.skipped.len() == 3u64
+        for i in 0u64..sm.candidates.len() {
+            assert !(sm.candidates[i] is .ServerSentEvents)
+        }
+    }
+}
+
+test "transport_selection_unavailable_errors_list_every_skipped_attempt" {
+    let cfg = ConnectionConfiguration.new("h.example", "chat")
+    cfg.with_protocol(.MessagePack)
+    cfg.with_transports(bsignalr_protocol.Transports.server_sent_events())
+    let (res, _, _, _) = np_run(cfg, [np_json(np_v1_all())])
+    match res {
+        .Err(e) => {
+            assert e.kind is .TransportUnavailable
+            assert e.attempts.len() == 3u64
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "transport_selection_skip_negotiation_needs_web_sockets_alone" {
+    let cfg = ConnectionConfiguration.new("h.example", "chat")
+    cfg.with_transports(bsignalr_protocol.Transports.web_sockets().with(.ServerSentEvents))
+    cfg.set_skip_negotiation(true)
+    let err: Option<Error> = try { let _ = direct_connection(cfg)?; .None } catch { e => .Some(e) }
+    assert err is .Some(Error { kind: .Configuration, .. })
+}
+
+test "long_polling_http_transport_url_strips_access_token_and_keeps_id" {
+    assert http_transport_url("ws://127.0.0.1:5000/chat?id=abc&access_token=secret") == "http://127.0.0.1:5000/chat?id=abc"
+    assert http_transport_url("wss://hub.example/c?access_token=s&id=1") == "https://hub.example/c?id=1"
+    assert http_transport_url("wss://hub.example/c?access_token=only") == "https://hub.example/c"
+    assert build_http_url("ws://127.0.0.1:5000/chat", [("id", "a+b")]) == "http://127.0.0.1:5000/chat?id=a%2Bb"
+}
+
+test "negotiate_http_failures_report_status_excerpt_and_classify_auth" {
+    let e401 = negotiate_failure_error(401u16, "Unauthorized", std.bytes.of_str("bad token").view_of())
+    assert e401.kind is .Authentication
+    assert e401.status == .Some(401u16)
+    assert e401.message.contains("401 Unauthorized")
+
+    let e403 = negotiate_failure_error(403u16, "Forbidden", [])
+    assert e403.kind is .Authentication
+    assert e403.status == .Some(403u16)
+
+    let e503 = negotiate_failure_error(503u16, "Unavailable", std.bytes.of_str("overloaded").view_of())
+    assert e503.kind is .Negotiate
+    assert e503.status == .Some(503u16)
+    assert e503.message.contains("overloaded")
+}
+
+test "negotiate_http_failure_excerpts_are_bounded_and_redact_credentials" {
+    let long_bytes: Vec<u8> = []
+    let prefix = std.bytes.of_str("Bearer topsecret ")
+    for i in 0u64..prefix.len() { long_bytes.push(prefix[i]) }
+    for _i in 0u64..500u64 { long_bytes.push(97u8) }
+    let err = negotiate_failure_error(502u16, "Bad Gateway", long_bytes.view_of())
+    assert !err.message.contains("topsecret")
+    assert err.message.contains("Bearer [redacted]")
+    assert err.message.len() < 340u64
+}
+
+test "negotiate_http_404_and_400_are_negotiate_errors_not_authentication" {
+    let e400 = negotiate_failure_error(400u16, "Bad Request", std.bytes.of_str("missing version").view_of())
+    assert e400.kind is .Negotiate
+    assert e400.status == .Some(400u16)
+    let e404 = negotiate_failure_error(404u16, "", std.bytes.of_str("nope").view_of())
+    assert e404.kind is .Negotiate
+    assert e404.status == .Some(404u16)
+    assert e404.message.contains("404: nope")
+}
+
+test "negotiate_redirect_without_access_token_preserves_prior_redirect_token" {
+    let cfg = ConnectionConfiguration.new("a.example", "hub")
+    let (res, cnt, _, auths) = np_run(cfg, [
+        np_json("{\"url\":\"https://b.example/hub\",\"accessToken\":\"tok-b\"}")
+        np_json("{\"url\":\"https://c.example/hub\"}")
+        np_json(np_v1_all())
+    ])
+    assert cnt == 3u64
+    assert auths[1] == .Some("Bearer tok-b")
+    assert auths[2] == .Some("Bearer tok-b")
+    assert res is .Ok(_)
+}
+
+test "negotiate_http_non_utf8_body_excerpt_never_fails_or_panics" {
+    let bad: Vec<u8> = [0xFFu8, 0xFEu8, 0xC3u8]
+    let err = negotiate_failure_error(500u16, "ERR", bad.view_of())
+    assert err.kind is .Negotiate
+    assert err.status == .Some(500u16)
+}

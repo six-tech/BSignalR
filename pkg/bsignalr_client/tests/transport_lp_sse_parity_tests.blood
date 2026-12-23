@@ -1,0 +1,371 @@
+namespace bsignalr_client
+
+// Upstream parity tests from `src/communication/long_polling_tokio.rs`,
+// `src/communication/server_sent_events_tokio.rs`, and `src/communication/transport_tokio.rs`.
+
+priv fn sse_collect_chunks(raw: [u8], step: u64) -> Vec<http.SseEvent> fails { http.BadReply } {
+    let parser = http.SseParser.new()
+    let out: Vec<http.SseEvent> = []
+    let pos = 0u64
+    while pos < raw.len() {
+        let rem = raw.len() - pos
+        let take = if rem > step { step } else { rem }
+        let chunk = raw[pos..(pos + take)]
+        let at = 0u64
+        loop {
+            let .Some(ev) = parser.step(chunk, mut at)? else { break }
+            out.push(ev)
+        }
+        pos += take
+    }
+    out
+}
+
+priv fn t_read_http_head(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    for _i in 0u64..8u64 {
+        let n = std.sys.Net.recv(fd, mut buf)?
+        if n == 0u64 { break }
+        let txt = std.text.from_utf8_slice(buf.view_of())?
+        if txt.contains("\r\n\r\n") { return txt }
+    }
+    std.text.from_utf8_slice(buf.view_of())?
+}
+
+test "long_polling_poll_statuses_are_classified_exhaustively" {
+    for status in 100u16..600u16 {
+        let out = classify_poll_status(status)
+        if status == 200u16 {
+            assert out is .Frames
+        } else if status == 204u16 {
+            assert out is .Ended
+        } else {
+            assert out == .Failed { status }
+        }
+    }
+}
+
+test "long_polling_bodies_keep_transfer_format_and_reject_invalid_utf8" {
+    let t = poll_frame_from_bytes(std.bytes.of_str("{}\x1e").view_of(), false)?
+    assert t == .Text { text: "{}\x1e" }
+
+    let b = poll_frame_from_bytes([0x00u8, 0xFFu8, 0x1Eu8, 0x91u8, 0x06u8], true)?
+    assert b == .Binary { bytes: [0x00u8, 0xFFu8, 0x1Eu8, 0x91u8, 0x06u8] }
+
+    let e = poll_frame_from_bytes([], true)?
+    assert e == .Binary { bytes: [] }
+
+    let bad: Option<Error> = try { let _ = poll_frame_from_bytes([0xC3u8, 0x28u8], false)?; .None } catch { err => .Some(err) }
+    assert bad is .Some(Error { kind: .Protocol, .. })
+}
+
+test "long_polling_start_fails_on_non_200_and_classifies_401_403_as_auth" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4i32, reuse_port: false },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let (srv_ok, cli_err): (bool, Option<Error>) = scope {
+            let srv = fork {
+                try {
+                    let c = std.sys.Net.accept(listener)?
+                    let ok = try {
+                        let _ = t_read_http_head(c)?
+                        std.sys.Net.send(c, std.bytes.of_str("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").view_of())?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                        std.Malformed { .. } => false
+                    }
+                    std.sys.Net.close_quiet(move c)
+                    ok
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+            let req = TransportOpenRequest {
+                kind: .LongPolling
+                url: "ws://127.0.0.1:$port/hub?id=1"
+                http_url: "http://127.0.0.1:$port/hub?id=1"
+                protocol: .Json
+                headers: []
+                connect_timeout_ms: 5_000u64
+                long_polling_timeout_ms: 5_000u64
+                max_message_size: .None
+                allow_insecure: true
+                allow_private_ips: true
+            }
+            let res: Option<Error> = try { let _ = LpSession.open(req)?; .None } catch { e => .Some(e) }
+            (srv.join_ok(), res)
+        }
+        assert srv_ok
+        assert cli_err is .Some(Error { kind: .Authentication, status: .Some(401u16), .. })
+    }
+}
+
+test "long_polling_binary_polls_preserve_raw_bytes_and_delete_on_close" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4i32, reuse_port: false },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let (saw_del, got_bin): (bool, bool) = scope {
+            let srv = fork {
+                try {
+                    let c1 = std.sys.Net.accept(listener)?
+                    let _ = try {
+                        let _ = t_read_http_head(c1)?
+                        std.sys.Net.send(c1, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n").view_of())?
+                        std.sys.Net.send(c1, [0x02u8, 0x91u8, 0x06u8])?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                        std.Malformed { .. } => false
+                    }
+                    std.sys.Net.close_quiet(move c1)
+
+                    let c2 = std.sys.Net.accept(listener)?
+                    let del = try {
+                        let r2 = t_read_http_head(c2)?
+                        std.sys.Net.send(c2, std.bytes.of_str("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").view_of())?
+                        r2.starts_with("DELETE ")
+                    } catch {
+                        std.sys.IoError { .. } => false
+                        std.Malformed { .. } => false
+                    }
+                    std.sys.Net.close_quiet(move c2)
+                    del
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+            let req = TransportOpenRequest {
+                kind: .LongPolling
+                url: "ws://127.0.0.1:$port/hub?id=bin1"
+                http_url: "http://127.0.0.1:$port/hub?id=bin1"
+                protocol: .MessagePack
+                headers: []
+                connect_timeout_ms: 5_000u64
+                long_polling_timeout_ms: 5_000u64
+                max_message_size: .None
+                allow_insecure: true
+                allow_private_ips: true
+            }
+            let ok = try {
+                let sess = LpSession.open(req)?
+                let f = sess.recv(5_000u64)?
+                sess.close()
+                f == .Some(.Binary { bytes: [0x02u8, 0x91u8, 0x06u8] })
+            } catch {
+                err => { let _ = err.message; false }
+            }
+            (srv.join_ok(), ok)
+        }
+        assert saw_del
+        assert got_bin
+    }
+}
+
+test "long_polling_targets_preserve_query_and_drop_access_token" {
+    assert build_http_url("ws://127.0.0.1:5000/hub?id=123&access_token=t", []) == "http://127.0.0.1:5000/hub?id=123"
+    assert http_transport_url("https://hub.example/c?id=x") == "https://hub.example/c?id=x"
+}
+
+test "server_sent_events_alone_reject_messagepack_before_io" {
+    let err: Option<Error> = try { validate_sse_protocol(.MessagePack)?; .None } catch { e => .Some(e) }
+    assert err is .Some(Error { kind: .Configuration, .. })
+    validate_sse_protocol(.Json)?
+}
+
+test "server_sent_events_signalr_records_are_one_event_each" {
+    let raw = std.bytes.of_str("data: {\"type\":6}\x1e\n\ndata: {}\x1e\n\n")
+    let evs = sse_collect_chunks(raw.view_of(), raw.len())?
+    assert evs.len() == 2u64
+    assert evs[0].data == "{\"type\":6}\x1e"
+    assert evs[1].data == "{}\x1e"
+}
+
+test "server_sent_events_multi_line_data_is_joined_with_lf" {
+    let raw = std.bytes.of_str("data: line1\ndata: line2\ndata: line3\n\n")
+    let evs = sse_collect_chunks(raw.view_of(), raw.len())?
+    assert evs.len() == 1u64
+    assert evs[0].data == "line1\nline2\nline3"
+}
+
+test "server_sent_events_accept_crlf_lf_and_cr_line_endings" {
+    let raw = std.bytes.of_str("data: a\r\n\r\ndata: b\n\ndata: c\r\r")
+    let evs = sse_collect_chunks(raw.view_of(), raw.len())?
+    assert evs.len() == 3u64
+    assert evs[0].data == "a"
+    assert evs[1].data == "b"
+    assert evs[2].data == "c"
+}
+
+test "server_sent_events_chunking_never_changes_events_including_byte_by_byte" {
+    let raw = std.bytes.of_str(": ping\r\nevent: msg\r\ndata: hello\r\ndata: world\r\n\r\ndata: caf\u{00E9}\x1e\n\n")
+    let whole = sse_collect_chunks(raw.view_of(), raw.len())?
+    let one_by_one = sse_collect_chunks(raw.view_of(), 1u64)?
+    let by_three = sse_collect_chunks(raw.view_of(), 3u64)?
+    assert whole == one_by_one
+    assert whole == by_three
+    assert whole.len() == 2u64
+    assert whole[0].data == "hello\nworld"
+    assert whole[1].data == "caf\u{00E9}\x1e"
+}
+
+test "server_sent_events_comments_and_other_fields_are_ignored_for_data" {
+    let raw = std.bytes.of_str(": keepalive\nid: 99\nretry: 5000\nevent: ping\n\ndata: payload\n\n")
+    let evs = sse_collect_chunks(raw.view_of(), raw.len())?
+    assert evs.len() == 1u64
+    assert evs[0].data == "payload"
+}
+
+test "server_sent_events_leading_bom_is_skipped_once" {
+    let raw: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8, 100u8, 97u8, 116u8, 97u8, 58u8, 32u8, 111u8, 107u8, 10u8, 10u8]
+    let evs = sse_collect_chunks(raw.view_of(), 2u64)?
+    assert evs.len() == 1u64
+    assert evs[0].data == "ok"
+}
+
+test "server_sent_events_unfinished_event_is_not_dispatched" {
+    let raw = std.bytes.of_str("data: partial\n")
+    let evs = sse_collect_chunks(raw.view_of(), raw.len())?
+    assert evs.is_empty()
+}
+
+test "server_sent_events_start_fails_with_non_200_status" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4i32, reuse_port: false },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let (srv_ok, cli_err): (bool, Option<Error>) = scope {
+            let srv = fork {
+                try {
+                    let c = std.sys.Net.accept(listener)?
+                    let ok = try {
+                        let _ = t_read_http_head(c)?
+                        std.sys.Net.send(c, std.bytes.of_str("HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").view_of())?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                        std.Malformed { .. } => false
+                    }
+                    std.sys.Net.close_quiet(move c)
+                    ok
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+            let req = TransportOpenRequest {
+                kind: .ServerSentEvents
+                url: "ws://127.0.0.1:$port/hub?id=sse"
+                http_url: "http://127.0.0.1:$port/hub?id=sse"
+                protocol: .Json
+                headers: []
+                connect_timeout_ms: 5_000u64
+                long_polling_timeout_ms: 5_000u64
+                max_message_size: .None
+                allow_insecure: true
+                allow_private_ips: true
+            }
+            let res: Option<Error> = try {
+                let sess = SseSession.open(req)?
+                SseSession.close(move sess)
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            (srv.join_ok(), res)
+        }
+        assert srv_ok
+        assert cli_err is .Some(Error { kind: .Transport, .. })
+    }
+}
+
+test "transport_selection_websocket_control_frames_stay_in_ws_client" {
+    let ws = http.WsClient.connect(
+        "127.0.0.1:80",
+        "/hub",
+        [1u8; 16],
+        [],
+        .None,
+        http.WsClientConfig {},
+    )?
+    assert ws.phase() is http.WsPhase.Handshaking
+    assert ws.has_tx()
+}
+
+test "long_polling_close_sends_delete_only_once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4i32, reuse_port: false },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let (del_count, ok): (u64, bool) = scope {
+            let srv = fork {
+                try {
+                    let c1 = std.sys.Net.accept(listener)?
+                    let _ = try {
+                        let _ = t_read_http_head(c1)?
+                        std.sys.Net.send(c1, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").view_of())?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                        std.Malformed { .. } => false
+                    }
+                    std.sys.Net.close_quiet(move c1)
+
+                    let c2 = std.sys.Net.accept(listener)?
+                    let is_del = try {
+                        let r2 = t_read_http_head(c2)?
+                        std.sys.Net.send(c2, std.bytes.of_str("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").view_of())?
+                        r2.starts_with("DELETE ")
+                    } catch {
+                        std.sys.IoError { .. } => false
+                        std.Malformed { .. } => false
+                    }
+                    std.sys.Net.close_quiet(move c2)
+                    if is_del { 1u64 } else { 0u64 }
+                } catch {
+                    std.sys.IoError { .. } => 0u64
+                }
+            }
+            let req = TransportOpenRequest {
+                kind: .LongPolling
+                url: "ws://127.0.0.1:$port/hub?id=del1"
+                http_url: "http://127.0.0.1:$port/hub?id=del1"
+                protocol: .Json
+                headers: []
+                connect_timeout_ms: 5_000u64
+                long_polling_timeout_ms: 5_000u64
+                max_message_size: .None
+                allow_insecure: true
+                allow_private_ips: true
+            }
+            let ran = try {
+                let sess = LpSession.open(req)?
+                sess.close()
+                sess.close()
+                true
+            } catch {
+                err => { let _ = err.message; false }
+            }
+            (srv.join_ok(), ran)
+        }
+        assert del_count == 1u64
+        assert ok
+    }
+}

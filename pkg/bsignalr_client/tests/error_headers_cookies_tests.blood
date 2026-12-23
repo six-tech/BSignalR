@@ -1,0 +1,250 @@
+namespace bsignalr_client
+
+// Upstream parity tests from `src/error.rs`, `src/communication/headers.rs`,
+// `src/communication/cookies.rs`, and `src/communication/request_hook.rs`.
+
+test "error_model_configuration_errors_name_the_setting" {
+    let e = Error.configuration("with_port", "port must be valid")
+    assert e.kind is .Configuration
+    assert e.setting == .Some("with_port")
+    assert e.message == "port must be valid"
+}
+
+test "error_model_negotiate_and_authentication_report_status" {
+    let n = Error.negotiate(.Some(502u16), "bad gateway")
+    assert n.kind is .Negotiate && n.status == .Some(502u16)
+    let a = Error.authentication(.Some(403u16), "forbidden")
+    assert a.kind is .Authentication && a.status == .Some(403u16)
+}
+
+test "error_model_timeouts_name_operation_and_bound" {
+    let c = Error.timeout(.Connect, 1_000u64)
+    let n = Error.timeout(.Negotiate, 2_000u64)
+    let h = Error.timeout(.Handshake, 3_000u64)
+    let s = Error.timeout(.ServerTimeout, 4_000u64)
+    assert c.message.contains("connect") && c.timeout_ms == .Some(1_000u64)
+    assert n.message.contains("negotiate") && n.timeout_ms == .Some(2_000u64)
+    assert h.message.contains("handshake") && h.timeout_ms == .Some(3_000u64)
+    assert s.message.contains("server timeout") && s.timeout_ms == .Some(4_000u64)
+    assert timeout_operation_name(.ServerTimeout) == "server timeout"
+}
+
+test "error_model_transport_errors_name_transport_and_allow_reconnecting" {
+    let e = Error.transport_failure(.Some(.ServerSentEvents), "eof")
+    assert e.kind is .Transport
+    assert e.transport == .Some(.ServerSentEvents)
+    assert allows_reconnect_after(e)
+}
+
+test "error_model_transport_unavailable_lists_every_attempt" {
+    let a1 = TransportAttempt.new(.WebSockets, Error.transport_failure(.Some(.WebSockets), "refused"))
+    let a2 = TransportAttempt.new(.LongPolling, Error.timeout(.Connect, 5_000u64))
+    let err = Error.transport_unavailable([a1, a2], "all failed")
+    assert err.attempts.len() == 2u64
+    assert err.attempts[0].transport is .WebSockets
+    assert err.attempts[1].transport is .LongPolling
+}
+
+test "error_model_hub_and_close_messages_keep_server_text_verbatim" {
+    let hub = Error.hub("System.InvalidOperationException: boom")
+    assert hub.server_message == .Some("System.InvalidOperationException: boom")
+    let closed = Error.closed_by_server(.Some("Server shutting down."), false)
+    assert closed.server_message == .Some("Server shutting down.")
+    assert !closed.server_allows_reconnect
+    let clean = Error.closed_by_server(.None, true)
+    assert clean.server_message is .None
+    assert clean.server_allows_reconnect
+}
+
+test "error_model_sources_and_context_keep_kind_and_fields" {
+    let base = Error.timeout(.Negotiate, 9_000u64)
+    let chained = base.with_source("inner reset").context("connect failed")
+    assert chained.kind is .Timeout
+    assert chained.timeout_operation == .Some(.Negotiate)
+    assert chained.timeout_ms == .Some(9_000u64)
+    assert chained.source_message == .Some("inner reset")
+    assert chained.message.starts_with("connect failed:")
+}
+
+test "error_model_duplicate_preserves_every_field_independently" {
+    let orig = Error.closed_by_server(.Some("bye"), true).with_source("sock")
+    let dup = orig.duplicate()
+    assert dup == orig
+}
+
+test "error_model_display_and_authorization_redaction_stops_at_line_end" {
+    let raw = "Authorization: Bearer secret1\r\nX-Safe: visible\nBearer secret2"
+    let cleaned = redact(raw)
+    assert !cleaned.contains("secret1")
+    assert !cleaned.contains("secret2")
+    assert cleaned.contains("Authorization: [redacted]\r\nX-Safe: visible")
+    assert cleaned.contains("Bearer [redacted]")
+}
+
+test "error_model_redaction_never_splits_multi_byte_text" {
+    let raw = "caf\u{00E9} access_token=tok123 \u{2603} Bearer jwt456"
+    let cleaned = redact(raw)
+    assert !cleaned.contains("tok123")
+    assert !cleaned.contains("jwt456")
+    assert cleaned.contains("caf\u{00E9}")
+    assert cleaned.contains("\u{2603}")
+}
+
+test "error_model_url_credentials_redacted_without_hiding_host" {
+    let raw = "dial https://admin:pass123@hub.example.com:8443/chat failed"
+    let cleaned = redact(raw)
+    assert !cleaned.contains("pass123")
+    assert !cleaned.contains("admin:")
+    assert cleaned.contains("https://[redacted]@hub.example.com:8443/chat")
+}
+
+test "request_headers_user_agent_follows_official_format" {
+    let ua = user_agent()
+    assert ua.starts_with("BSignalR/1.2 (1.2.0;")
+    assert ua.ends_with(")")
+}
+
+test "request_headers_application_headers_replace_defaults_without_duplicates" {
+    let defaults: Vec<(str, str)> = [("User-Agent", "Default/1"), ("X-One", "a")]
+    let app: Vec<(str, str)> = [("x-one", "b"), ("X-Two", "c")]
+    let out = compose_headers(defaults.view_of(), app.view_of(), .Some("Bearer z"))
+    assert find_header_ci(out.view_of(), "X-One") == .Some("b")
+    assert find_all_headers_ci(out.view_of(), "X-One").len() == 1u64
+    assert find_header_ci(out.view_of(), "X-Two") == .Some("c")
+    assert find_header_ci(out.view_of(), "User-Agent") == .Some("Default/1")
+    assert find_header_ci(out.view_of(), "X-Requested-With") == .Some("XMLHttpRequest")
+    assert find_header_ci(out.view_of(), "Authorization") == .Some("Bearer z")
+}
+
+test "request_headers_empty_user_agent_removes_default" {
+    let defaults: Vec<(str, str)> = [("User-Agent", "Default/1")]
+    let app: Vec<(str, str)> = [("User-Agent", "")]
+    let out = compose_headers(defaults.view_of(), app.view_of(), .None)
+    assert find_header_ci(out.view_of(), "User-Agent") is .None
+}
+
+test "request_headers_all_nine_transport_headers_are_reserved" {
+    let reserved: Vec<str> = [
+        "Host", "Content-Length", "Connection", "Upgrade",
+        "Transfer-Encoding", "TE", "Trailer", "Keep-Alive", "Proxy-Connection"
+    ]
+    for i in 0u64..reserved.len() {
+        assert is_reserved_header(reserved[i])
+        let err: Option<Error> = try { validate_header(reserved[i], "v")?; .None } catch { e => .Some(e) }
+        assert err is .Some(Error { kind: .Configuration, .. })
+    }
+}
+
+test "request_headers_validate_names_and_values_without_echoing_values" {
+    let e_empty: Option<Error> = try { validate_header("", "secret-v")?; .None } catch { e => .Some(e) }
+    let e_space: Option<Error> = try { validate_header("Bad Name", "secret-v")?; .None } catch { e => .Some(e) }
+    let e_cr: Option<Error> = try { validate_header("X-Ok", "secret\r\nInject")?; .None } catch { e => .Some(e) }
+    let e_nul: Option<Error> = try { validate_header("X-Ok", "a\0b")?; .None } catch { e => .Some(e) }
+    assert e_empty is .Some(Error { kind: .Configuration, .. })
+    assert e_space is .Some(Error { kind: .Configuration, .. })
+    assert e_cr is .Some(Error { kind: .Configuration, .. })
+    assert e_nul is .Some(Error { kind: .Configuration, .. })
+    if e_cr is .Some(err) {
+        assert !err.message.contains("Inject")
+    }
+    assert header_name_eq("X-Custom-Hdr", "x-custom-hdr")
+    assert !header_name_eq("X-A", "X-B")
+}
+
+test "request_headers_basic_and_bearer_auth_helpers" {
+    assert bearer_auth_header("jwt.1") == "Bearer jwt.1"
+    assert basic_auth_header("user", .None) == "Basic dXNlcjo="
+    assert basic_auth_header("Aladdin", .Some("open sesame")) == "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+    assert base64_encode([]) == ""
+    assert base64_encode([102u8]) == "Zg=="
+    assert base64_encode([102u8, 111u8]) == "Zm8="
+    assert base64_encode([102u8, 111u8, 111u8]) == "Zm9v"
+}
+
+test "cookie_jar_sends_host_only_cookie_to_its_host_and_default_path" {
+    let jar = CookieJar.new()
+    assert jar.store_set_cookie("https://hub.example/app/chat", "sid=42", 0i64)
+    assert jar.cookie_header("https://hub.example/app/chat", 0i64) == .Some("sid=42")
+    assert jar.cookie_header("https://hub.example/app/other", 0i64) == .Some("sid=42")
+    assert jar.cookie_header("https://hub.example/other", 0i64) is .None
+    assert jar.cookie_header("https://sub.hub.example/app/chat", 0i64) is .None
+}
+
+test "cookie_jar_domain_cookies_reach_subdomains_and_ignore_foreign_domains" {
+    let jar = CookieJar.new()
+    assert jar.store_set_cookie("https://api.example.com/hub", "aff=1; Domain=.example.com", 0i64)
+    assert jar.store_set_cookie("https://api.example.com/hub", "evil=9; Domain=other.com", 0i64)
+    assert jar.cookie_header("https://sub.example.com/hub", 0i64) == .Some("aff=1")
+    assert jar.cookie_header("https://example.com/hub", 0i64) == .Some("aff=1")
+    assert jar.cookie_header("https://notexample.com/hub", 0i64) is .None
+}
+
+test "cookie_jar_secure_cookies_go_only_over_tls" {
+    let jar = CookieJar.new()
+    assert jar.store_set_cookie("https://hub.example/c", "s=1; Secure", 0i64)
+    assert jar.cookie_header("https://hub.example/c", 0i64) == .Some("s=1")
+    assert jar.cookie_header("wss://hub.example/c", 0i64) == .Some("s=1")
+    assert jar.cookie_header("http://hub.example/c", 0i64) is .None
+    assert jar.cookie_header("ws://hub.example/c", 0i64) is .None
+}
+
+test "cookie_jar_more_specific_paths_come_first_and_match_by_segment" {
+    let jar = CookieJar.new()
+    assert jar.store_set_cookie("https://hub.example/", "a=1; Path=/", 0i64)
+    assert jar.store_set_cookie("https://hub.example/", "b=2; Path=/app", 0i64)
+    assert jar.store_set_cookie("https://hub.example/", "c=3; Path=/app/chat", 0i64)
+    assert jar.cookie_header("https://hub.example/app/chat", 0i64) == .Some("c=3; b=2; a=1")
+    assert jar.cookie_header("https://hub.example/apple", 0i64) == .Some("a=1")
+}
+
+test "cookie_jar_expiry_replacement_and_removal" {
+    let jar = CookieJar.new()
+    assert jar.store_set_cookie("https://h.example/", "k=old; Max-Age=100", 10i64)
+    assert jar.store_set_cookie("https://h.example/", "k=new; Max-Age=100", 20i64)
+    assert jar.len() == 1u64
+    assert jar.cookie_header("https://h.example/", 50i64) == .Some("k=new")
+    assert jar.store_set_cookie("https://h.example/", "k=gone; Max-Age=0", 50i64)
+    assert jar.is_empty()
+}
+
+test "cookie_jar_ignores_malformed_cookies_and_keeps_dotnet_capacities" {
+    let jar = CookieJar.new()
+    assert jar.per_domain_cap == 50u64
+    assert jar.total_cap == 300u64
+    assert !jar.store_set_cookie("not-a-url", "a=1", 0i64)
+    assert !jar.store_set_cookie("https://h.example/", "noequals", 0i64)
+    assert !jar.store_set_cookie("https://h.example/", "=noname", 0i64)
+    assert jar.is_empty()
+}
+
+test "cookie_jar_stores_every_set_cookie_header_of_a_response" {
+    let jar = CookieJar.new()
+    let hdrs: Vec<(str, str)> = [
+        ("Set-Cookie", "a=1; Path=/")
+        ("set-cookie", "b=2; Path=/")
+        ("Content-Type", "application/json")
+    ]
+    jar.store_response_headers("https://h.example/hub", hdrs.view_of(), 0i64)
+    assert jar.len() == 2u64
+    assert jar.cookie_header("https://h.example/hub", 0i64) == .Some("a=1; b=2")
+    jar.clear()
+    assert jar.is_empty()
+}
+
+test "cookie_jar_duplicate_copies_stored_cookies_independently" {
+    let jar = CookieJar.new()
+    assert jar.store_set_cookie("https://h.example/", "c=1", 0i64)
+    let copy = jar.duplicate()
+    jar.clear()
+    assert jar.is_empty()
+    assert copy.len() == 1u64
+}
+
+test "cookie_header_appends_to_existing_application_cookie_header" {
+    let hdrs: Vec<(str, str)> = [("Cookie", "app=1"), ("X-A", "b")]
+    let merged = with_cookie_header(hdrs.view_of(), .Some("jar=2"))
+    assert find_header_ci(merged.view_of(), "Cookie") == .Some("app=1; jar=2")
+    let empty_hdrs: Vec<(str, str)> = [("X-A", "b")]
+    let added = with_cookie_header(empty_hdrs.view_of(), .Some("jar=2"))
+    assert find_header_ci(added.view_of(), "Cookie") == .Some("jar=2")
+}

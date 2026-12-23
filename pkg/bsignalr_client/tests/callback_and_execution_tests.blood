@@ -1,0 +1,300 @@
+namespace bsignalr_client
+
+// Upstream parity tests from `src/execution/callback.rs`, `storage_tokio.rs`,
+// `invocation.rs`, and `enumerable.rs`.
+
+priv layer ParityAnswerHandler: ClientHandler {
+    fn on_invoke(target: str, args: [bsignalr_protocol.Payload]) -> Option<bsignalr_protocol.Payload> fails { bsignalr_protocol.ProtocolError } {
+        if bsignalr_protocol.eq_ignore_case(target, "Double") {
+            if args.len() != 1u64 {
+                fail bsignalr_protocol.serialization_err("expected 1 arg")
+            }
+            let n: i64 = args[0].decode_json<i64>()?
+            return .Some(bsignalr_protocol.Payload.from_json(n * 2i64))
+        }
+        if bsignalr_protocol.eq_ignore_case(target, "Boom") {
+            fail bsignalr_protocol.hub_err("callback exploded")
+        }
+        .None
+    }
+}
+
+test "callback_registry_runs_every_callback_in_registration_order" {
+    provide { std.sys.Random.Live } {
+        let reg = CallbackRegistry.new()?
+        let a = reg.register("Ping")
+        let b = reg.register("ping")
+        let c = reg.register("PING")
+        let ids = reg.ids_for("PiNg")
+        assert ids.len() == 3u64
+        assert ids[0] == a && ids[1] == b && ids[2] == c
+    }
+}
+
+test "callback_registry_unregister_removes_all_callbacks_for_target_only" {
+    provide { std.sys.Random.Live } {
+        let reg = CallbackRegistry.new()?
+        let _ = reg.register("Alpha")
+        let _ = reg.register("Beta")
+        reg.unregister("ALPHA")
+        assert !reg.has_handler("alpha")
+        assert reg.has_handler("beta")
+    }
+}
+
+test "callback_registry_dispatch_with_returns_first_non_none_value" {
+    provide { std.sys.Random.Live } {
+        let reg = CallbackRegistry.new()?
+        let id1 = reg.register("Ask")
+        let id2 = reg.register("Ask")
+        let id3 = reg.register("Ask")
+        let seen: Vec<u64> = []
+        let res = reg.dispatch_with("ask", []) { id, _args =>
+            seen.push(id)
+            if id == id2 {
+                .Ok(.Some(bsignalr_protocol.Payload.from_json(22i64)))
+            } else if id == id3 {
+                .Ok(.Some(bsignalr_protocol.Payload.from_json(33i64)))
+            } else {
+                .Ok(.None)
+            }
+        }?
+        assert seen.len() == 3u64 && seen[0] == id1
+        match res {
+            .Some(p) => assert p.decode_json<i64>()? == 22i64
+            .None => assert false
+        }
+    }
+}
+
+test "callback_binding_count_and_type_mismatch_answer_with_binding_failure" {
+    provide { std.sys.Random.Live, ParityAnswerHandler } {
+        let reg = CallbackRegistry.new()?
+        let f_count = dispatch_server_invocation(.Json, reg, "Double", .Some("c1"), [])?
+        match f_count {
+            .Some(frame) => {
+                let txt = frame.as_text()?
+                assert txt.contains(BINDING_FAILURE_MESSAGE)
+            }
+            .None => assert false
+        }
+        let f_type = dispatch_server_invocation(
+            .Json,
+            reg,
+            "Double",
+            .Some("c2"),
+            [bsignalr_protocol.Payload.json("\"not-an-int\"")],
+        )?
+        match f_type {
+            .Some(frame) => assert frame.as_text()?.contains(BINDING_FAILURE_MESSAGE)
+            .None => assert false
+        }
+    }
+}
+
+test "callback_binding_mismatch_without_invocation_id_sends_nothing" {
+    provide { std.sys.Random.Live, ParityAnswerHandler } {
+        let reg = CallbackRegistry.new()?
+        let out = dispatch_server_invocation(.Json, reg, "Double", .None, [])?
+        assert out is .None
+    }
+}
+
+test "client_results_missing_callback_returns_missing_result_error" {
+    provide { std.sys.Random.Live, ParityAnswerHandler } {
+        let reg = CallbackRegistry.new()?
+        let out = dispatch_server_invocation(.Json, reg, "Unregistered", .Some("m1"), [])?
+        match out {
+            .Some(frame) => {
+                let txt = frame.as_text()?
+                assert txt.contains("\"type\":3")
+                assert txt.contains("\"invocationId\":\"m1\"")
+                assert txt.contains(MISSING_RESULT_MESSAGE)
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "client_results_callback_error_sends_error_completion" {
+    provide { std.sys.Random.Live, ParityAnswerHandler } {
+        let reg = CallbackRegistry.new()?
+        let out = dispatch_server_invocation(.Json, reg, "Boom", .Some("b1"), [])?
+        match out {
+            .Some(frame) => {
+                let txt = frame.as_text()?
+                assert txt.contains("callback exploded")
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "client_results_success_encodes_json_and_msgpack_completions" {
+    provide { std.sys.Random.Live, ParityAnswerHandler } {
+        let reg = CallbackRegistry.new()?
+        let j = dispatch_server_invocation(
+            .Json,
+            reg,
+            "Double",
+            .Some("d1"),
+            [bsignalr_protocol.Payload.from_json(21i64)],
+        )?
+        match j {
+            .Some(frame) => assert frame.as_text()?.contains("\"result\":42")
+            .None => assert false
+        }
+        let m = dispatch_server_invocation(
+            .MessagePack,
+            reg,
+            "Double",
+            .Some("d2"),
+            [bsignalr_protocol.Payload.from_json(21i64)],
+        )?
+        match m {
+            .Some(frame) => {
+                assert frame is bsignalr_protocol.SerializedFrame.Binary { .. }
+                let b = std.bytes.Bytes.new()
+                b.push_bytes(frame.bytes_view())
+                let msgs = bsignalr_msgpack.decode_frames(mut b)?
+                assert msgs.len() == 1u64
+                assert msgs[0].message_type() is .Completion
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "client_results_json_raw_to_msgpack_handles_all_json_types" {
+    let raw = "{\"n\":null,\"t\":true,\"f\":false,\"u\":7,\"i\":-42,\"d\":3.5,\"s\":\"hi\",\"a\":[1,\"x\"]}"
+    let mp = json_raw_to_msgpack(raw)?
+    assert mp.len() > 10u64
+    let val = bsignalr_msgpack.decode_value(mp.view_of())?
+    match val {
+        msgpack.Value.Map(entries) => {
+            assert entries.len() == 8u64
+            assert entries[0].key == msgpack.Value.Str("n") && entries[0].value == msgpack.Value.Nil
+            assert entries[1].key == msgpack.Value.Str("t") && entries[1].value == msgpack.Value.Bool(true)
+            assert entries[2].key == msgpack.Value.Str("f") && entries[2].value == msgpack.Value.Bool(false)
+            assert entries[3].key == msgpack.Value.Str("u") && entries[3].value == msgpack.Value.Uint(7u64)
+            assert entries[4].key == msgpack.Value.Str("i") && entries[4].value == msgpack.Value.Int(-42i64)
+            assert entries[5].key == msgpack.Value.Str("d") && entries[5].value == msgpack.Value.F64(3.5f64)
+            assert entries[6].key == msgpack.Value.Str("s") && entries[6].value == msgpack.Value.Str("hi")
+            assert entries[7].key == msgpack.Value.Str("a") && entries[7].value == msgpack.Value.Array([msgpack.Value.Uint(1u64), msgpack.Value.Str("x")])
+        }
+        _ => assert false
+    }
+    let p = bsignalr_msgpack.value_to_payload(val)?
+    assert p is bsignalr_protocol.Payload.MessagePack { .. }
+}
+
+test "invocation_ids_are_per_connection_counters_and_never_collide" {
+    provide { std.sys.Random.Live } {
+        let r1 = InvocationRegistry.new()?
+        let r2 = InvocationRegistry.new()?
+        assert r1.register_unary() == "1"
+        assert r1.register_stream() == "2"
+        assert r1.register_unary() == "3"
+        assert r2.register_unary() == "1"
+    }
+}
+
+test "failing_pending_work_completes_invocations_and_ends_streams" {
+    provide { std.sys.Random.Live } {
+        let reg = InvocationRegistry.new()?
+        let u = reg.register_unary()
+        let s = reg.register_stream()
+        reg.fail_all(Error.transport_failure(.Some(.WebSockets), "lost"))
+        assert reg.pending_count() == 0u64
+        match reg.take_completion(u) {
+            .Some(.Err(e)) => assert e.kind is .Transport
+            _ => assert false
+        }
+        let (done, err) = reg.stream_status(s)
+        assert done
+        assert err is .Some(Error { kind: .Transport, .. })
+    }
+}
+
+test "removing_or_canceling_pending_invocation_deactivates_it" {
+    provide { std.sys.Random.Live } {
+        let reg = InvocationRegistry.new()?
+        let u = reg.register_unary()
+        assert reg.pending_count() == 1u64
+        reg.cancel(u)
+        assert reg.pending_count() == 0u64
+        assert !reg.on_completion(u, .Void)
+        assert reg.take_completion(u) is .None
+    }
+}
+
+test "json_and_msgpack_void_error_and_value_completions" {
+    decode_completion_void(.Void, "1")?
+    decode_completion_void(.Value { value: bsignalr_protocol.Payload.from_json(123i64) }, "1")?
+
+    let err_void: Option<Error> = try {
+        decode_completion_void(.Error { message: "hub failed" }, "1")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert err_void is .Some(Error { kind: .Hub, .. })
+
+    let expect_val: Option<Error> = try {
+        let _ = decode_completion_json<i64>(.Void, "2")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert expect_val is .Some(Error { kind: .Serialization, .. })
+
+    let srv_err: Option<Error> = try {
+        let _ = decode_completion_json<i64>(.Error { message: "bad input" }, "3")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert srv_err is .Some(Error { kind: .Hub, .. })
+    assert decode_completion_json<i64>(.Value { value: bsignalr_protocol.Payload.from_json(99i64) }, "4")? == 99i64
+}
+
+test "enumerable_stream_error_and_normal_completions" {
+    let s1 = ServerStream.new("1", .Json)
+    s1.push_items([bsignalr_protocol.Payload.from_json(10i64)])
+    s1.mark_done(.Some(Error.hub("stream boom")))
+    assert s1.next_json<i64>()? == .Some(10i64)
+    let serr: Option<Error> = try { let _ = s1.next_json<i64>()?; .None } catch { e => .Some(e) }
+    assert serr is .Some(Error { kind: .Hub, .. })
+
+    let s2 = ServerStream.new("2", .Json)
+    s2.mark_done(.None)
+    assert s2.next_json<i64>()? is .None
+    assert s2.is_exhausted()
+}
+
+test "invocation_context_fail_and_complete_validation" {
+    let ctx = InvocationContext.new("Run", .Some("x"), [bsignalr_protocol.Payload.from_json("hello")])
+    assert ctx.argument_json<str>(0u64)? == "hello"
+    ctx.fail_call("refused")?
+    assert ctx.outcome == .Some(.Error { message: "refused" })
+    let dup: Option<Error> = try { ctx.complete_json<i64>(1i64)?; .None } catch { e => .Some(e) }
+    assert dup is .Some(Error { kind: .InvalidState, .. })
+}
+
+test "encode_completion_frame_void_and_error_for_json_and_msgpack" {
+    let jv = encode_completion_frame(.Json, "1", .Void)?.as_text()?
+    assert jv.contains("\"type\":3") && jv.contains("\"invocationId\":\"1\"")
+
+    let je = encode_completion_frame(.Json, "2", .Error { message: "nope" })?.as_text()?
+    assert je.contains("\"error\":\"nope\"")
+
+    let mv = encode_completion_frame(.MessagePack, "3", .Void)?
+    let b1 = std.bytes.Bytes.new()
+    b1.push_bytes(mv.bytes_view())
+    assert bsignalr_msgpack.decode_frames(mut b1)?.len() == 1u64
+
+    let me = encode_completion_frame(.MessagePack, "4", .Error { message: "nope" })?
+    let b2 = std.bytes.Bytes.new()
+    b2.push_bytes(me.bytes_view())
+    assert bsignalr_msgpack.decode_frames(mut b2)?.len() == 1u64
+}

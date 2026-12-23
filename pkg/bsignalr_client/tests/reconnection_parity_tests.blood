@@ -1,0 +1,305 @@
+namespace bsignalr_client
+
+// Upstream parity tests from `src/communication/reconnection.rs`, `liveness.rs`, and `configuration.rs`.
+
+test "lifecycle_controls_status_maps_every_state" {
+    let lc = Lifecycle.new()
+    assert lc.current_status() is .Disconnected
+    let g1 = lc.start()?
+    assert lc.current_status() is .Connecting
+    assert lc.complete(g1)
+    assert lc.current_status() is .Connected
+    assert lc.pause()? is .Paused
+    assert lc.current_status() is .Paused
+    let r = lc.resume()?
+    assert r is .Started { .. }
+    assert lc.current_status() is .Reconnecting
+    let gd = lc.begin_disconnect()
+    assert lc.current_status() is .Disconnecting
+    assert lc.finish_disconnect(gd)
+    assert lc.current_status() is .Disconnected
+}
+
+test "lifecycle_controls_pause_is_accepted_from_every_open_state" {
+    // From Connecting.
+    let lc1 = Lifecycle.new()
+    let _ = lc1.start()?
+    assert lc1.pause()? is .Paused
+
+    // From Connected.
+    let lc2 = Lifecycle.connected()
+    assert lc2.pause()? is .Paused
+
+    // From Reconnecting.
+    let lc3 = Lifecycle.connected()
+    let _ = lc3.begin_reconnect()?
+    assert lc3.pause()? is .Paused
+
+    // From Disconnected after having started once.
+    let lc4 = Lifecycle.connected()
+    let _ = lc4.connection_lost()
+    assert lc4.pause()? is .Paused
+}
+
+test "lifecycle_controls_pause_invalidates_the_running_reconnect" {
+    let lc = Lifecycle.connected()
+    let gr = lc.begin_reconnect()?
+    assert lc.owns(gr)
+    assert lc.pause()? is .Paused
+    assert !lc.owns(gr)
+    assert !lc.complete(gr)
+    assert !lc.fail_attempt(gr)
+    assert lc.superseded_error().kind is .Paused
+}
+
+test "lifecycle_controls_paused_refuses_start_and_unstarted_refuses_pause_resume" {
+    let unstarted = Lifecycle.new()
+    let p_err: Option<Error> = try { let _ = unstarted.pause()?; .None } catch { e => .Some(e) }
+    assert p_err is .Some(Error { kind: .InvalidState, .. })
+    let r_err: Option<Error> = try { let _ = unstarted.resume()?; .None } catch { e => .Some(e) }
+    assert r_err is .Some(Error { kind: .InvalidState, .. })
+
+    let paused = Lifecycle.connected()
+    assert paused.pause()? is .Paused
+    let s_err: Option<Error> = try { let _ = paused.start()?; .None } catch { e => .Some(e) }
+    assert s_err is .Some(Error { kind: .InvalidState, .. })
+}
+
+test "lifecycle_controls_resume_starts_new_generation_from_paused_or_disconnected" {
+    let lc = Lifecycle.connected()
+    assert lc.pause()? is .Paused
+    let gp = lc.current_generation()
+    match lc.resume()? {
+        .Started { generation } => {
+            assert generation > gp
+            assert lc.owns(generation)
+            assert lc.complete(generation)
+        }
+        .AlreadyActive => assert false
+    }
+    let gl = lc.connection_lost()
+    match lc.resume()? {
+        .Started { generation } => assert generation > gl
+        .AlreadyActive => assert false
+    }
+}
+
+test "lifecycle_controls_repeated_pause_and_resume_are_no_ops" {
+    let lc = Lifecycle.connected()
+    assert lc.pause()? is .Paused
+    let gp = lc.current_generation()
+    assert lc.pause()? is .AlreadyPaused
+    assert lc.current_generation() == gp
+
+    let r1 = lc.resume()?
+    assert r1 is .Started { .. }
+    let gr = lc.current_generation()
+    assert lc.resume()? is .AlreadyActive
+    assert lc.current_generation() == gr
+}
+
+test "lifecycle_controls_disconnecting_blocks_reconnect_pause_and_resume" {
+    let lc = Lifecycle.connected()
+    let _ = lc.begin_disconnect()
+    let e1: Option<Error> = try { let _ = lc.begin_reconnect()?; .None } catch { e => .Some(e) }
+    let e2: Option<Error> = try { let _ = lc.pause()?; .None } catch { e => .Some(e) }
+    let e3: Option<Error> = try { let _ = lc.resume()?; .None } catch { e => .Some(e) }
+    assert e1 is .Some(Error { kind: .ConnectionClosed, .. })
+    assert e2 is .Some(Error { kind: .ConnectionClosed, .. })
+    assert e3 is .Some(Error { kind: .ConnectionClosed, .. })
+}
+
+test "lifecycle_controls_default_retry_policy_matches_official_clients" {
+    let delays = default_retry_delays_ms()
+    assert delays.len() == 4u64
+    assert delays[0] == 0u64
+    assert delays[1] == 2_000u64
+    assert delays[2] == 10_000u64
+    assert delays[3] == 30_000u64
+}
+
+test "lifecycle_controls_resume_attempts_immediately_then_follows_policy" {
+    let reason = Error.transport_failure(.Some(.WebSockets), "drop")
+    let pol: ReconnectionPolicy = .Constant { delay_ms: 500u64, max_attempts: .Some(2u64) }
+    assert first_attempt_delay_ms(.Always, pol, RetryContext.new(0u64, 0u64, reason.duplicate()), .None) == .Some(0u64)
+    assert first_attempt_delay_ms(.Always, pol, RetryContext.new(1u64, 0u64, reason.duplicate()), .None) == .Some(500u64)
+    assert first_attempt_delay_ms(.Always, pol, RetryContext.new(2u64, 500u64, reason.duplicate()), .None) is .None
+}
+
+test "client_start_lifecycle_failed_start_disconnects_and_allows_restart" {
+    let lc = Lifecycle.new()
+    let g1 = lc.start()?
+    assert lc.fail_attempt(g1)
+    assert lc.current_status() is .Disconnected
+    let g2 = lc.start()?
+    assert g2 > g1
+    assert lc.complete(g2)
+    assert lc.current_status() is .Connected
+}
+
+test "client_start_lifecycle_pause_and_close_supersede_a_start" {
+    let lc = Lifecycle.new()
+    let g1 = lc.start()?
+    assert lc.pause()? is .Paused
+    assert !lc.complete(g1)
+    assert lc.superseded_error().kind is .Paused
+
+    let lc2 = Lifecycle.new()
+    let g2 = lc2.start()?
+    let gd = lc2.begin_disconnect()
+    assert !lc2.complete(g2)
+    assert lc2.finish_disconnect(gd)
+}
+
+test "client_restart_lifecycle_rejects_start_while_active" {
+    let lc = Lifecycle.connected()
+    let e1: Option<Error> = try { let _ = lc.start()?; .None } catch { e => .Some(e) }
+    assert e1 is .Some(Error { kind: .InvalidState, .. })
+    let _ = lc.begin_reconnect()?
+    let e2: Option<Error> = try { let _ = lc.start()?; .None } catch { e => .Some(e) }
+    assert e2 is .Some(Error { kind: .InvalidState, .. })
+}
+
+test "retry_context_carries_reason_count_and_elapsed_ms" {
+    let r = Error.transport_failure(.Some(.LongPolling), "502")
+    let ctx = RetryContext.new(2u64, 12_000u64, r)
+    assert ctx.previous_retry_count == 2u64
+    assert ctx.elapsed_ms == 12_000u64
+    assert ctx.retry_reason.transport == .Some(.LongPolling)
+}
+
+test "first_attempt_without_delay_skips_only_initial_wait" {
+    let r = Error.transport_failure(.Some(.WebSockets), "drop")
+    let pol: ReconnectionPolicy = .Constant { delay_ms: 750u64, max_attempts: .Some(2u64) }
+    assert first_attempt_delay_ms(.WithoutDelay, pol, RetryContext.new(0u64, 0u64, r.duplicate()), .None) == .Some(0u64)
+    assert first_attempt_delay_ms(.WithoutDelay, pol, RetryContext.new(1u64, 0u64, r.duplicate()), .None) == .Some(750u64)
+    assert first_attempt_delay_ms(.AfterPolicyDelay, pol, RetryContext.new(0u64, 0u64, r.duplicate()), .None) == .Some(750u64)
+    assert first_attempt_delay_ms(.AfterPolicyDelay, pol, RetryContext.new(0u64, 0u64, r.duplicate()), .Some(42u64)) == .Some(42u64)
+}
+
+test "delay_list_policy_and_empty_list_match_with_automatic_reconnect" {
+    let r = Error.transport_failure(.Some(.WebSockets), "x")
+    let empty: ReconnectionPolicy = .List { delays_ms: [] }
+    assert empty.next_retry_delay_ms(RetryContext.new(0u64, 0u64, r.duplicate())) is .None
+
+    let list: ReconnectionPolicy = .List { delays_ms: [10u64, 20u64, 30u64] }
+    assert list.next_retry_delay_ms(RetryContext.new(0u64, 0u64, r.duplicate())) == .Some(10u64)
+    assert list.next_retry_delay_ms(RetryContext.new(1u64, 10u64, r.duplicate())) == .Some(20u64)
+    assert list.next_retry_delay_ms(RetryContext.new(2u64, 30u64, r.duplicate())) == .Some(30u64)
+    assert list.next_retry_delay_ms(RetryContext.new(3u64, 60u64, r.duplicate())) is .None
+}
+
+test "exponential_and_linear_policies_saturate_and_cap_without_overflow" {
+    let r = Error.transport_failure(.Some(.WebSockets), "x")
+    let exp_pol: ReconnectionPolicy = .Exponential {
+        base_ms: 1_000_000_000u64
+        max_delay_ms: 5_000_000_000u64
+        max_attempts: .None
+    }
+    assert exp_pol.next_retry_delay_ms(RetryContext.new(80u64, 0u64, r.duplicate())) == .Some(5_000_000_000u64)
+
+    let lin_pol: ReconnectionPolicy = .Linear {
+        step_ms: std.u64.MAX / 2u64
+        max_delay_ms: .Some(999u64)
+        max_attempts: .None
+    }
+    assert lin_pol.next_retry_delay_ms(RetryContext.new(5u64, 0u64, r.duplicate())) == .Some(999u64)
+}
+
+test "reconnect_policy_to_schedule_materializes_valid_pkg_schedule" {
+    let p_none: ReconnectionPolicy = .None
+    let s_none = p_none.to_schedule()
+    assert s_none.node_count() >= 1u64
+
+    let p_const: ReconnectionPolicy = .Constant { delay_ms: 100u64, max_attempts: .Some(3u64) }
+    let drv = schedule.Driver.new_at(p_const.to_schedule(), 0u64)
+    assert drv.step(0u64, 0u64, .None) is schedule.Step.Continue { .. }
+
+    let p_exp: ReconnectionPolicy = .Exponential { base_ms: 50u64, max_delay_ms: 400u64, max_attempts: .Some(4u64) }
+    assert p_exp.to_schedule().node_count() >= 1u64
+}
+
+test "reconnect_controller_resets_on_connected_and_tracks_exhaustion" {
+    let ctrl = ReconnectController.new(.Constant { delay_ms: 50u64, max_attempts: .Some(2u64) })
+    let r1 = Error.transport_failure(.Some(.WebSockets), "first")
+    let r2 = Error.transport_failure(.Some(.WebSockets), "second")
+    assert ctrl.next_delay(.AfterPolicyDelay, r1) == .Some(50u64)
+    assert ctrl.attempt_count == 1u64
+    ctrl.on_connected()
+    assert ctrl.attempt_count == 0u64
+    assert ctrl.elapsed_ms == 0u64
+    assert ctrl.last_error is .None
+
+    assert ctrl.next_delay(.AfterPolicyDelay, r2.duplicate()) == .Some(50u64)
+    assert ctrl.next_delay(.AfterPolicyDelay, r2.duplicate()) == .Some(50u64)
+    assert ctrl.next_delay(.AfterPolicyDelay, r2) is .None
+    assert ctrl.exhausted_error().close_reason == .Some(.ReconnectExhausted)
+}
+
+test "reconnect_lifecycle_is_single_flight_and_rejects_stale_completion" {
+    let lc = Lifecycle.connected()
+    let g1 = lc.begin_reconnect()?
+    let dup: Option<Error> = try { let _ = lc.begin_reconnect()?; .None } catch { e => .Some(e) }
+    assert dup is .Some(Error { kind: .InvalidState, .. })
+    assert !lc.complete(g1 - 1u64)
+    assert lc.fail_attempt(g1)
+    let g2 = lc.begin_reconnect()?
+    assert g2 > g1
+    assert lc.complete(g2)
+}
+
+test "remote_close_allows_or_forbids_reconnect_per_flag" {
+    let c_no = Error.closed_by_server(.Some("stop"), false)
+    let c_yes = Error.closed_by_server(.Some("restart"), true)
+    let c_local = Error.closed_locally()
+    let c_paused = Error.paused()
+    assert !allows_reconnect_after(c_no)
+    assert allows_reconnect_after(c_yes)
+    assert !allows_reconnect_after(c_local)
+    assert !allows_reconnect_after(c_paused)
+}
+
+test "liveness_options_reach_configuration" {
+    let cfg = ConnectionConfiguration.new("h.example", "hub")
+    cfg.with_keep_alive_interval_ms(5_000u64)
+    cfg.with_server_timeout_ms(20_000u64)
+    cfg.with_handshake_timeout_ms(7_000u64)
+    cfg.with_connect_timeout_ms(11_000u64)
+    cfg.with_long_polling_timeout_ms(90_000u64)
+    assert cfg.liveness.keep_alive_ms == 5_000u64
+    assert cfg.liveness.server_timeout_ms == 20_000u64
+    assert cfg.liveness.handshake_timeout_ms == 7_000u64
+    assert cfg.liveness.connect_timeout_ms == 11_000u64
+    assert cfg.liveness.long_polling_timeout_ms == 90_000u64
+}
+
+test "liveness_tracker_detects_ping_timeout_and_device_sleep_wake" {
+    let lcfg = bsignalr_protocol.LivenessConfig.default()
+    let tr = bsignalr_protocol.LivenessTracker.new(lcfg, 0u64)
+    assert tr.poll(1_000u64) is bsignalr_protocol.LivenessAction.Idle { .. }
+    assert tr.poll(lcfg.keep_alive_ms) is bsignalr_protocol.LivenessAction.SendPing
+    tr.on_sent(lcfg.keep_alive_ms)
+    assert tr.poll(lcfg.server_timeout_ms) is bsignalr_protocol.LivenessAction.TimedOut
+    assert tr.check_wake(1_000u64, 1_100u64) is bsignalr_protocol.WakeCheck.OnTime
+    assert tr.check_wake(1_000u64, lcfg.server_timeout_ms + 5_000u64) is bsignalr_protocol.WakeCheck.SuspendedDropped { .. }
+}
+
+test "liveness_handshake_error_maps_to_client_handshake_kind" {
+    let err = from_protocol_error(bsignalr_protocol.handshake_err("protocol 'foo' unsupported"))
+    assert err.kind is .Handshake
+    assert err.message.contains("foo")
+}
+
+test "stateful_negotiate_query_is_opt_in_only" {
+    let plain = ConnectionConfiguration.new("h.example", "hub")
+    assert !negotiate_url(plain.web_url(), plain.stateful_reconnect is .Some(_)).contains("useStatefulReconnect")
+    plain.with_stateful_reconnect(StatefulReconnectConfig.default())
+    assert negotiate_url(plain.web_url(), plain.stateful_reconnect is .Some(_)).contains("useStatefulReconnect=true")
+}
+
+test "log_redaction_endpoints_drop_query_secrets" {
+    let cfg = ConnectionConfiguration.new("h.example", "hub")
+    let disp = cfg.display_endpoint()
+    assert disp == "https://h.example/hub"
+    assert !redact("https://h.example/hub?access_token=xyz&foo=1").contains("xyz")
+}

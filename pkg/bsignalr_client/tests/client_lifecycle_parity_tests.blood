@@ -1,0 +1,693 @@
+namespace bsignalr_client
+
+// Upstream parity tests from `src/client/client.rs` and `src/communication/client_tokio.rs`.
+
+priv struct ClpState {
+    priv neg_responses: Vec<HttpExchangeResponse>
+    priv neg_calls: u64
+    priv last_neg_headers: Vec<(str, str)>
+    priv last_open_headers: Vec<(str, str)>
+    priv last_open_url: str
+    priv sent_frames: Vec<TransportFrame>
+    priv recv_queue: Vec<TransportFrame>
+    priv closed_count: u64
+    priv fail_open: bool
+}
+
+priv service ClpCtrl {
+    fn neg_calls() -> u64
+    fn open_headers() -> Vec<(str, str)>
+    fn open_url() -> str
+    fn sent_frames() -> Vec<TransportFrame>
+    fn closed_count() -> u64
+}
+
+priv fn clp_exchange(st: view std.sync.Shared<std.sync.Mutex<ClpState>>, req: HttpExchangeRequest) -> HttpExchangeResponse fails { Error } {
+    let out: Result<HttpExchangeResponse, Error> = st.with_mutex { s =>
+        let idx = s.neg_calls
+        s.neg_calls += 1u64
+        s.last_neg_headers = copy_headers(req.headers.view_of())
+        if idx >= s.neg_responses.len() {
+            .Err(Error.negotiate(.Some(500u16), "no canned negotiate response"))
+        } else {
+            let r = s.neg_responses[idx]
+            .Ok(HttpExchangeResponse {
+                status: r.status
+                reason: r.reason.clone()
+                headers: copy_headers(r.headers.view_of())
+                body: copy_bytes(r.body.view_of())
+            })
+        }
+    }
+    match out {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+}
+
+priv fn clp_open(st: view std.sync.Shared<std.sync.Mutex<ClpState>>, req: TransportOpenRequest) -> u64 fails { Error } {
+    let out: Result<u64, Error> = st.with_mutex { s =>
+        s.last_open_headers = copy_headers(req.headers.view_of())
+        s.last_open_url = req.url.clone()
+        if s.fail_open {
+            .Err(Error.transport_failure(.Some(req.kind), "connect refused"))
+        } else {
+            .Ok(1u64)
+        }
+    }
+    match out {
+        .Ok(h) => h
+        .Err(e) => fail e
+    }
+}
+
+priv fn clp_send(st: view std.sync.Shared<std.sync.Mutex<ClpState>>, frame: TransportFrame) {
+    st.with_mutex { s => s.sent_frames.push(frame.duplicate()) }
+}
+
+priv fn clp_recv(st: view std.sync.Shared<std.sync.Mutex<ClpState>>) -> Option<TransportFrame> {
+    st.with_mutex { s =>
+        if s.recv_queue.is_empty() { return .None }
+        let first = s.recv_queue[0].duplicate()
+        let rest: Vec<TransportFrame> = Vec.with_capacity(s.recv_queue.len())
+        for i in 1u64..s.recv_queue.len() {
+            rest.push(s.recv_queue[i].duplicate())
+        }
+        s.recv_queue = rest
+        .Some(first)
+    }
+}
+
+priv fn clp_close(st: view std.sync.Shared<std.sync.Mutex<ClpState>>) {
+    st.with_mutex { s => s.closed_count += 1u64 }
+}
+
+priv fn clp_neg_calls(st: view std.sync.Shared<std.sync.Mutex<ClpState>>) -> u64 {
+    st.with_mutex { s => s.neg_calls }
+}
+
+priv fn clp_open_headers(st: view std.sync.Shared<std.sync.Mutex<ClpState>>) -> Vec<(str, str)> {
+    st.with_mutex { s => copy_headers(s.last_open_headers.view_of()) }
+}
+
+priv fn clp_open_url(st: view std.sync.Shared<std.sync.Mutex<ClpState>>) -> str {
+    st.with_mutex { s => s.last_open_url.clone() }
+}
+
+priv fn clp_sent_frames(st: view std.sync.Shared<std.sync.Mutex<ClpState>>) -> Vec<TransportFrame> {
+    st.with_mutex { s =>
+        let out: Vec<TransportFrame> = Vec.with_capacity(s.sent_frames.len())
+        for i in 0u64..s.sent_frames.len() {
+            out.push(s.sent_frames[i].duplicate())
+        }
+        out
+    }
+}
+
+priv fn clp_closed_count(st: view std.sync.Shared<std.sync.Mutex<ClpState>>) -> u64 {
+    st.with_mutex { s => s.closed_count }
+}
+
+priv layer ClpWire(st: view std.sync.Shared<std.sync.Mutex<ClpState>>): HttpTransport, ClientTransport, ClpCtrl {
+    fn exchange(req: HttpExchangeRequest) -> HttpExchangeResponse fails { Error } {
+        clp_exchange(st, req)?
+    }
+    fn open(req: TransportOpenRequest) -> u64 fails { Error } {
+        clp_open(st, req)?
+    }
+    fn send(_handle: u64, frame: TransportFrame) fails { Error } {
+        clp_send(st, frame)
+    }
+    fn recv(_handle: u64, _timeout_ms: u64) -> Option<TransportFrame> fails { Error } {
+        clp_recv(st)
+    }
+    fn close(_handle: u64) fails { Error } {
+        clp_close(st)
+    }
+    fn neg_calls() -> u64 { clp_neg_calls(st) }
+    fn open_headers() -> Vec<(str, str)> { clp_open_headers(st) }
+    fn open_url() -> str { clp_open_url(st) }
+    fn sent_frames() -> Vec<TransportFrame> { clp_sent_frames(st) }
+    fn closed_count() -> u64 { clp_closed_count(st) }
+}
+
+priv fn clp_neg_ok() -> HttpExchangeResponse {
+    let body = "{\"negotiateVersion\":1,\"connectionId\":\"id-1\",\"connectionToken\":\"tok-1\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\",\"Binary\"]}]}"
+    HttpExchangeResponse {
+        status: 200u16
+        reason: "OK"
+        headers: [("Content-Type", "application/json")]
+        body: std.bytes.of_str(body)
+    }
+}
+
+priv fn clp_state(recv_queue: Vec<TransportFrame>, fail_open: bool) -> std.sync.Shared<std.sync.Mutex<ClpState>> {
+    std.sync.Shared.new_mutex<ClpState>(ClpState {
+        neg_responses: [clp_neg_ok()]
+        neg_calls: 0u64
+        last_neg_headers: []
+        last_open_headers: []
+        last_open_url: ""
+        sent_frames: []
+        recv_queue: recv_queue.clone()
+        closed_count: 0u64
+        fail_open
+    })
+}
+
+test "client_start_new_builds_unstarted_client_without_io" {
+    let cfg = ConnectionConfiguration.new("hub.example", "chat")
+    let client = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    assert client.status() is .Disconnected
+    assert client.connection_id() is .None
+    assert client.connection_token() is .None
+    assert client.active_transport() is .None
+    assert !client.is_stateful()
+    provide { NoopClientTransport, std.sys.Host, http.DnsLookup } { SignalRClient.close(move client) }
+}
+
+test "client_start_new_rejects_invalid_configuration_before_io" {
+    let cfg = ConnectionConfiguration.new("", "chat")
+    let err: Option<Error> = provide { std.sys.Random.Live } {
+        try {
+            let c = SignalRClient.new(cfg)?
+            provide { NoopClientTransport, std.sys.Host, http.DnsLookup } { SignalRClient.close(move c) }
+            .None
+        } catch {
+            e => .Some(e)
+        }
+    }
+    assert err is .Some(Error { kind: .Configuration, .. })
+}
+
+test "request_headers_an_invalid_header_fails_new_before_io" {
+    let cfg = ConnectionConfiguration.new("hub.example", "chat")
+    cfg.with_header("Transfer-Encoding", "chunked")
+    let err: Option<Error> = provide { std.sys.Random.Live } {
+        try {
+            let c = SignalRClient.new(cfg)?
+            provide { NoopClientTransport, std.sys.Host, http.DnsLookup } { SignalRClient.close(move c) }
+            .None
+        } catch {
+            e => .Some(e)
+        }
+    }
+    assert err is .Some(Error { kind: .Configuration, .. })
+}
+
+test "client_start_a_failed_start_leaves_client_disconnected_and_startable" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    let client = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let st = std.sync.Shared.new_mutex<ClpState>(ClpState {
+        neg_responses: [
+            HttpExchangeResponse { status: 500u16, reason: "ERR", headers: [], body: [] }
+            clp_neg_ok()
+        ]
+        neg_calls: 0u64
+        last_neg_headers: []
+        last_open_headers: []
+        last_open_url: ""
+        sent_frames: []
+        recv_queue: [.Text { text: "{}\x1e" }]
+        closed_count: 0u64
+        fail_open: false
+    })
+    let run_res: Result<(), Error> = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st), NoTokenProvider, NoopClientHandler } {
+        let out: Result<(), Error> = try {
+            let first_err: Option<Error> = try { client.start()?; .None } catch { e => .Some(e) }
+            assert first_err is .Some(Error { kind: .Negotiate, .. })
+            assert client.status() is .Disconnected
+            assert client.take_event() is .None
+
+            client.start()?
+            assert client.status() is .Connected
+            assert client.connection_id() == .Some("id-1")
+            client.disconnect()
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        SignalRClient.close(move client)
+        out
+    }
+    st.release_mutex()
+    match run_res { .Ok(()) => (), .Err(e) => fail e }
+}
+
+test "client_start_rejects_second_start_while_connected" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    let client = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let st = clp_state([.Text { text: "{}\x1e" }], false)
+    let run_res: Result<(), Error> = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st), NoTokenProvider, NoopClientHandler } {
+        let out: Result<(), Error> = try {
+            client.start()?
+            let dup: Option<Error> = try { client.start()?; .None } catch { e => .Some(e) }
+            assert dup is .Some(Error { kind: .InvalidState, .. })
+            client.disconnect()
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        SignalRClient.close(move client)
+        out
+    }
+    st.release_mutex()
+    match run_res { .Ok(()) => (), .Err(e) => fail e }
+}
+
+test "graceful_stop_returns_at_once_without_a_transport_and_emits_closed" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    let client = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let st = clp_state([], false)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st), NoTokenProvider, NoopClientHandler } {
+        client.disconnect()
+        assert client.status() is .Disconnected
+        assert client.take_event() is .Some(.Closed { error: .None })
+        assert ClpCtrl.sent_frames().is_empty()
+        SignalRClient.close(move client)
+    }
+    st.release_mutex()
+}
+
+test "graceful_stop_writes_close_frame_matching_official_clients" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    let client = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let st = clp_state([.Text { text: "{}\x1e" }], false)
+    let run_res: Result<(), Error> = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st), NoTokenProvider, NoopClientHandler } {
+        let out: Result<(), Error> = try {
+            client.start()?
+            client.disconnect()
+            let sent = ClpCtrl.sent_frames()
+            assert sent.len() == 2u64
+            match sent[1] {
+                .Text { text } => assert text == "{\"type\":7}\x1e"
+                _ => assert false
+            }
+            assert ClpCtrl.closed_count() == 1u64
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        SignalRClient.close(move client)
+        out
+    }
+    st.release_mutex()
+    match run_res { .Ok(()) => (), .Err(e) => fail e }
+}
+
+test "liveness_handshake_reports_error_and_close_before_response" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    let c1 = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let st1 = clp_state([.Text { text: "{\"error\":\"bad proto\"}\x1e" }], false)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st1), NoTokenProvider, NoopClientHandler } {
+        let e1: Option<Error> = try { c1.start()?; .None } catch { e => .Some(e) }
+        assert e1 is .Some(Error { kind: .Handshake, .. })
+        assert c1.status() is .Disconnected
+        SignalRClient.close(move c1)
+    }
+    st1.release_mutex()
+
+    let c2 = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let st2 = clp_state([.Closed { clean: true, code: 1000u16, reason: "bye" }], false)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st2), NoTokenProvider, NoopClientHandler } {
+        let e2: Option<Error> = try { c2.start()?; .None } catch { e => .Some(e) }
+        assert e2 is .Some(Error { kind: .Handshake, .. })
+        SignalRClient.close(move c2)
+    }
+    st2.release_mutex()
+}
+
+test "framing_carryover_record_split_across_messages_is_dispatched" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    let client = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let st = clp_state([
+        .Text { text: "{}\x1e" }
+        .Text { text: "{\"type\":1,\"target\":\"Sp" }
+        .Text { text: "lit\",\"arguments\":[123]}\x1e" }
+    ], false)
+    let run_res: Result<(), Error> = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st), NoTokenProvider, NoopClientHandler } {
+        let out: Result<(), Error> = try {
+            client.start()?
+            assert client.take_event() is .Some(.Connected { connection_id: "id-1" })
+            assert client.poll_once(50u64)? == 0u64
+            assert client.poll_once(50u64)? == 1u64
+            assert client.take_event() is .Some(.Invocation { target: "Split", .. })
+            client.disconnect()
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        SignalRClient.close(move client)
+        out
+    }
+    st.release_mutex()
+    match run_res { .Ok(()) => (), .Err(e) => fail e }
+}
+
+test "invocation_headers_are_added_to_every_outbound_invocation" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    cfg.with_invocation_header("x-tenant", "acme")
+    let client = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let st = clp_state([.Text { text: "{}\x1e" }], false)
+    let run_res: Result<(), Error> = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st), NoTokenProvider, NoopClientHandler } {
+        let out: Result<(), Error> = try {
+            client.start()?
+            client.send_raw("Ping", [])?
+            let sent = ClpCtrl.sent_frames()
+            match sent[1] {
+                .Text { text } => assert text.contains("\"x-tenant\":\"acme\"")
+                _ => assert false
+            }
+            client.disconnect()
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        SignalRClient.close(move client)
+        out
+    }
+    st.release_mutex()
+    match run_res { .Ok(()) => (), .Err(e) => fail e }
+}
+
+test "request_headers_negotiate_and_upgrade_carry_official_and_app_headers" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    cfg.with_header("X-App", "42")
+    cfg.with_header("User-Agent", "")
+    let client = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let st = clp_state([.Text { text: "{}\x1e" }], false)
+    let run_res: Result<(), Error> = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st), NoTokenProvider, NoopClientHandler } {
+        let out: Result<(), Error> = try {
+            client.start()?
+            let hdrs = ClpCtrl.open_headers()
+            assert find_header_ci(hdrs.view_of(), "X-App") == .Some("42")
+            assert find_header_ci(hdrs.view_of(), "User-Agent") is .None
+            assert find_header_ci(hdrs.view_of(), "X-Requested-With") == .Some("XMLHttpRequest")
+            client.disconnect()
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        SignalRClient.close(move client)
+        out
+    }
+    st.release_mutex()
+    match run_res { .Ok(()) => (), .Err(e) => fail e }
+}
+
+test "protocol_violation_server_stream_invocation_and_cancel_end_transport" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    let c1 = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let st1 = clp_state([
+        .Text { text: "{}\x1e" }
+        .Text { text: "{\"type\":4,\"invocationId\":\"1\",\"target\":\"X\",\"arguments\":[]}\x1e" }
+    ], false)
+    let r1: Result<(), Error> = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st1), NoTokenProvider, NoopClientHandler } {
+        let out: Result<(), Error> = try {
+            c1.start()?
+            let e1: Option<Error> = try { let _ = c1.poll_once(50u64)?; .None } catch { e => .Some(e) }
+            assert e1 is .Some(Error { kind: .Protocol, .. })
+            c1.disconnect()
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        SignalRClient.close(move c1)
+        out
+    }
+    st1.release_mutex()
+    match r1 { .Ok(()) => (), .Err(e) => fail e }
+
+    let c2 = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let st2 = clp_state([
+        .Text { text: "{}\x1e" }
+        .Text { text: "{\"type\":5,\"invocationId\":\"1\"}\x1e" }
+    ], false)
+    let r2: Result<(), Error> = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st2), NoTokenProvider, NoopClientHandler } {
+        let out: Result<(), Error> = try {
+            c2.start()?
+            let e2: Option<Error> = try { let _ = c2.poll_once(50u64)?; .None } catch { e => .Some(e) }
+            assert e2 is .Some(Error { kind: .Protocol, .. })
+            c2.disconnect()
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        SignalRClient.close(move c2)
+        out
+    }
+    st2.release_mutex()
+    match r2 { .Ok(()) => (), .Err(e) => fail e }
+}
+
+test "protocol_violation_unknown_message_types_are_ignored" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    let client = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let st = clp_state([
+        .Text { text: "{}\x1e" }
+        .Text { text: "{\"type\":99,\"future\":true}\x1e" }
+    ], false)
+    let run_res: Result<(), Error> = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st), NoTokenProvider, NoopClientHandler } {
+        let out: Result<(), Error> = try {
+            client.start()?
+            assert client.poll_once(50u64)? == 1u64
+            assert client.status() is .Connected
+            client.disconnect()
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        SignalRClient.close(move client)
+        out
+    }
+    st.release_mutex()
+    match run_res { .Ok(()) => (), .Err(e) => fail e }
+}
+
+test "protocol_violation_undecodable_message_ends_with_protocol_error" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    let client = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let st = clp_state([
+        .Text { text: "{}\x1e" }
+        .Text { text: "{not json\x1e" }
+    ], false)
+    let run_res: Result<(), Error> = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st), NoTokenProvider, NoopClientHandler } {
+        let out: Result<(), Error> = try {
+            client.start()?
+            let e: Option<Error> = try { let _ = client.poll_once(50u64)?; .None } catch { err => .Some(err) }
+            assert e is .Some(Error { kind: .Protocol, .. })
+            client.disconnect()
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        SignalRClient.close(move client)
+        out
+    }
+    st.release_mutex()
+    match run_res { .Ok(()) => (), .Err(e) => fail e }
+}
+
+test "server_close_message_emits_closed_event_with_allow_reconnect" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    let client = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let st = clp_state([
+        .Text { text: "{}\x1e" }
+        .Text { text: "{\"type\":7,\"error\":\"draining\",\"allowReconnect\":true}\x1e" }
+    ], false)
+    let run_res: Result<(), Error> = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st), NoTokenProvider, NoopClientHandler } {
+        let out: Result<(), Error> = try {
+            client.start()?
+            assert client.take_event() is .Some(.Connected { .. })
+            let err: Option<Error> = try { let _ = client.poll_once(50u64)?; .None } catch { e => .Some(e) }
+            match err {
+                .Some(e) => {
+                    assert e.kind is .ConnectionClosed
+                    assert e.close_reason == .Some(.Server)
+                    assert e.server_message == .Some("draining")
+                    assert e.server_allows_reconnect
+                }
+                .None => assert false
+            }
+            assert client.status() is .Disconnected
+            assert client.take_event() is .Some(.Closed { error: .Some(_) })
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        SignalRClient.close(move client)
+        out
+    }
+    st.release_mutex()
+    match run_res { .Ok(()) => (), .Err(e) => fail e }
+}
+
+test "liveness_initial_ping_frames_json_and_messagepack" {
+    let pj = bsignalr_protocol.ping_frame(.Json).as_text()?
+    assert pj == "{\"type\":6}\x1e"
+    let pm = bsignalr_protocol.ping_frame(.MessagePack)
+    assert pm is bsignalr_protocol.SerializedFrame.Binary { .. }
+    let cj = bsignalr_protocol.close_frame(.Json).as_text()?
+    assert cj == "{\"type\":7}\x1e"
+    let cm = bsignalr_protocol.close_frame(.MessagePack)
+    assert cm is bsignalr_protocol.SerializedFrame.Binary { .. }
+}
+
+test "client_start_callbacks_retained_across_disconnect_and_restart" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    let client = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let st = std.sync.Shared.new_mutex<ClpState>(ClpState {
+        neg_responses: [clp_neg_ok(), clp_neg_ok()]
+        neg_calls: 0u64
+        last_neg_headers: []
+        last_open_headers: []
+        last_open_url: ""
+        sent_frames: []
+        recv_queue: [.Text { text: "{}\x1e" }, .Text { text: "{}\x1e" }]
+        closed_count: 0u64
+        fail_open: false
+    })
+    let cb_id = client.register_callback("KeepMe")
+    assert cb_id > 0u64
+    let run_res: Result<(), Error> = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st), NoTokenProvider, NoopClientHandler } {
+        let out: Result<(), Error> = try {
+            client.start()?
+            client.disconnect()
+            client.start()?
+            assert client.status() is .Connected
+            assert ClpCtrl.neg_calls() == 2u64
+            client.unregister_callbacks("KeepMe")
+            client.disconnect()
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        SignalRClient.close(move client)
+        out
+    }
+    st.release_mutex()
+    match run_res { .Ok(()) => (), .Err(e) => fail e }
+}
+
+test "client_send_and_invoke_while_disconnected_fail_invalid_state" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    let client = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    provide { NoopClientTransport, NoopClientHandler, std.sys.Host, http.DnsLookup } {
+        let e1: Option<Error> = try { client.send_raw("X", [])?; .None } catch { e => .Some(e) }
+        let e2: Option<Error> = try { let _ = client.invoke_raw("X", [], 10u64)?; .None } catch { e => .Some(e) }
+        let e3: Option<Error> = try { let _ = client.start_server_stream("X", [])?; .None } catch { e => .Some(e) }
+        let e4: Option<Error> = try { let _ = client.start_upload_stream("X", [])?; .None } catch { e => .Some(e) }
+        assert e1 is .Some(Error { kind: .InvalidState, .. })
+        assert e2 is .Some(Error { kind: .InvalidState, .. })
+        assert e3 is .Some(Error { kind: .InvalidState, .. })
+        assert e4 is .Some(Error { kind: .InvalidState, .. })
+        SignalRClient.close(move client)
+    }
+}
+
+test "websocket_scheme_security_ignores_scheme_case" {
+    let c1 = ConnectionConfiguration.from_url("HTTPS://hub.example/chat")?
+    assert c1.is_secure
+    assert c1.socket_url() == "wss://hub.example/chat"
+    let c2 = ConnectionConfiguration.from_url("HTTP://127.0.0.1:5000/chat")?
+    assert !c2.is_secure
+    assert c2.socket_url() == "ws://127.0.0.1:5000/chat"
+    assert build_socket_url("HTTPS://edge.example/hub", []) == "wss://edge.example/hub"
+}
+
+test "stateful_protocol_violation_ends_connection_and_non_protocol_resumes" {
+    assert ends_stateful_connection(Error.protocol("corrupt"))
+    assert !resumes_transparently(Error.protocol("corrupt"))
+    assert !ends_stateful_connection(Error.transport_failure(.Some(.WebSockets), "rst"))
+    assert resumes_transparently(Error.transport_failure(.Some(.WebSockets), "rst"))
+    assert !resumes_transparently(Error.timeout(.ServerTimeout, 30_000u64))
+    assert !resumes_transparently(Error.closed_by_server(.None, false))
+}
+
+test "client_start_transport_open_failure_returns_transport_unavailable" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    let client = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let st = clp_state([.Text { text: "{}\x1e" }], true)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st), NoTokenProvider, NoopClientHandler } {
+        let err: Option<Error> = try { client.start()?; .None } catch { e => .Some(e) }
+        match err {
+            .Some(e) => {
+                assert e.kind is .TransportUnavailable
+                assert e.attempts.len() == 1u64
+                assert e.attempts[0].transport is .WebSockets
+            }
+            .None => assert false
+        }
+        assert client.status() is .Disconnected
+        SignalRClient.close(move client)
+    }
+    st.release_mutex()
+}
+
+test "client_connection_token_available_after_start_and_cleared_after_state_reset" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    let client = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let st = clp_state([.Text { text: "{}\x1e" }], false)
+    let run_res: Result<(), Error> = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st), NoTokenProvider, NoopClientHandler } {
+        let out: Result<(), Error> = try {
+            assert client.connection_token() is .None
+            client.start()?
+            assert client.connection_token() == .Some("tok-1")
+            assert client.connection_id() == .Some("id-1")
+            client.disconnect()
+            assert client.connection_id() is .None
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        SignalRClient.close(move client)
+        out
+    }
+    st.release_mutex()
+    match run_res { .Ok(()) => (), .Err(e) => fail e }
+}
+
+test "client_ws_handshake_skips_nothing_and_preserves_binary_msgpack_tail" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    cfg.with_protocol(.MessagePack)
+    let client = provide { std.sys.Random.Live } { SignalRClient.new(cfg)? }
+    let ping_mp = bsignalr_msgpack.encode_ping()
+    let frame_len = ping_mp.len().to_u8()
+    let tail: Vec<u8> = [frame_len]
+    for i in 0u64..ping_mp.len() { tail.push(ping_mp[i]) }
+    let hs_plus_mp: Vec<u8> = [123u8, 125u8, 0x1Eu8]
+    for i in 0u64..tail.len() { hs_plus_mp.push(tail[i]) }
+    let st = clp_state([.Binary { bytes: hs_plus_mp }], false)
+    let run_res: Result<(), Error> = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ClpWire(st), NoTokenProvider, NoopClientHandler } {
+        let out: Result<(), Error> = try {
+            client.start()?
+            assert client.poll_once(50u64)? == 1u64
+            assert client.status() is .Connected
+            client.disconnect()
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        SignalRClient.close(move client)
+        out
+    }
+    st.release_mutex()
+    match run_res { .Ok(()) => (), .Err(e) => fail e }
+}

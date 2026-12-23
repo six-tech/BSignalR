@@ -1,0 +1,190 @@
+namespace bsignalr_client
+
+// Upstream parity tests from `src/execution/upload.rs` and `src/completer/manual_stream.rs`.
+
+test "client_streams_json_frames_match_dotnet_client" {
+    let w = ClientStreamWriter.new("up-1", .Json)
+    let item1 = w.encode_item_json<i64>(10i64)?.as_text()?
+    let item2 = w.encode_item_json<str>("two")?.as_text()?
+    let done = w.encode_complete()?.as_text()?
+    assert item1 == "{\"type\":2,\"invocationId\":\"up-1\",\"item\":10}\x1e"
+    assert item2 == "{\"type\":2,\"invocationId\":\"up-1\",\"item\":\"two\"}\x1e"
+    assert done == "{\"type\":3,\"invocationId\":\"up-1\"}\x1e"
+    assert w.sent_count == 2u64
+    assert w.is_closed()
+}
+
+test "client_streams_messagepack_frames_match_dotnet_client" {
+    let w = ClientStreamWriter.new("mp-1", .MessagePack)
+    let raw_int: Vec<u8> = [0x2au8]
+    let item = w.encode_item_payload(.MessagePack { bytes: raw_int })?
+    assert item is bsignalr_protocol.SerializedFrame.Binary { .. }
+    let b1 = std.bytes.Bytes.new()
+    b1.push_bytes(item.bytes_view())
+    let m1 = bsignalr_msgpack.decode_frames(mut b1)?
+    assert m1.len() == 1u64
+    assert m1[0].message_type() is .StreamItem
+
+    let done = w.encode_complete()?
+    let b2 = std.bytes.Bytes.new()
+    b2.push_bytes(done.bytes_view())
+    let m2 = bsignalr_msgpack.decode_frames(mut b2)?
+    assert m2.len() == 1u64
+    assert m2[0].message_type() is .Completion
+}
+
+test "client_streams_invocations_list_stream_ids_with_type_1" {
+    let ab = ArgumentBuilder.new()
+    ab.add_json<str>("prefix")
+    ab.add_stream_id("s-a")
+    ab.add_stream_id("s-b")
+    let f = encode_invocation_frame(.Json, "Upload", .None, ab.args.view_of(), ab.stream_ids.view_of(), ab.headers)?
+    let txt = f.as_text()?
+    assert txt.contains("\"type\":1")
+    assert !txt.contains("invocationId")
+    assert txt.contains("\"arguments\":[\"prefix\"]")
+    assert txt.contains("\"streamIds\":[\"s-a\",\"s-b\"]")
+}
+
+test "client_streams_error_completion_closes_writer_and_blocks_further_sends" {
+    let w = ClientStreamWriter.new("e-1", .Json)
+    let ef = w.encode_error("upload aborted")?.as_text()?
+    assert ef.contains("\"type\":3")
+    assert ef.contains("\"error\":\"upload aborted\"")
+    assert w.is_closed()
+
+    let after_item: Option<Error> = try {
+        let _ = w.encode_item_json<i64>(1i64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let after_done: Option<Error> = try {
+        let _ = w.encode_complete()?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let after_err: Option<Error> = try {
+        let _ = w.encode_error("twice")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert after_item is .Some(Error { kind: .InvalidState, .. })
+    assert after_done is .Some(Error { kind: .InvalidState, .. })
+    assert after_err is .Some(Error { kind: .InvalidState, .. })
+}
+
+test "client_streams_reject_mismatched_payload_format" {
+    let w_json = ClientStreamWriter.new("j-1", .Json)
+    let e1: Option<Error> = try {
+        let _ = w_json.encode_item_payload(.MessagePack { bytes: [1u8] })?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert e1 is .Some(Error { kind: .Serialization, .. })
+
+    let w_mp = ClientStreamWriter.new("m-1", .MessagePack)
+    let e2: Option<Error> = try {
+        let _ = w_mp.encode_item_payload(.Json { raw: "42" })?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert e2 is .Some(Error { kind: .Serialization, .. })
+}
+
+test "manual_stream_open_empty_is_not_exhausted_and_returns_none" {
+    let s = ServerStream.new("s-0", .Json)
+    assert !s.is_exhausted()
+    assert s.next_payload()? is .None
+    assert !s.is_exhausted()
+}
+
+test "manual_stream_queued_items_yield_in_order_before_terminal_none" {
+    let s = ServerStream.new("s-1", .Json)
+    s.push_items([
+        bsignalr_protocol.Payload.from_json(1i64)
+        bsignalr_protocol.Payload.from_json(2i64)
+        bsignalr_protocol.Payload.from_json(3i64)
+    ])
+    s.mark_done(.None)
+    assert !s.is_exhausted()
+    assert s.next_json<i64>()? == .Some(1i64)
+    assert s.next_json<i64>()? == .Some(2i64)
+    assert s.next_json<i64>()? == .Some(3i64)
+    assert s.is_exhausted()
+    assert s.next_json<i64>()? is .None
+    assert s.next_json<i64>()? is .None
+}
+
+test "manual_stream_failed_yields_queued_items_then_repeats_error" {
+    let s = ServerStream.new("s-2", .Json)
+    s.push_items([bsignalr_protocol.Payload.from_json("first")])
+    s.mark_done(.Some(Error.hub("mid-stream failure")))
+    assert s.next_json<str>()? == .Some("first")
+    let e1: Option<Error> = try { let _ = s.next_json<str>()?; .None } catch { e => .Some(e) }
+    let e2: Option<Error> = try { let _ = s.next_json<str>()?; .None } catch { e => .Some(e) }
+    assert e1 is .Some(Error { kind: .Hub, .. })
+    assert e2 is .Some(Error { kind: .Hub, .. })
+}
+
+test "manual_stream_cancel_frame_encodes_json_and_msgpack_and_marks_done" {
+    let sj = ServerStream.new("cj", .Json)
+    let fj = sj.cancel_frame()?.as_text()?
+    assert sj.cancelled && sj.done
+    assert fj == "{\"type\":5,\"invocationId\":\"cj\"}\x1e"
+
+    let sm = ServerStream.new("cm", .MessagePack)
+    let fm = sm.cancel_frame()?
+    assert sm.cancelled && sm.done
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(fm.bytes_view())
+    let msgs = bsignalr_msgpack.decode_frames(mut buf)?
+    assert msgs.len() == 1u64
+    assert msgs[0].message_type() is .CancelInvocation
+}
+
+test "event_stream_channel_preserves_fifo_and_reports_closed" {
+    let es = EventStream.new(4u64)
+    let sink = es.sink()
+    assert es.try_next() is .None
+    assert sink.try_send(.Connected { connection_id: "c1" }) is .Ok(())
+    assert sink.try_send(.Paused) is .Ok(())
+    assert sink.try_send(.Closed { error: .None }) is .Ok(())
+    assert es.try_next() is .Some(.Connected { connection_id: "c1" })
+    let r_paused: Result<HubEvent, Error> = try { .Ok(es.next()?) } catch { e => .Err(e) }
+    assert r_paused is .Ok(.Paused)
+    assert es.try_next() is .Some(.Closed { error: .None })
+    sink.close()
+    sink.release()
+    let closed_err: Option<Error> = try { let _ = es.next()?; .None } catch { e => .Some(e) }
+    assert closed_err is .Some(Error { kind: .ConnectionClosed, .. })
+    EventStream.close(move es)
+}
+
+test "hub_event_duplicate_copies_every_variant_cleanly" {
+    let ev1: HubEvent = .Invocation {
+        target: "Say"
+        invocation_id: .Some("9")
+        args: [bsignalr_protocol.Payload.from_json(42i64)]
+    }
+    assert ev1.duplicate() == ev1
+    let ev2: HubEvent = .StreamItem { stream_id: "s", item: bsignalr_protocol.Payload.json("true") }
+    assert ev2.duplicate() == ev2
+    let ev3: HubEvent = .Completion { invocation_id: "i", outcome: .Error { message: "e" } }
+    assert ev3.duplicate() == ev3
+    let ev4: HubEvent = .Reconnecting { error: .Some(Error.paused()) }
+    assert ev4.duplicate() == ev4
+    let ev5: HubEvent = .Reconnected { connection_id: "r" }
+    assert ev5.duplicate() == ev5
+}
+
+test "argument_builder_adds_raw_msgpack_arguments" {
+    let ab = ArgumentBuilder.new()
+    ab.add_raw_msgpack([0x01u8, 0x02u8])
+    assert ab.args.len() == 1u64
+    assert ab.args[0] is bsignalr_protocol.Payload.MessagePack { .. }
+}
