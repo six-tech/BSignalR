@@ -48,7 +48,11 @@ pub fn HubConnectionHandler.drive_frames(
 ) -> Vec<RawFrame> needs { UserIdProvider, HubProtocolResolver, AuthorizationPolicyProvider, HubAuthorizationService } fails { ServerError } {
     let cid = conn_ctx.connection_id
     let hub_conn = HubConnectionContext.new(cid, h.options.to_connection_options())
-    hub_conn.set_features(conn_ctx.features.duplicate())
+    let feats = conn_ctx.features.duplicate()
+    if conn_ctx.use_stateful_reconnect && feats.stateful_reconnect.is_none() {
+        feats.stateful_reconnect = .Some(StatefulReconnectFeature.new(h.options.stateful_reconnect_buffer_size))
+    }
+    hub_conn.set_features(feats)
     hub_conn.set_user(conn_ctx.user.duplicate())
     let uid = UserIdProvider.get_user_id(hub_conn.user.duplicate())
     hub_conn.set_user_identifier(uid)
@@ -177,6 +181,66 @@ pub fn HubConnectionHandler.drive_frames(
         h.dispatcher.lifetime_manager.on_disconnected(cid)
     }
 
+    outbound
+}
+
+/// Builds stateful reconnect replay frames (`Sequence` + unacknowledged buffered frames) for an
+/// active connection resuming on a new physical transport without re-handshaking.
+pub fn HubConnectionHandler.reconnect_frames(
+    mut h: HubConnectionHandler,
+    conn_id: str,
+) -> Vec<RawFrame> fails { ServerError } {
+    h.dispatcher.prepare_stateful_reconnect(conn_id)?
+}
+
+/// Resumes a stateful connection on a new physical transport without re-handshaking: prepends the
+/// server's `Sequence` frame and any unacknowledged buffered frames, then drives `inbound` frames
+/// through an already-active `ConnectionMachine`.
+pub fn HubConnectionHandler.drive_reconnect_frames(
+    mut h: HubConnectionHandler,
+    conn_id: str,
+    inbound: [RawFrame],
+    start_ms: i64,
+) -> Vec<RawFrame> needs { AuthorizationPolicyProvider, HubAuthorizationService } fails { ServerError } {
+    let .Some(hub_conn) = h.dispatcher.lifetime_manager.connections.get(conn_id) else {
+        fail .ConnectionNotFound { connection_id: conn_id.clone() }
+    }
+    let protocol = hub_conn.protocol ?? .Json
+    let snap = ConnectionSnapshot.new(conn_id, start_ms)
+    snap.phase = .Active
+    snap.protocol = .Some(protocol)
+    snap.protocol_version = bsignalr_protocol.hub_protocol_version(protocol)
+    let machine = ConnectionMachine.with_sip_key(snap, h.options.duplicate(), h.dispatcher.sip_key())
+    let outbound = h.dispatcher.prepare_stateful_reconnect(conn_id)?
+    for i in 0..inbound.len() {
+        if hub_conn.is_aborted() || machine.phase() == .Closed {
+            break
+        }
+        let actions = machine.step_frame(inbound[i].duplicate(), start_ms + i.to_i64())
+        for j in 0..actions.len() {
+            match actions[j] {
+                .CloseConnection { send_close_frame, .. } => {
+                    if send_close_frame is .Some(cf) {
+                        outbound.push(cf.duplicate())
+                    }
+                    break
+                }
+                _ => {
+                    let act_res: Result<(), ServerError> = try {
+                        h.dispatcher.dispatch_action(hub_conn.duplicate(), duplicate_action(actions[j]))?
+                        Result.Ok(())
+                    } catch {
+                        e => Result.Err(e)
+                    }
+                    let _ = act_res
+                    let emitted = h.dispatcher.drain_outbound(conn_id)
+                    for k in 0..emitted.len() {
+                        outbound.push(emitted[k].duplicate())
+                    }
+                }
+            }
+        }
+    }
     outbound
 }
 

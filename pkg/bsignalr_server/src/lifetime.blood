@@ -37,6 +37,13 @@ pub struct DefaultHubLifetimeManager {
     priv sip_key: std.crypto.SipKey
 }
 
+/// Reserves and returns the next server-to-client invocation ID (`"s-<n>"`).
+pub fn DefaultHubLifetimeManager.next_invocation_id(mut m: DefaultHubLifetimeManager) -> str {
+    let inv_id: str = "s-${m.next_invocation_id}"
+    m.next_invocation_id += 1
+    inv_id
+}
+
 /// Creates a new empty `DefaultHubLifetimeManager` using the deterministic fallback `SipKey`.
 pub fn DefaultHubLifetimeManager.new() -> DefaultHubLifetimeManager {
     DefaultHubLifetimeManager.with_sip_key(default_sip_key())

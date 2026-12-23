@@ -395,3 +395,95 @@ test "handler stateful graceful close disables reconnect" {
     assert actions.len() == 1
     assert actions[0] is .CloseConnection { error: .None, allow_reconnect: false, send_close_frame: .Some(_) }
 }
+
+priv fn sr_echo_method(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = streams
+    if args.is_empty() { .Ok(.None) } else { .Ok(.Some(args[0].duplicate())) }
+}
+
+priv fn sr_make_stateful_handler() -> bsignalr_server.HubConnectionHandler fails { bsignalr_server.ServerError } {
+    let b = bsignalr_server.HubBuilder.new("StatefulHub")
+    b.method("Echo", sr_echo_method)?
+    let disp = bsignalr_server.DefaultHubDispatcher.new(
+        move b.build(),
+        bsignalr_server.HubOptions.new(),
+        bsignalr_server.ServiceProvider.new(),
+    )
+    bsignalr_server.HubConnectionHandler.new(move disp)
+}
+
+test "handler stateful reconnect emits sequence replays unacked and drops duplicate" {
+    provide {
+        bsignalr_server.UserIdProvider.Default,
+        bsignalr_server.HubProtocolResolver.Default,
+        bsignalr_server.AuthorizationPolicyProvider.Default,
+        bsignalr_server.HubAuthorizationService.Default,
+    } {
+        let h = sr_make_stateful_handler()?
+        let c = bsignalr_server.TestClient.with_id("sr-live-1")
+        let feats = bsignalr_server.FeatureCollection.new()
+        feats.stateful_reconnect = .Some(bsignalr_server.StatefulReconnectFeature.new(4096))
+        c.connection.set_features(feats)
+        h.dispatcher.on_connected(c.connection)?
+        assert h.dispatcher.is_stateful_reconnect_enabled("sr-live-1")
+
+        // First trackable inbound invocation (seq 1) produces trackable outbound completion (seq 1).
+        h.dispatcher.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("1"), target: "Echo", arguments: [bsignalr_server.json_payload("one")], headers: Map.new(), stream_ids: []
+        })?
+        let first_out = h.dispatcher.drain_outbound("sr-live-1")
+        assert first_out.len() == 1
+        assert json_field_str(decode_frame_json(first_out[0]), "result") == .Some("one")
+
+        // Simulate transport drop and reconnect on new transport (no re-handshake).
+        h.dispatcher.mark_transport_disconnected("sr-live-1")?
+        let reconnect_out = h.drive_reconnect_frames(
+            "sr-live-1",
+            [
+                bsignalr_server.RawFrame.text("{\"type\":9,\"sequenceId\":1}\u{001e}"),
+                bsignalr_server.RawFrame.text("{\"type\":1,\"invocationId\":\"1\",\"target\":\"Echo\",\"arguments\":[\"one\"]}\u{001e}"),
+                bsignalr_server.RawFrame.text("{\"type\":1,\"invocationId\":\"2\",\"target\":\"Echo\",\"arguments\":[\"two\"]}\u{001e}"),
+            ],
+            100,
+        )?
+        // [0] = Sequence(1), [1] = replayed Completion("one"), [2] = Completion("two") (duplicate Echo("one") dropped!).
+        assert reconnect_out.len() == 3
+        let seq_json = decode_frame_json(reconnect_out[0])
+        assert json_field_u64(seq_json, "type") == .Some(9)
+        assert json_field_u64(seq_json, "sequenceId") == .Some(1)
+        assert json_field_str(decode_frame_json(reconnect_out[1]), "invocationId") == .Some("1")
+        assert json_field_str(decode_frame_json(reconnect_out[1]), "result") == .Some("one")
+        assert json_field_str(decode_frame_json(reconnect_out[2]), "invocationId") == .Some("2")
+        assert json_field_str(decode_frame_json(reconnect_out[2]), "result") == .Some("two")
+    }
+}
+
+test "handler stateful reconnect ack trims replay buffer" {
+    provide {
+        bsignalr_server.AuthorizationPolicyProvider.Default,
+        bsignalr_server.HubAuthorizationService.Default,
+    } {
+        let h = sr_make_stateful_handler()?
+        let c = bsignalr_server.TestClient.with_id("sr-ack-1")
+        let feats = bsignalr_server.FeatureCollection.new()
+        feats.stateful_reconnect = .Some(bsignalr_server.StatefulReconnectFeature.new(4096))
+        c.connection.set_features(feats)
+        h.dispatcher.on_connected(c.connection)?
+        h.dispatcher.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("1"), target: "Echo", arguments: [bsignalr_server.json_payload("a")], headers: Map.new(), stream_ids: []
+        })?
+        assert h.dispatcher.drain_outbound("sr-ack-1").len() == 1
+        h.dispatcher.dispatch_action(c.connection, .AckReceived { sequence_id: 1 })?
+        h.dispatcher.mark_transport_disconnected("sr-ack-1")?
+        let replay = h.reconnect_frames("sr-ack-1")?
+        assert replay.len() == 1
+        let seq_json = decode_frame_json(replay[0])
+        assert json_field_u64(seq_json, "type") == .Some(9)
+        assert json_field_u64(seq_json, "sequenceId") == .Some(2)
+    }
+}

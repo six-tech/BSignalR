@@ -279,6 +279,11 @@ pub fn StreamTracker.get_item_descriptor(
     }
 }
 
+/// Returns whether `stream_id` is currently registered as an active upload stream.
+pub fn StreamTracker.contains(t: StreamTracker, stream_id: str) -> bool {
+    t.streams.contains_str(stream_id)
+}
+
 /// Returns the number of currently active upload streams.
 pub fn StreamTracker.active_count(t: StreamTracker) -> u64 {
     t.streams.len()

@@ -705,3 +705,55 @@ test "streaming invalid stream call on unary method fails" {
     } catch { e => Result.Err(e) }
     assert res is .Err(.InvalidOperation { .. })
 }
+
+test "streaming upload invocation before items and completion defers until complete" {
+    provide {
+        bsignalr_server.AuthorizationPolicyProvider.Default,
+        bsignalr_server.HubAuthorizationService.Default,
+    } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("up-wire-1")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("u1"), target: "UploadConcat", arguments: [], headers: Map.new(), stream_ids: ["s1"]
+        })?
+        assert disp.pending_upload_invocation_count("up-wire-1") == 1
+        assert disp.drain_outbound("up-wire-1").is_empty()
+        disp.dispatch_action(c.connection, .PushClientStreamItem { stream_id: "s1", item: bsignalr_server.json_payload("first") })?
+        disp.dispatch_action(c.connection, .PushClientStreamItem { stream_id: "s1", item: bsignalr_server.json_payload("second") })?
+        assert disp.pending_upload_invocation_count("up-wire-1") == 1
+        assert disp.drain_outbound("up-wire-1").is_empty()
+        disp.dispatch_action(c.connection, .CompleteClientStream { stream_id: "s1", error: .None })?
+        assert disp.pending_upload_invocation_count("up-wire-1") == 0
+        assert disp.active_upload_stream_count("up-wire-1") == 0
+        let out = disp.drain_outbound("up-wire-1")
+        assert out.len() == 1
+        assert json_field_str(st_decode(out[0]), "invocationId") == .Some("u1")
+        assert json_field_str(st_decode(out[0]), "result") == .Some("first,second")
+    }
+}
+
+test "streaming upload multiple streams wait for all completions" {
+    provide {
+        bsignalr_server.AuthorizationPolicyProvider.Default,
+        bsignalr_server.HubAuthorizationService.Default,
+    } {
+        let disp = st_make_disp(bsignalr_server.HubOptions.new())?
+        let c = bsignalr_server.TestClient.with_id("up-wire-2")
+        disp.on_connected(c.connection)?
+        disp.dispatch_action(c.connection, .InvokeHub {
+            invocation_id: .Some("m1"), target: "UploadTwo", arguments: [], headers: Map.new(), stream_ids: ["a", "b"]
+        })?
+        disp.dispatch_action(c.connection, .PushClientStreamItem { stream_id: "a", item: bsignalr_server.json_payload("1") })?
+        disp.dispatch_action(c.connection, .CompleteClientStream { stream_id: "a", error: .None })?
+        assert disp.pending_upload_invocation_count("up-wire-2") == 1
+        assert disp.drain_outbound("up-wire-2").is_empty()
+        disp.dispatch_action(c.connection, .PushClientStreamItem { stream_id: "b", item: bsignalr_server.json_payload("2") })?
+        disp.dispatch_action(c.connection, .PushClientStreamItem { stream_id: "b", item: bsignalr_server.json_payload("3") })?
+        disp.dispatch_action(c.connection, .CompleteClientStream { stream_id: "b", error: .None })?
+        assert disp.pending_upload_invocation_count("up-wire-2") == 0
+        let out = disp.drain_outbound("up-wire-2")
+        assert out.len() == 1
+        assert json_field_u64(st_decode(out[0]), "result") == .Some(3)
+    }
+}
