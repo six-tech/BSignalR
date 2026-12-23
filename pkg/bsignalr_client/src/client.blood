@@ -975,6 +975,148 @@ priv fn try_send_live_ws_direct(
     }
 }
 
+/// Runs `body` with an active structured background WebSocket write pipeline (`WsWritePipe`)
+/// that coalesces bursts of `send_raw` frames into large socket writes while waking immediately
+/// on single messages via `InboxSignal`. Always flushes and joins the writer task before returning.
+pub fn SignalRClient.with_pipelined_ws<R>(
+    mut client: SignalRClient,
+    body: (mut SignalRClient) -> Result<R, Error>,
+) -> R
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    if !(client.active_kind == .Some(.WebSockets) && client.transport is .LiveWs { .. }) {
+        return match body(mut client) {
+            .Ok(v) => move v
+            .Err(e) => fail e
+        }
+    }
+    let raw_fd: i32 = -1i32
+    let current = std.mem.replace(mut client.transport, .None)
+    match move current {
+        .LiveWs { session } => {
+            let fl_res: Result<i32, Error> = try {
+                session.flush_sync()?
+                .Ok(session.raw_fd())
+            } catch {
+                e => .Err(e)
+            }
+            let _old = provide { NoopClientTransport } {
+                put_back_transport(mut client.transport, .LiveWs { session: move session })
+            }
+            match fl_res {
+                .Ok(fd_val) => raw_fd = fd_val
+                .Err(e) => fail e
+            }
+        }
+        other => {
+            provide { NoopClientTransport } {
+                put_back_transport(mut client.transport, move other)
+            }
+            return match body(mut client) {
+                .Ok(v) => move v
+                .Err(e) => fail e
+            }
+        }
+    }
+
+    let shared = WsPipeShared.new()
+    let ready_ch = std.sync.Channel.new<u8>(1u64)
+    let ready_sink = ready_ch.sink()
+
+    let body_res: Result<R, Error> = scope {
+        let writer = fork { ws_pipe_writer_task(raw_fd, shared, ready_sink) }
+        let ready_ok = ((try ready_ch.recv()).ok() ?? 0u8) == 1u8
+        let pipe_opt: Option<WsWritePipe> = if ready_ok { shared.take_handle() } else { .None }
+        let out: Result<R, Error> = match move pipe_opt {
+            .Some(pipe) => {
+                let c2 = std.mem.replace(mut client.transport, .None)
+                match move c2 {
+                    .LiveWs { session } => {
+                        session.attach_write_pipe(move pipe)
+                        provide { NoopClientTransport } {
+                            put_back_transport(mut client.transport, .LiveWs { session: move session })
+                        }
+                    }
+                    other => {
+                        pipe.release()
+                        provide { NoopClientTransport } {
+                            put_back_transport(mut client.transport, move other)
+                        }
+                    }
+                }
+                let r: Result<R, Error> = body(mut client)
+                let c3 = std.mem.replace(mut client.transport, .None)
+                let detached: Option<WsWritePipe> = match move c3 {
+                    .LiveWs { session } => {
+                        let dp = session.detach_write_pipe()
+                        provide { NoopClientTransport } {
+                            put_back_transport(mut client.transport, .LiveWs { session: move session })
+                        }
+                        move dp
+                    }
+                    other => {
+                        provide { NoopClientTransport } {
+                            put_back_transport(mut client.transport, move other)
+                        }
+                        .None
+                    }
+                }
+                shared.mark_closed()
+                if move detached is .Some(dp) {
+                    dp.signal_wake()
+                    dp.release()
+                }
+                move r
+            }
+            .None => {
+                shared.mark_closed()
+                .Err(Error.transport_failure(.Some(.WebSockets), "failed to start pipelined WS writer"))
+            }
+        }
+        let _ = std.tasks.Task.join_ok(move writer)
+        move out
+    }
+
+    ready_sink.release()
+    ready_ch.close()
+    ready_ch.release()
+    shared.release()
+
+    match move body_res {
+        .Ok(v) => move v
+        .Err(e) => fail e
+    }
+}
+
+/// Sends a fire-and-forget hub invocation on a `start_live()` connection without requiring a
+/// `ClientTransport` service seam (safe inside structured `with_pipelined_ws` scopes).
+pub fn SignalRClient.send_live(
+    mut client: SignalRClient,
+    target: str,
+    args: [bsignalr_protocol.Payload],
+)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    provide { NoopClientTransport } {
+        client.send_raw(target, args)?
+    }
+}
+
+/// Invokes a hub method on a `start_live()` connection without requiring `ClientTransport` or
+/// `ClientHandler` service seams (safe inside structured `with_pipelined_ws` scopes).
+pub fn SignalRClient.invoke_live(
+    mut client: SignalRClient,
+    target: str,
+    args: [bsignalr_protocol.Payload],
+    timeout_ms: u64,
+) -> bsignalr_protocol.CompletionOutcome
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    provide { NoopClientTransport, NoopClientHandler } {
+        client.invoke_raw(target, args, timeout_ms)?
+    }
+}
+
 /// Sends a fire-and-forget hub invocation (no completion awaited).
 pub fn SignalRClient.send_raw(
     mut client: SignalRClient,

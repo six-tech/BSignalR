@@ -33,6 +33,245 @@ priv fn ws_random_nonce() -> [u8; 16] needs { std.sys.Random } fails { Error } {
 }
 
 priv const WS_MASK_POOL_BYTES: u64 = 4_096u64
+priv const WS_PIPE_HIGH_WATER: u64 = 262_144u64
+priv const WS_PIPE_CHUNK_CAP: u64 = 65_536u64
+
+priv struct WsPipeState {
+    priv buf: std.bytes.Bytes
+    priv wake: Option<std.sync.InboxSignal>
+    priv closed: bool
+    priv err: Option<str>
+}
+
+/// Shareable async write pipeline handle attached to `WsSession` during structured
+/// `SignalRClient.with_pipelined_ws` scopes, coalescing back-to-back WS frames into large
+/// socket writes on a dedicated writer task while waking immediately on single frames via
+/// `InboxSignal`.
+pub linear struct WsWritePipe {
+    priv state: std.sync.Shared<std.sync.Mutex<WsPipeState>>
+    priv wake: std.sync.InboxSignal
+    priv pending_bytes: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn release_ws_pipe_state(move state: std.sync.Shared<std.sync.Mutex<WsPipeState>>) {
+    std.sync.Shared.release_mutex_with<WsPipeState>(move state, |move st: WsPipeState| {
+        let WsPipeState { wake, .. } = move st
+        if move wake is .Some(w) {
+            w.release()
+        }
+    })
+}
+
+/// Releases one reference to `p`.
+pub fn WsWritePipe.release(move p: WsWritePipe) {
+    let WsWritePipe { state, wake, pending_bytes } = move p
+    release_ws_pipe_state(move state)
+    wake.release()
+    std.sync.Shared.release_atomic<u64>(move pending_bytes)
+}
+
+/// Signals the writer task associated with `p` to flush remaining bytes and exit.
+pub fn WsWritePipe.signal_wake(p: WsWritePipe) {
+    let _ = p.wake.signal()
+}
+
+/// Shared state backing a structured `WsWritePipe` writer task.
+pub struct WsPipeShared {
+    pub state: std.sync.Shared<std.sync.Mutex<WsPipeState>>
+    pub pending: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+/// Allocates shared `WsWritePipe` state.
+pub fn WsPipeShared.new() -> WsPipeShared {
+    WsPipeShared {
+        state: std.sync.Shared.new_mutex<WsPipeState>(WsPipeState {
+            buf: std.bytes.Bytes.with_capacity(WS_PIPE_CHUNK_CAP)
+            wake: .None
+            closed: false
+            err: .None
+        })
+        pending: std.sync.Shared.new_atomic<u64>(0u64)
+    }
+}
+
+/// Takes the writer's `InboxSignal` once ready and builds a `WsWritePipe` handle.
+pub fn WsPipeShared.take_handle(s: WsPipeShared) -> Option<WsWritePipe> {
+    let wake_opt: Option<std.sync.InboxSignal> = std.sync.Shared.with_mutex<WsPipeState, Option<std.sync.InboxSignal>>(s.state, |mut st: WsPipeState| -> Option<std.sync.InboxSignal> {
+        std.mem.replace(mut st.wake, .None)
+    })
+    match move wake_opt {
+        .Some(wake) => .Some(WsWritePipe {
+            state: std.sync.Shared.share<std.sync.Mutex<WsPipeState>>(s.state)
+            wake
+            pending_bytes: std.sync.Shared.share<std.sync.Atomic<u64>>(s.pending)
+        })
+        .None => .None
+    }
+}
+
+/// Marks the pipe closed so the writer drains all buffered bytes and exits cleanly.
+pub fn WsPipeShared.mark_closed(s: WsPipeShared) {
+    std.sync.Shared.with_mutex<WsPipeState, ()>(s.state, |mut st: WsPipeState| {
+        st.closed = true
+    })
+}
+
+/// Releases the shared pipe state references.
+pub fn WsPipeShared.release(move s: WsPipeShared) {
+    let WsPipeShared { state, pending } = move s
+    release_ws_pipe_state(move state)
+    std.sync.Shared.release_atomic<u64>(move pending)
+}
+
+priv fn ws_pipe_push_bytes(pipe: WsWritePipe, data: [u8]) fails { Error } {
+    if data.is_empty() {
+        return
+    }
+    loop {
+        let cur = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(pipe.pending_bytes, |a: std.sync.Atomic<u64>| -> u64 {
+            a.load(.Acquire)
+        })
+        if cur < WS_PIPE_HIGH_WATER {
+            break
+        }
+        let err_opt: Option<str> = std.sync.Shared.with_mutex<WsPipeState, Option<str>>(pipe.state, |mut st: WsPipeState| -> Option<str> {
+            match st.err {
+                .Some(e) => .Some(e.clone())
+                .None => if st.closed { .Some("write pipe closed") } else { .None }
+            }
+        })
+        if err_opt is .Some(msg) {
+            fail Error.transport_failure(.Some(.WebSockets), msg)
+        }
+        let _ = pipe.wake.signal()
+    }
+    let (was_empty, err_opt, new_len): (bool, Option<str>, u64) = std.sync.Shared.with_mutex<WsPipeState, (bool, Option<str>, u64)>(pipe.state, |mut st: WsPipeState| -> (bool, Option<str>, u64) {
+        if st.err is .Some(e) {
+            return (false, .Some(e.clone()), 0u64)
+        }
+        if st.closed {
+            return (false, .Some("write pipe closed"), 0u64)
+        }
+        let empty_before = st.buf.is_empty()
+        st.buf.push_bytes(data)
+        (empty_before, .None, st.buf.len())
+    })
+    if err_opt is .Some(msg) {
+        fail Error.transport_failure(.Some(.WebSockets), msg)
+    }
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(pipe.pending_bytes, |a: std.sync.Atomic<u64>| {
+        a.store(new_len, .Release)
+    })
+    if was_empty {
+        let _ = pipe.wake.signal()
+    }
+}
+
+/// Background writer task loop for `WsWritePipe` (driven inside structured `scope { fork { ... } }`).
+pub fn ws_pipe_writer_task(
+    raw_fd: i32,
+    shared_in: WsPipeShared,
+    ready_sink_in: std.sync.Sink<u8>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let state = std.sync.Shared.share<std.sync.Mutex<WsPipeState>>(shared_in.state)
+    let pending = std.sync.Shared.share<std.sync.Atomic<u64>>(shared_in.pending)
+    let ready_sink = ready_sink_in.share()
+    defer release_ws_pipe_state(move state)
+    defer std.sync.Shared.release_atomic<u64>(move pending)
+    defer ready_sink.release()
+
+    let slot = std.sync.IoSlot.new()
+    let inbox_src = slot.inbox()
+    let .Some(sig) = slot.inbox_signal(inbox_src) else {
+        let _ = ready_sink.try_send(0u8)
+        let _closed_err: bool = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+        return
+    }
+    let sig_slot: Option<std.sync.InboxSignal> = .Some(move sig)
+    let prev_sig: Option<std.sync.InboxSignal> = std.sync.Shared.with_mutex<WsPipeState, Option<std.sync.InboxSignal>>(state, |mut st: WsPipeState| -> Option<std.sync.InboxSignal> {
+        let s = std.mem.replace(mut sig_slot, .None)
+        std.mem.replace(mut st.wake, move s)
+    })
+    if move prev_sig is .Some(old) { old.release() }
+    if move sig_slot is .Some(unused) { unused.release() }
+    let _ = ready_sink.try_send(1u8)
+
+    let flush_buf = std.bytes.Bytes.with_capacity(WS_PIPE_CHUNK_CAP)
+    let write_err: Option<str> = .None
+    loop {
+        let is_closed: bool = std.sync.Shared.with_mutex<WsPipeState, bool>(state, |mut st: WsPipeState| -> bool {
+            if !st.buf.is_empty() {
+                let taken = std.mem.replace(mut st.buf, std.bytes.Bytes.new())
+                let prev = std.mem.replace(mut flush_buf, move taken)
+                st.buf = move prev
+            }
+            st.closed
+        })
+        if !flush_buf.is_empty() {
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(pending, |a: std.sync.Atomic<u64>| {
+                a.store(0u64, .Release)
+            })
+            let total = flush_buf.len()
+            let sent: u64 = 0u64
+            while sent < total {
+                let tmp_fd: std.os.Fd = std.os.from_raw(raw_fd)
+                let sent_res: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.Net.send_from(tmp_fd, flush_buf, sent)?)
+                } catch {
+                    err => .Err(err)
+                }
+                match sent_res {
+                    .Ok(0u64) => {
+                        let _ = std.os.into_raw(move tmp_fd)
+                        write_err = .Some("WebSocket peer closed during pipelined write")
+                        break
+                    }
+                    .Ok(n) => {
+                        let _ = std.os.into_raw(move tmp_fd)
+                        sent += n
+                    }
+                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                        let bfd = tmp_fd.borrow()
+                        let io_res = try slot.io(bfd, std.sys.Interest.of(std.sys.InterestFlag.Writable))
+                        match io_res {
+                            .Ok(w_src) => {
+                                let srcs: [std.sync.WaitSource; 1] = [w_src]
+                                let _w: Option<Option<u32>> = try std.sync.wait_any(mut slot, srcs, .None)
+                                let _rem: bool = try { slot.remove(w_src)?; true } catch { std.sys.IoError { .. } => false }
+                                let _ = std.os.into_raw(move tmp_fd)
+                            }
+                            .Err(e) => {
+                                let _ = std.os.into_raw(move tmp_fd)
+                                write_err = .Some("WebSocket poll writable failed: $e")
+                                break
+                            }
+                        }
+                    }
+                    .Err(e) => {
+                        let _ = std.os.into_raw(move tmp_fd)
+                        write_err = .Some("WebSocket pipelined send failed: $e")
+                        break
+                    }
+                }
+            }
+            flush_buf.clear()
+            if write_err is .Some(msg) {
+                std.sync.Shared.with_mutex<WsPipeState, ()>(state, |mut st: WsPipeState| {
+                    st.err = .Some(msg.clone())
+                    st.closed = true
+                })
+                break
+            }
+            continue
+        }
+        if is_closed {
+            break
+        }
+        let srcs: [std.sync.WaitSource; 1] = [inbox_src]
+        let _w2: Option<Option<u32>> = try std.sync.wait_any(mut slot, srcs, .None)
+    }
+    let _closed: bool = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+}
 
 priv fn ws_next_mask(mut pool: Vec<u8>, mut pos: u64) -> [u8; 4] needs { std.sys.Random } fails { Error } {
     if pos + 4u64 > pool.len() {
@@ -306,7 +545,36 @@ pub linear struct WsSession {
     priv tx_scratch: std.bytes.Bytes
     priv mask_pool: Vec<u8>
     priv mask_pos: u64
+    priv write_pipe: Option<WsWritePipe>
     priv closed: bool
+}
+
+/// Returns the underlying non-blocking OS socket descriptor for structured pipelined writing.
+pub fn WsSession.raw_fd(s: WsSession) -> i32 {
+    s.fd.borrow().raw_fd()
+}
+
+/// Flushes any buffered sans-I/O `WsClient` outbound bytes before attaching a `WsWritePipe`.
+pub fn WsSession.flush_sync(mut s: WsSession)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { Error } {
+    if s.client.has_pending_reply() || s.client.has_tx() {
+        let new_ww = ws_flush_tx(s.fd, mut s.client, mut s.tx_scratch, mut s.mask_pool, mut s.mask_pos)?
+        ws_rearm_io_if_changed(mut s.slot, s.fd, mut s.io_src, mut s.want_write, new_ww)?
+    }
+}
+
+/// Attaches a structured `WsWritePipe` onto `s`.
+pub fn WsSession.attach_write_pipe(mut s: WsSession, move pipe: WsWritePipe) {
+    let prev = std.mem.replace(mut s.write_pipe, .Some(move pipe))
+    if move prev is .Some(old) {
+        old.release()
+    }
+}
+
+/// Detaches and returns any active `WsWritePipe` from `s`.
+pub fn WsSession.detach_write_pipe(mut s: WsSession) -> Option<WsWritePipe> {
+    std.mem.replace(mut s.write_pipe, .None)
 }
 
 /// Returns a thread-safe outbound command sink feeding this `WsSession`'s `IoSlot`.
@@ -620,6 +888,7 @@ pub fn WsSession.open(
         tx_scratch
         mask_pool
         mask_pos
+        write_pipe: .None
         closed: false
     }
 }
@@ -671,7 +940,8 @@ priv fn ws_apply_cmd(
 }
 
 /// Encodes one already-framed SignalR payload (`is_text`: UTF-8 JSON, else binary MessagePack)
-/// directly into `s`'s scratch buffer and flushes to the socket with zero intermediate allocations.
+/// directly into `s`'s scratch buffer and flushes (or pushes into the attached `WsWritePipe`)
+/// with zero intermediate allocations.
 pub fn WsSession.send_raw_bytes(mut s: WsSession, is_text: bool, data: [u8])
     needs { std.sys.Net, std.sys.Poll, std.sys.Random }
     fails { Error } {
@@ -679,10 +949,16 @@ pub fn WsSession.send_raw_bytes(mut s: WsSession, is_text: bool, data: [u8])
         fail Error.closed_locally()
     }
     let mask = ws_next_mask(mut s.mask_pool, mut s.mask_pos)?
+    let opcode = if is_text { http.WS_OPCODE_TEXT } else { http.WS_OPCODE_BINARY }
+    if s.write_pipe is .Some(pipe) {
+        s.tx_scratch.clear()
+        http.ws_encode_frame_into(mut s.tx_scratch, true, opcode, data, .Some(mask))
+        ws_pipe_push_bytes(pipe, s.tx_scratch.view_of())?
+        return
+    }
     let fast_direct = !s.client.has_tx() && !s.client.has_pending_reply() && s.client.phase() is http.WsPhase.Open
     let new_ww: bool = if fast_direct {
         s.tx_scratch.clear()
-        let opcode = if is_text { http.WS_OPCODE_TEXT } else { http.WS_OPCODE_BINARY }
         http.ws_encode_frame_into(mut s.tx_scratch, true, opcode, data, .Some(mask))
         ws_send_scratch_now(s.fd, mut s.client, s.tx_scratch)?
     } else {
@@ -712,6 +988,29 @@ pub fn WsSession.send(mut s: WsSession, frame: TransportFrame)
         fail Error.closed_locally()
     }
     let mask = ws_next_mask(mut s.mask_pool, mut s.mask_pos)?
+    if s.write_pipe is .Some(pipe) {
+        match frame {
+            .Text { text } => {
+                let raw: [u8] = text
+                s.tx_scratch.clear()
+                http.ws_encode_frame_into(mut s.tx_scratch, true, http.WS_OPCODE_TEXT, raw, .Some(mask))
+                ws_pipe_push_bytes(pipe, s.tx_scratch.view_of())?
+            }
+            .Binary { bytes } => {
+                s.tx_scratch.clear()
+                http.ws_encode_frame_into(mut s.tx_scratch, true, http.WS_OPCODE_BINARY, bytes.view_of(), .Some(mask))
+                ws_pipe_push_bytes(pipe, s.tx_scratch.view_of())?
+            }
+            .Closed { .. } => {
+                let close_payload: [u8; 2] = [0x03u8, 0xe8u8]
+                s.tx_scratch.clear()
+                http.ws_encode_frame_into(mut s.tx_scratch, true, http.WS_OPCODE_CLOSE, close_payload, .Some(mask))
+                ws_pipe_push_bytes(pipe, s.tx_scratch.view_of())?
+                s.closed = true
+            }
+        }
+        return
+    }
     let fast_direct = !s.client.has_tx() && !s.client.has_pending_reply() && s.client.phase() is http.WsPhase.Open
     let new_ww: bool = if fast_direct {
         match frame {
@@ -828,7 +1127,7 @@ pub fn WsSession.recv(mut s: WsSession, timeout_ms: u64) -> Option<TransportFram
                 }
             }
             1u32 => {
-                let new_ww = if s.client.has_pending_reply() || s.client.has_tx() {
+                let new_ww = if s.write_pipe.is_none() && (s.client.has_pending_reply() || s.client.has_tx()) {
                     ws_flush_tx(s.fd, mut s.client, mut s.tx_scratch, mut s.mask_pool, mut s.mask_pos)?
                 } else {
                     false
@@ -841,7 +1140,22 @@ pub fn WsSession.recv(mut s: WsSession, timeout_ms: u64) -> Option<TransportFram
                     mut s.liveness,
                 )?
                 if s.client.has_pending_reply() || s.client.has_tx() {
-                    new_ww = ws_flush_tx(s.fd, mut s.client, mut s.tx_scratch, mut s.mask_pool, mut s.mask_pos)?
+                    if s.write_pipe is .Some(pipe) {
+                        while s.client.has_pending_reply() {
+                            let mask = ws_next_mask(mut s.mask_pool, mut s.mask_pos)?
+                            let _ = s.client.encode_next_reply(mask)
+                        }
+                        if s.client.has_tx() {
+                            let tx = s.client.tx_view()
+                            let n = tx.len()
+                            if n > 0u64 {
+                                ws_pipe_push_bytes(pipe, tx)?
+                                s.client.consume_tx(n)
+                            }
+                        }
+                    } else {
+                        new_ww = ws_flush_tx(s.fd, mut s.client, mut s.tx_scratch, mut s.mask_pool, mut s.mask_pos)?
+                    }
                 }
                 ws_rearm_io_if_changed(mut s.slot, s.fd, mut s.io_src, mut s.want_write, new_ww)?
                 if got_eof {
@@ -928,8 +1242,12 @@ pub fn WsSession.close(move s: WsSession)
         tx_scratch,
         mask_pool,
         mask_pos,
+        write_pipe,
         closed,
     } = move s
+    if move write_pipe is .Some(p) {
+        p.release()
+    }
     if !closed {
         let mask_res: Result<[u8; 4], Error> = try { .Ok(ws_next_mask(mut mask_pool, mut mask_pos)?) } catch { e => .Err(e) }
         if mask_res is .Ok(mask) {
@@ -1000,8 +1318,12 @@ pub fn WsSession.abort(move s: WsSession)
         tx_scratch: _,
         mask_pool: _,
         mask_pos: _,
+        write_pipe,
         closed: _,
     } = move s
+    if move write_pipe is .Some(p) {
+        p.release()
+    }
     // Remove descriptor from poller BEFORE closing fd.
     let _ = try { slot.remove(io_src)? } catch { std.sys.IoError { .. } => false }
     let _ = slot.remove_chan(move cmd_src)

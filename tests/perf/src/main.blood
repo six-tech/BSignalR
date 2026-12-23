@@ -618,13 +618,13 @@ priv fn run_stream_throughput(
     }
 }
 
-priv fn confirm_sink_count(
+priv fn confirm_sink_count_live(
     mut client: bsignalr_client.SignalRClient,
     expected: i64,
 )
-    needs { bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { bsignalr_client.Error } {
-    let out = expect_value(client.invoke_raw("SinkCount", [], 30_000u64)?, "SinkCount")?
+    let out = expect_value(client.invoke_live("SinkCount", [], 30_000u64)?, "SinkCount")?
     let received = decode_i64_payload(out)?
     if received != expected {
         fail bsignalr_client.Error.protocol("service received $received of $expected sends")
@@ -637,7 +637,7 @@ priv fn run_send_throughput(
     scale: Scale,
     build_profile: str,
 )
-    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio }
+    needs { std.tasks.Tasks, bsignalr_client.AccessTokenProvider, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio }
     fails { bsignalr_client.Error } {
     let cfg = make_perf_cfg(service_url, protocol)?
     let client = bsignalr_client.SignalRClient.new(cfg)?
@@ -645,24 +645,31 @@ priv fn run_send_throughput(
     client.start_live()?
 
     let payload = arg_str(protocol, build_payload_str())?
-    let warmup_started = std.perf.now_ns()
-    let warmup_sends: u64 = 0u64
-    let warmup_ns = scale.warmup_ms * 1_000_000u64
-    while warmup_sends == 0u64 || (std.perf.now_ns() - warmup_started) < warmup_ns {
-        client.send_raw("Sink", [payload.duplicate()])?
-        warmup_sends += 1u64
-    }
-    confirm_sink_count(mut client, warmup_sends.to_i64())?
-    let warmup_ms = round3(elapsed_ms(warmup_started))
+    let (warmup_sends, warmup_ms, ms, cpu_per_op, rate) = client.with_pipelined_ws { mut client =>
+        try {
+            let warmup_started = std.perf.now_ns()
+            let ws_count: u64 = 0u64
+            let warmup_ns = scale.warmup_ms * 1_000_000u64
+            while ws_count == 0u64 || (std.perf.now_ns() - warmup_started) < warmup_ns {
+                client.send_live("Sink", [payload.duplicate()])?
+                ws_count += 1u64
+            }
+            confirm_sink_count_live(mut client, ws_count.to_i64())?
+            let wms = round3(elapsed_ms(warmup_started))
 
-    let timed_started = std.perf.now_ns()
-    for _i in 0u64..scale.sends {
-        client.send_raw("Sink", [payload.duplicate()])?
-    }
-    confirm_sink_count(mut client, (warmup_sends + scale.sends).to_i64())?
-    let ms = round3(elapsed_ms(timed_started))
-    let cpu_per_op = us_per_op(timed_started, scale.sends)
-    let rate = rate_per_second(scale.sends, ms)
+            let timed_started = std.perf.now_ns()
+            for _i in 0u64..scale.sends {
+                client.send_live("Sink", [payload.duplicate()])?
+            }
+            confirm_sink_count_live(mut client, (ws_count + scale.sends).to_i64())?
+            let tms = round3(elapsed_ms(timed_started))
+            let cpu = us_per_op(timed_started, scale.sends)
+            let r = rate_per_second(scale.sends, tms)
+            .Ok((ws_count, wms, tms, cpu, r))
+        } catch {
+            e => .Err(e)
+        }
+    }?
     client.disconnect()
 
     write_result_line(protocol, .SendThroughput, scale, build_profile) { mut w =>
