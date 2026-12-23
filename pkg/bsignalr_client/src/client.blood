@@ -319,11 +319,15 @@ priv fn send_serialized(
     send_raw_frame(mut client.transport, tf)?
 }
 
-priv fn perform_handshake(mut client: SignalRClient)
+priv fn perform_handshake(mut client: SignalRClient, use_stateful_reconnect: bool)
     needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { Error } {
     let proto_name = bsignalr_protocol.protocol_name(client.config.protocol)
-    let hs_req = bsignalr_protocol.HandshakeRequest.new(proto_name)
+    let hs_req = if use_stateful_reconnect {
+        bsignalr_protocol.HandshakeRequest.with_version(proto_name, 2u32)
+    } else {
+        bsignalr_protocol.HandshakeRequest.new(proto_name)
+    }
     let hs_frame = hs_req.to_json_frame()
     send_raw_frame(mut client.transport, transport_frame_from_serialized(hs_frame)?)?
     let acc = std.bytes.Bytes.new()
@@ -391,7 +395,7 @@ priv fn finalize_open(
     client.binary_records.clear()
     client.pending_frames.clear()
     try {
-        perform_handshake(mut client)?
+        perform_handshake(mut client, data.use_stateful_reconnect)?
     } catch {
         err => {
             let old = std.mem.replace(mut client.transport, .None)

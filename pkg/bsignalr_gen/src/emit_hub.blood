@@ -103,7 +103,7 @@ priv fn emit_hub_call_args(params: [ValidatedParam]) -> str {
     let args: Vec<str> = []
     for p in params {
         match p.kind {
-            .Receiver => args.push("__hub")
+            .Receiver => {}
             _ => args.push("__arg_${p.name}")
         }
     }

@@ -1,4 +1,4 @@
-/// BSignalR — 6-package capability-isolated workspace for ASP.NET Core SignalR in Blood.
+/// BSignalR — capability-isolated workspace for ASP.NET Core SignalR in Blood.
 Workspace {
     members: [
         "pkg/bsignalr_protocol"
@@ -7,6 +7,30 @@ Workspace {
         "pkg/bsignalr_gen"
         "pkg/bsignalr_server_http"
         "pkg/bsignalr_client"
+        "tests/blood-test-server"
+        "tests/blood-interop-client"
+        "examples/client/01-basic-chat-cli/server"
+        "examples/client/01-basic-chat-cli/client"
+        "examples/client/02-messagepack-telemetry/server"
+        "examples/client/02-messagepack-telemetry/client"
+        "examples/client/03-streaming-and-uploads/server"
+        "examples/client/03-streaming-and-uploads/client"
+        "examples/client/04-resilient-stateful-reconnect/server"
+        "examples/client/04-resilient-stateful-reconnect/client"
+        "examples/client/05-auth-and-headers/server"
+        "examples/client/05-auth-and-headers/client"
+        "examples/server/01-codegen-chat-server/server"
+        "examples/server/01-codegen-chat-server/client"
+        "examples/server/02-builder-stock-ticker/server"
+        "examples/server/02-builder-stock-ticker/client"
+        "examples/server/03-upload-and-client-results/server"
+        "examples/server/03-upload-and-client-results/client"
+        "examples/server/04-filters-and-audit-middleware/server"
+        "examples/server/04-filters-and-audit-middleware/client"
+        "examples/server/05-auth-and-refresh/server"
+        "examples/server/05-auth-and-refresh/client"
+        "examples/server/06-all-transports-stateful/server"
+        "examples/server/06-all-transports-stateful/client"
     ]
     grants: [
         Grant { via: ["http", "tls"], caps: [.Fs] }
