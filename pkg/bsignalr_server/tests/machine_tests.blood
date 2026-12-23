@@ -219,3 +219,59 @@ test "reconnecting phase transition and closed terminal invariant" {
     assert m.step_tick(999999).is_empty()
     let _ = decode_json_obj(bsignalr_server.RawFrame.text("{}\u{001e}"))
 }
+
+test "server completion outcome encodes closed void value and error variants" {
+    let void_msg: bsignalr_server.ServerHubMessage = .Completion {
+        invocation_id: "c-void"
+        outcome: .Void
+    }
+    let val_msg: bsignalr_server.ServerHubMessage = .Completion {
+        invocation_id: "c-val"
+        outcome: .Value { value: bsignalr_server.EncodedArg.from_str("ok") }
+    }
+    let err_msg: bsignalr_server.ServerHubMessage = .Completion {
+        invocation_id: "c-err"
+        outcome: .Error { message: "boom" }
+    }
+    assert void_msg.duplicate() == void_msg
+    assert val_msg.duplicate() == val_msg
+    assert err_msg.duplicate() == err_msg
+
+    let vj = std.text.from_utf8(bsignalr_server.encode_server_hub_message(.Json, void_msg)?)?
+    assert vj.contains("\"invocationId\":\"c-void\"")
+    assert !vj.contains("\"result\"")
+    assert !vj.contains("\"error\"")
+
+    let lj = std.text.from_utf8(bsignalr_server.encode_server_hub_message(.Json, val_msg)?)?
+    assert lj.contains("\"result\":\"ok\"")
+    assert !lj.contains("\"error\"")
+
+    let ej = std.text.from_utf8(bsignalr_server.encode_server_hub_message(.Json, err_msg)?)?
+    assert ej.contains("\"error\":\"boom\"")
+    assert !ej.contains("\"result\"")
+
+    let vm = bsignalr_server.encode_server_hub_message(.MessagePack, void_msg)?
+    let lm = bsignalr_server.encode_server_hub_message(.MessagePack, val_msg)?
+    let em = bsignalr_server.encode_server_hub_message(.MessagePack, err_msg)?
+    let b_void = std.bytes.Bytes.new()
+    b_void.push_bytes(vm.view_of())
+    let b_val = std.bytes.Bytes.new()
+    b_val.push_bytes(lm.view_of())
+    let b_err = std.bytes.Bytes.new()
+    b_err.push_bytes(em.view_of())
+    let dv = bsignalr_msgpack.decode_frames(mut b_void)?
+    let dl = bsignalr_msgpack.decode_frames(mut b_val)?
+    let de = bsignalr_msgpack.decode_frames(mut b_err)?
+    assert dv.len() == 1
+    assert dl.len() == 1
+    assert de.len() == 1
+    assert dv[0] is .Completion { invocation_id: "c-void", outcome: .Void, .. }
+    match dl[0] {
+        .Completion { invocation_id, outcome: .Value { value }, .. } => {
+            assert invocation_id == "c-val"
+            assert (bsignalr_server.EncodedArg.from_payload(value)?.decode<str>()?) == "ok"
+        }
+        _ => assert false
+    }
+    assert de[0] is .Completion { invocation_id: "c-err", outcome: .Error { message: "boom" }, .. }
+}

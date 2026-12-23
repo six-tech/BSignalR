@@ -273,6 +273,29 @@ pub fn EncodedArg.to_payload(
 }
 
 /// High-level server outbound hub message before protocol-specific framing.
+/// Closed outcome of a server-to-client `Completion` message (prevents contradictory
+/// `error` + `result` states by construction).
+@derive(Eq, Show)
+pub enum ServerCompletionOutcome {
+    /// Void completion (no result and no error).
+    Void
+    /// Successful completion carrying a single encoded return value.
+    Value { value: EncodedArg }
+    /// Failed completion carrying a client-safe error message.
+    Error { message: str }
+}
+
+/// Clones a `ServerCompletionOutcome`.
+pub fn ServerCompletionOutcome.duplicate(o: ServerCompletionOutcome) -> ServerCompletionOutcome {
+    match o {
+        .Void => .Void
+        .Value { value } => .Value { value: value.duplicate() }
+        .Error { message } => .Error { message: message.clone() }
+    }
+}
+
+/// Server-to-client SignalR hub message variants produced by `DefaultHubLifetimeManager` and
+/// `DefaultHubDispatcher`.
 @derive(Eq, Show)
 pub enum ServerHubMessage {
     /// Hub invocation (`type: 1`).
@@ -289,8 +312,7 @@ pub enum ServerHubMessage {
     /// Completion (`type: 3`).
     Completion {
         invocation_id: str
-        error: Option<str>
-        result: Option<EncodedArg>
+        outcome: ServerCompletionOutcome
     }
     /// Keep-alive ping (`type: 6`).
     Ping
@@ -321,10 +343,9 @@ pub fn ServerHubMessage.duplicate(m: ServerHubMessage) -> ServerHubMessage {
             invocation_id: invocation_id.clone()
             item: item.duplicate()
         }
-        .Completion { invocation_id, error, result } => .Completion {
+        .Completion { invocation_id, outcome } => .Completion {
             invocation_id: invocation_id.clone()
-            error: match error { .Some(s) => .Some(s.clone()), .None => .None }
-            result: match result { .Some(v) => .Some(v.duplicate()), .None => .None }
+            outcome: outcome.duplicate()
         }
         .Ping => .Ping
         .Close { error, allow_reconnect } => .Close {
@@ -373,18 +394,16 @@ pub fn encode_server_hub_message(
             invocation_id: invocation_id.clone()
             item: item.to_payload(kind)?
         }
-        .Completion { invocation_id, error, result } => {
-            let outcome: bsignalr_protocol.CompletionOutcome = match error {
-                .Some(err_msg) => .Error { message: err_msg.clone() }
-                .None => match result {
-                    .Some(res) => .Value { value: res.to_payload(kind)? }
-                    .None => .Void
-                }
+        .Completion { invocation_id, outcome } => {
+            let wire_outcome: bsignalr_protocol.CompletionOutcome = match outcome {
+                .Void => .Void
+                .Value { value } => .Value { value: value.to_payload(kind)? }
+                .Error { message: err_msg } => .Error { message: err_msg.clone() }
             }
             .Completion {
                 headers: Map.new()
                 invocation_id: invocation_id.clone()
-                outcome
+                outcome: wire_outcome
             }
         }
         .Ping => .Ping

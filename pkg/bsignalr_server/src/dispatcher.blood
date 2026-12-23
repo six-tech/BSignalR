@@ -1047,8 +1047,7 @@ priv fn DefaultHubDispatcher.dispatch_invoke_hub(
                 if invocation_id is .Some(inv_id) {
                     d.write_server_message(connection.duplicate(), .Completion {
                         invocation_id: inv_id.clone()
-                        error: .Some(err.wire_message(d.options.detailed_errors_enabled()))
-                        result: .None
+                        outcome: .Error { message: err.wire_message(d.options.detailed_errors_enabled()) }
                     })
                 }
                 d.emit_activity(connection, target, headers, .Some(err.clone()))
@@ -1104,8 +1103,7 @@ priv fn DefaultHubDispatcher.execute_invoke_hub(
             if invocation_id is .Some(inv_id) {
                 d.write_server_message(connection.duplicate(), .Completion {
                     invocation_id: inv_id.clone()
-                    error: .Some(err.wire_message(d.options.detailed_errors_enabled()))
-                    result: .None
+                    outcome: .Error { message: err.wire_message(d.options.detailed_errors_enabled()) }
                 })
             }
             d.emit_activity(connection, resolved_name, headers, .Some(err.clone()))
@@ -1208,10 +1206,13 @@ priv fn DefaultHubDispatcher.execute_invoke_hub(
     match cur_res.clone() {
         .Ok(val) => {
             if invocation_id is .Some(inv_id) {
+                let comp_outcome: ServerCompletionOutcome = match val {
+                    .Some(v) => .Value { value: v.duplicate() }
+                    .None => .Void
+                }
                 d.write_server_message(connection, .Completion {
                     invocation_id: inv_id.clone()
-                    error: .None
-                    result: val.clone()
+                    outcome: comp_outcome
                 })
             }
         }
@@ -1219,8 +1220,7 @@ priv fn DefaultHubDispatcher.execute_invoke_hub(
             if invocation_id is .Some(inv_id) {
                 d.write_server_message(connection, .Completion {
                     invocation_id: inv_id.clone()
-                    error: .Some(err.wire_message(d.options.detailed_errors_enabled()))
-                    result: .None
+                    outcome: .Error { message: err.wire_message(d.options.detailed_errors_enabled()) }
                 })
             }
             fail err.clone()
@@ -1247,8 +1247,7 @@ priv fn DefaultHubDispatcher.dispatch_server_stream(
     if auth_res is .Err(err) {
         d.write_server_message(connection.duplicate(), .Completion {
             invocation_id: invocation_id.clone()
-            error: .Some(err.wire_message(d.options.detailed_errors_enabled()))
-            result: .None
+            outcome: .Error { message: err.wire_message(d.options.detailed_errors_enabled()) }
         })
         d.emit_activity(connection, target, headers, .Some(err.clone()))
         fail err.clone()
@@ -1257,8 +1256,7 @@ priv fn DefaultHubDispatcher.dispatch_server_stream(
         let err: ServerError = .MethodNotFound { name: target.clone() }
         d.write_server_message(connection.duplicate(), .Completion {
             invocation_id: invocation_id.clone()
-            error: .Some(err.wire_message(d.options.detailed_errors_enabled()))
-            result: .None
+            outcome: .Error { message: err.wire_message(d.options.detailed_errors_enabled()) }
         })
         d.emit_activity(connection, target, headers, .Some(err.clone()))
         fail err
@@ -1282,8 +1280,7 @@ priv fn DefaultHubDispatcher.dispatch_server_stream(
         let err: ServerError = .DuplicateStreamId { stream_id: invocation_id.clone() }
         d.write_server_message(connection.duplicate(), .Completion {
             invocation_id: invocation_id.clone()
-            error: .Some(err.wire_message(d.options.detailed_errors_enabled()))
-            result: .None
+            outcome: .Error { message: err.wire_message(d.options.detailed_errors_enabled()) }
         })
         fail err
     }
@@ -1325,14 +1322,13 @@ priv fn DefaultHubDispatcher.dispatch_server_stream(
             let _ = st.active_server_streams.remove(invocation_id.clone())
         }
     }
-    let err_wire: Option<str> = match final_err {
-        .Some(e) => .Some(e.wire_message(d.options.detailed_errors_enabled()))
-        .None => .None
+    let comp_outcome: ServerCompletionOutcome = match final_err {
+        .Some(e) => .Error { message: e.wire_message(d.options.detailed_errors_enabled()) }
+        .None => .Void
     }
     d.write_server_message(connection.duplicate(), .Completion {
         invocation_id: invocation_id.clone()
-        error: err_wire
-        result: .None
+        outcome: comp_outcome
     })
     d.emit_activity(connection, resolved_name, headers, final_err.clone())
     if final_err is .Some(err) {
