@@ -1,0 +1,254 @@
+namespace ex_client_05_server
+
+@derive(std.Json, Eq, Show)
+priv struct ServiceMetadata {
+    pub service: str
+    pub hubs: Vec<str>
+    pub protocol: str
+    pub tls_note: str
+    pub status: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct IdentityInfo {
+    pub identity: str
+    pub role: str
+    pub scheme: str
+    pub authenticated: bool
+}
+
+@derive(std.Json, Eq, Show)
+priv struct HeaderSnapshot {
+    pub origin: str
+    pub client_app: str
+    pub correlation_id: str
+}
+
+priv fn parse_port(env_name: str, default_port: u16) -> u16 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(env_name) else { return default_port }
+    let parsed: u64 = try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed { .. } => return default_port
+        std.Overflow { .. } => return default_port
+    }
+    if parsed > 65_535u64 { default_port } else { parsed.to_u16() }
+}
+
+priv fn make_principal(scheme: str, sub: str, role: str) -> bsignalr_server.ClaimsPrincipal {
+    bsignalr_server.ClaimsPrincipal.authenticated(scheme, [
+        bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, sub)
+        bsignalr_server.Claim.new("role", role)
+    ]).with_expiration(9_999_999_999_000i64)
+}
+
+priv fn extract_auth_principal(req: bsignalr_server_http.DispatchRequest) -> (Option<bsignalr_server.ClaimsPrincipal>, bool) {
+    let basic_expected = "Basic ${std.enc.base64_str("ops:signalr-demo", .Standard)}"
+    match req.header("authorization") {
+        .Some(auth) if auth == "Bearer tok-user-v1" => (.Some(make_principal("Bearer", "alice", "user")), true)
+        .Some(auth) if auth == "Bearer tok-admin-v2" => (.Some(make_principal("Bearer", "alice", "admin")), true)
+        .Some(auth) if auth == "Bearer tok-service-v1" => (.Some(make_principal("Bearer", "svc-worker", "service")), true)
+        .Some(auth) if auth == basic_expected => (.Some(make_principal("Basic", "ops", "operator")), true)
+        _ => (.None, false)
+    }
+}
+
+priv fn sec_whoami(
+    mut ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let user = ctx.context.user()
+    if !user.is_authenticated() {
+        return .Err(bsignalr_server.hub_exception_err("Unauthorized: missing or invalid credentials"))
+    }
+    let role = match user.find_first("role") {
+        .Some(c) => c.value
+        .None => "none"
+    }
+    let scheme = if user.identities.is_empty() {
+        "none"
+    } else {
+        match user.identities[0].authentication_type {
+            .Some(s) => s.clone()
+            .None => "none"
+        }
+    }
+    let sub = ctx.context.user_identifier() ?? "unknown"
+    let info = IdentityInfo {
+        identity: "$scheme:$sub"
+        role
+        scheme
+        authenticated: true
+    }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(info)))
+}
+
+priv fn sec_inspect_headers(
+    mut ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let origin: str = ""
+    let client_app: str = ""
+    let correlation_id: str = ""
+    if ctx.context.get_http_context() is .Some(hf) {
+        origin = hf.headers.lookup("origin") ?? ""
+        client_app = hf.headers.lookup("x-client-app") ?? ""
+        correlation_id = hf.headers.lookup("x-correlation-id") ?? ""
+    }
+    let snap = HeaderSnapshot { origin, client_app, correlation_id }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(snap)))
+}
+
+priv fn sec_verify_echo(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.is_empty() {
+        return .Ok(.Some(bsignalr_server.EncodedArg.from_str("")))
+    }
+    .Ok(.Some(args[0].duplicate()))
+}
+
+priv fn sec_admin_action(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let user = ctx.context.user()
+    if !user.is_authenticated() {
+        return .Err(bsignalr_server.hub_exception_err("Unauthorized: missing credentials"))
+    }
+    let role = match user.find_first("role") {
+        .Some(c) => c.value
+        .None => "none"
+    }
+    if role != "admin" && role != "service" {
+        return .Err(bsignalr_server.hub_exception_err("Forbidden: role '$role' lacks admin privileges"))
+    }
+    let cmd = if args.is_empty() {
+        "noop"
+    } else {
+        try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_str("executed:$cmd")))
+}
+
+priv fn build_security_hub(name: str, key: std.crypto.SipKey) -> bsignalr_server.HubDescriptor fails { bsignalr_server.ServerError } {
+    let b = bsignalr_server.HubBuilder.with_sip_key(name, key)
+    b.method("WhoAmI", sec_whoami)?
+    b.method("InspectHeaders", sec_inspect_headers)?
+    b.method("VerifyEcho", sec_verify_echo)?
+    b.method("AdminAction", sec_admin_action)?
+    b.build()
+}
+
+priv fn on_http(mut _state: (), move req: bsignalr_server_http.DispatchRequest) -> Option<bsignalr_server_http.DispatchResponse> {
+    if bsignalr_server.eq_ignore_ascii_case(req.method, "GET") && req.path == "/" {
+        let meta = ServiceMetadata {
+            service: "security-server"
+            hubs: ["/secure", "/direct", "/strict"]
+            protocol: bsignalr_protocol.protocol_name(.Json)
+            tls_note: "plain loopback http/ws (pkg/tls is unaudited in Blood pre-alpha)"
+            status: "ready"
+        }
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", std.json.encode(meta)))
+    }
+    if req.path == "/strict/negotiate" {
+        let (principal, ok) = extract_auth_principal(req)
+        if !ok || principal.is_none() {
+            let resp = bsignalr_server_http.DispatchResponse.text(401u16, "application/json", "{\"error\":\"unauthorized\"}")
+            resp.headers.insert("www-authenticate", "Bearer realm=\"bsignalr\"")
+            return .Some(resp)
+        }
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", "{\"status\":\"authorized\"}"))
+    }
+    .None
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } {
+    let bytes: [u8] = text
+    std.sys.Stdio.write_out(bytes) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout error: $kind")
+    }
+}
+
+priv fn run_server_inner() -> u8
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, bsignalr_server.ServerError } {
+    let port = parse_port("PORT", 5105u16)
+    let key = match (try std.crypto.SipKey.random()) {
+        .Ok(k) => k
+        .Err(err) => {
+            std.sys.Stdio.eprintln("security-server rng error: ${err.code}")
+            return 1u8
+        }
+    }
+    let desc_sec = build_security_hub("SecurityHub", key)?
+    let desc_dir = build_security_hub("DirectHub", key)?
+    let opts_sec = bsignalr_server_http.HttpConnectionDispatcherOptions.new()
+    opts_sec.enable_authentication_refresh = true
+    let route_sec = bsignalr_server_http.SignalRRoute.new_hub(
+        "/secure",
+        opts_sec,
+        bsignalr_server_http.ConnectionOptions.new(),
+        move desc_sec,
+        bsignalr_server.HubOptions.new(),
+        bsignalr_server.ServiceProvider.with_sip_key(key),
+    )?
+    let route_sec_authed = route_sec.with_auth_hook(bsignalr_server_http.RequestAuthHook { extract: extract_auth_principal })
+    let route_dir = match (try bsignalr_server_http.SignalRRoute.new_hub(
+        "/direct",
+        bsignalr_server_http.HttpConnectionDispatcherOptions.new(),
+        bsignalr_server_http.ConnectionOptions.new(),
+        move desc_dir,
+        bsignalr_server.HubOptions.new(),
+        bsignalr_server.ServiceProvider.with_sip_key(key),
+    )) {
+        .Ok(r) => move r
+        .Err(err) => {
+            route_sec_authed.release()
+            fail err
+        }
+    }
+    let route_dir_authed = route_dir.with_auth_hook(bsignalr_server_http.RequestAuthHook { extract: extract_auth_principal })
+    let routes: Vec<bsignalr_server_http.SignalRRoute> = Vec.new_linear<bsignalr_server_http.SignalRRoute>()
+    routes.push(move route_sec_authed)
+    routes.push(move route_dir_authed)
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind_routes(
+        http.LOOPBACK,
+        port,
+        move routes,
+        .Some("/health"),
+        500u64,
+        .Some(25u64),
+    )?
+    let bound_port = srv.port()
+    handle.release()
+    write_line("security-server listening on http://127.0.0.1:$bound_port (/secure, /direct, /strict)\n")
+    srv.run_with_http((), on_http)?
+    0u8
+}
+
+priv fn run_server() -> u8
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        run_server_inner()?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("security-server io error: $kind")
+            1u8
+        }
+        err => {
+            std.sys.Stdio.eprintln("security-server error: ${bsignalr_server.server_error_message(err)}")
+            1u8
+        }
+    }
+}
+
+/// Starts the auth, refresh, custom-headers, and direct-WS SignalR server (plain loopback).
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run_server()
+    }
+}

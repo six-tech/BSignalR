@@ -1,0 +1,358 @@
+namespace ex_client_02_client
+
+@derive(std.Json, Eq, Show)
+priv struct TelemetrySmokeReport {
+    pub ok: bool
+    pub protocol: str
+    pub threshold: f64
+    pub batch_count: u64
+    pub avg_cpu: f64
+    pub max_cpu: f64
+    pub alert_count: u64
+    pub threshold_changed_seen: bool
+    pub metric_alert_seen: bool
+    pub telemetry_update_seen: bool
+    pub total_samples_sent: u64
+    pub server_status_ok: bool
+    pub error: str
+}
+
+priv struct DashboardState {
+    priv html: str
+    priv status_json: str
+}
+
+priv fn parse_port(env_name: str, default_port: u16) -> u16 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(env_name) else { return default_port }
+    let parsed: u64 = try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed { .. } => return default_port
+        std.Overflow { .. } => return default_port
+    }
+    if parsed > 65_535u64 { default_port } else { parsed.to_u16() }
+}
+
+priv fn parse_cli() -> (bool, Option<str>) needs { std.sys.Env } {
+    let args = std.os.args()
+    let smoke = false
+    let url: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--smoke" {
+            smoke = true
+        } else if args[i] == "--url" && i + 1u64 < args.len() {
+            url = .Some(args[i + 1u64].clone())
+            i += 1u64
+        }
+        i += 1u64
+    }
+    (smoke, url)
+}
+
+priv fn resolve_url(cli_url: Option<str>, fallback: str) -> str needs { std.sys.Env } {
+    let chosen: str = match cli_url {
+        .Some(u) => u.clone()
+        .None => std.sys.Env.var("SIGNALR_URL") ?? fallback.clone()
+    }
+    let trimmed = chosen.trim()
+    let end = trimmed.len()
+    while end > 0u64 && trimmed.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 { fallback.clone() } else { trimmed[0u64..end].clone() }
+}
+
+priv fn normalize_host(host: str) -> str {
+    if bsignalr_protocol.eq_ignore_case(host, "localhost") { "127.0.0.1" } else { host.clone() }
+}
+
+priv fn make_cfg(base_url: str, hub: str) -> bsignalr_client.ConnectionConfiguration fails { bsignalr_client.Error } {
+    let parsed = bsignalr_client.ConnectionConfiguration.from_url("$base_url/$hub")?
+    let cfg = bsignalr_client.ConnectionConfiguration.new(normalize_host(parsed.domain), hub)
+    cfg.unsecure()
+    if parsed.port is .Some(p) {
+        cfg.with_port(p)
+    }
+    cfg.with_allow_private_ips(true)
+    cfg.with_protocol(.MessagePack)
+    cfg.with_transports(bsignalr_protocol.Transports.web_sockets())
+    cfg.with_connect_timeout_ms(5_000u64)
+    cfg.with_handshake_timeout_ms(5_000u64)
+    cfg
+}
+
+priv fn mp_entry(key: str, move val: msgpack.Value) -> msgpack.Entry {
+    msgpack.Entry { key: .Str(key.clone()), value: move val }
+}
+
+priv fn mp_sample(sensor_id: str, cpu_pct: f64, mem_mb: u64, seq: u64) -> msgpack.Value {
+    .Map([
+        mp_entry("sensor_id", .Str(sensor_id.clone()))
+        mp_entry("cpu_pct", .F64(cpu_pct))
+        mp_entry("mem_mb", .Uint(mem_mb))
+        mp_entry("seq", .Uint(seq))
+    ])
+}
+
+priv fn mp_payload(val: msgpack.Value) -> bsignalr_protocol.Payload fails { bsignalr_client.Error } {
+    let bytes = try { bsignalr_msgpack.encode_value(val)? } catch {
+        err => fail bsignalr_client.from_protocol_error(err)
+    }
+    bsignalr_protocol.Payload.msgpack(bytes)
+}
+
+priv fn mp_decode_value(payload: bsignalr_protocol.Payload) -> msgpack.Value fails { bsignalr_client.Error } {
+    let raw = payload.as_raw_msgpack() ?? []
+    try { bsignalr_msgpack.decode_value(raw)? } catch {
+        err => fail bsignalr_client.from_protocol_error(err)
+    }
+}
+
+priv fn mp_map_get_u64(val: msgpack.Value, field: str) -> Option<u64> {
+    if val is .Map(entries) {
+        for i in 0u64..entries.len() {
+            if entries[i].key is .Str(k) {
+                if k == field {
+                    return match entries[i].value {
+                        .Uint(u) => .Some(u)
+                        .Int(n) => if n >= 0i64 { .Some(n.to_u64()) } else { .None }
+                        _ => .None
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn mp_map_get_f64(val: msgpack.Value, field: str) -> Option<f64> {
+    if val is .Map(entries) {
+        for i in 0u64..entries.len() {
+            if entries[i].key is .Str(k) {
+                if k == field {
+                    return match entries[i].value {
+                        .F64(f) => .Some(f)
+                        .F32(f) => .Some(f.to_f64())
+                        .Uint(u) => .Some(u.to_f64())
+                        .Int(n) => .Some(n.to_f64())
+                        _ => .None
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn drain_events(
+    stream: bsignalr_client.EventStream,
+    mut report: TelemetrySmokeReport,
+) {
+    while stream.try_next() is .Some(ev) {
+        if ev is .Invocation { target, .. } {
+            if target == "ThresholdChanged" {
+                report.threshold_changed_seen = true
+            } else if target == "MetricAlert" {
+                report.metric_alert_seen = true
+            } else if target == "TelemetryUpdate" {
+                report.telemetry_update_seen = true
+            }
+        }
+    }
+}
+
+priv fn run_telemetry_smoke(base_url: str) -> TelemetrySmokeReport
+    needs { bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, bsignalr_client.AccessTokenProvider, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let report = TelemetrySmokeReport {
+        ok: false
+        protocol: "messagepack"
+        threshold: 0.0
+        batch_count: 0u64
+        avg_cpu: 0.0
+        max_cpu: 0.0
+        alert_count: 0u64
+        threshold_changed_seen: false
+        metric_alert_seen: false
+        telemetry_update_seen: false
+        total_samples_sent: 0u64
+        server_status_ok: false
+        error: ""
+    }
+    let res: Result<(), bsignalr_client.Error> = try {
+        let client = bsignalr_client.SignalRClient.new(make_cfg(base_url, "telemetry")?)?
+        defer bsignalr_client.SignalRClient.close(move client)
+        let es = bsignalr_client.EventStream.new(64u64)
+        defer bsignalr_client.EventStream.close(move es)
+        client.attach_event_sink(es.sink())
+        let _r1 = client.register_callback("TelemetryUpdate")
+        let _r2 = client.register_callback("MetricAlert")
+        let _r3 = client.register_callback("ThresholdChanged")
+        client.start_live()?
+
+        let th_out = client.invoke_raw("SetAlertThreshold", [mp_payload(.F64(85.0))?], 3_000u64)?
+        match th_out {
+            .Value { value } => {
+                let tv = mp_decode_value(value)?
+                report.threshold = match tv {
+                    .F64(f) => f
+                    .Uint(u) => u.to_f64()
+                    .Int(n) => n.to_f64()
+                    _ => 0.0
+                }
+            }
+            .Error { message } => fail bsignalr_client.Error.hub(message)
+            .Void => ()
+        }
+
+        let batch: msgpack.Value = .Array([
+            mp_sample("node-a", 42.5, 2048u64, 1u64)
+            mp_sample("node-b", 68.0, 4096u64, 2u64)
+            mp_sample("node-c", 96.2, 7680u64, 3u64)
+        ])
+        let batch_out = client.invoke_raw("IngestBatch", [mp_payload(batch)?], 3_000u64)?
+        match batch_out {
+            .Value { value } => {
+                let sv = mp_decode_value(value)?
+                report.batch_count = mp_map_get_u64(sv, "count") ?? 0u64
+                report.avg_cpu = mp_map_get_f64(sv, "avg_cpu") ?? 0.0
+                report.max_cpu = mp_map_get_f64(sv, "max_cpu") ?? 0.0
+                report.alert_count = mp_map_get_u64(sv, "alert_count") ?? 0u64
+            }
+            .Error { message } => fail bsignalr_client.Error.hub(message)
+            .Void => ()
+        }
+
+        client.send_raw("PushSample", [mp_payload(mp_sample("node-d", 51.4, 3072u64, 4u64))?])?
+        report.total_samples_sent = report.batch_count + 1u64
+        for _p in 0u64..16u64 {
+            drain_events(es, mut report)
+            if report.threshold_changed_seen && report.metric_alert_seen && report.telemetry_update_seen {
+                break
+            }
+            let _ = client.poll_once(250u64)?
+        }
+        drain_events(es, mut report)
+
+        let stats_out = client.invoke_raw("GetServerStats", [], 3_000u64)?
+        match stats_out {
+            .Value { value } => {
+                let sv = mp_decode_value(value)?
+                report.server_status_ok = (mp_map_get_u64(sv, "max_batch_size") ?? 0u64) == 1000u64
+            }
+            .Error { message } => fail bsignalr_client.Error.hub(message)
+            .Void => ()
+        }
+
+        client.disconnect()
+        report.ok = report.batch_count == 3u64
+            && report.alert_count == 1u64
+            && report.max_cpu > 96.0
+            && report.threshold_changed_seen
+            && report.metric_alert_seen
+            && report.telemetry_update_seen
+            && report.total_samples_sent == 4u64
+            && report.server_status_ok
+        if !report.ok {
+            report.error = "one or more MessagePack telemetry assertions failed"
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if res is .Err(err) {
+        report.ok = false
+        report.error = err.message.clone()
+    }
+    report
+}
+
+priv fn load_html() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("WEB_ROOT") is .Some(root) {
+        let p = std.path.join(root.trim(), "index.html")
+        let opt: Option<str> = try std.sys.Fs.read_text(p)
+        if opt is .Some(content) {
+            return content
+        }
+    }
+    "<!doctype html><html><body><h1>02 - MessagePack Telemetry</h1><pre id=\"s\">loading</pre><script>fetch('/api/status').then(r=>r.text()).then(t=>s.textContent=t)</script></body></html>"
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } {
+    let bytes: [u8] = text
+    std.sys.Stdio.write_out(bytes) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout error: $kind")
+    }
+}
+
+priv fn on_dashboard_http(mut st: DashboardState, move req: bsignalr_server_http.DispatchRequest) -> Option<bsignalr_server_http.DispatchResponse> {
+    if !bsignalr_server.eq_ignore_ascii_case(req.method, "GET") {
+        return .None
+    }
+    if req.path == "/" || req.path == "/index.html" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "text/html; charset=utf-8", st.html))
+    }
+    if req.path == "/api/status" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", st.status_json))
+    }
+    .None
+}
+
+priv fn noop_frame_handler(_frame: bsignalr_server.RawFrame) -> Vec<bsignalr_server.RawFrame> {
+    []
+}
+
+priv fn serve_dashboard(json: str, default_port: u16) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, bsignalr_server.ServerError } {
+    let port = parse_port("CLIENT_PORT", default_port)
+    let html = load_html()
+    let mgr = bsignalr_server_http.HttpConnectionManager.new(bsignalr_server_http.ConnectionOptions.new())?
+    let cfg = bsignalr_server_http.SignalRServerConfig.new("/_internal", bsignalr_server_http.HttpConnectionDispatcherOptions.new())
+        .with_health_path("/health")
+    cfg.addr = http.LOOPBACK
+    cfg.port = port
+    let handler = bsignalr_server_http.LiveFrameHandler.custom(bsignalr_server_http.CustomFrameHandlerFn { handle: noop_frame_handler })
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind(cfg, move handler, move mgr)?
+    let bound_port = srv.port()
+    handle.release()
+    write_line("telemetry-client dashboard listening on http://127.0.0.1:$bound_port/\n")
+    srv.run_with_http(DashboardState { html, status_json: json.clone() }, on_dashboard_http)?
+    0u8
+}
+
+priv fn run_client() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, bsignalr_client.AccessTokenProvider } {
+    let (smoke, cli_url) = parse_cli()
+    let base_url = resolve_url(cli_url, "http://127.0.0.1:5102")
+    let report = run_telemetry_smoke(base_url)
+    let json = std.json.encode(report)
+    write_line("$json\n")
+    if smoke {
+        return if report.ok { 0u8 } else { 1u8 }
+    }
+    try {
+        serve_dashboard(json, 5202u16)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("telemetry-client io error: $kind")
+            1u8
+        }
+        err => {
+            std.sys.Stdio.eprintln("telemetry-client error: ${bsignalr_server.server_error_message(err)}")
+            1u8
+        }
+    }
+}
+
+/// Runs the binary MessagePack IoT telemetry SignalR client (`--smoke` or dashboard server mode).
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        bsignalr_client.NoTokenProvider,
+        bsignalr_client.NoopClientHandler,
+        bsignalr_client.NoopClientTransport,
+    } {
+        run_client()
+    }
+}

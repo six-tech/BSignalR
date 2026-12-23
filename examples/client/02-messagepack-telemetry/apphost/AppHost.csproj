@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <TargetFramework>net10.0</TargetFramework>
+        <RootNamespace>BSignalR.Examples.Client02.AppHost</RootNamespace>
+        <IsAspireHost>true</IsAspireHost>
+        <AspireUseCliBundle>true</AspireUseCliBundle>
+        <UserSecretsId>c1020002-7b4d-4e92-a31f-020000000002</UserSecretsId>
+    </PropertyGroup>
+    <ItemGroup>
+        <Compile Include="../../../../dotnet/BSignalR.AppHost/src/BloodBuild.cs" Link="BloodBuild.cs" />
+        <Compile Include="../../../../dotnet/BSignalR.AppHost/src/RepositoryLayout.cs" Link="RepositoryLayout.cs" />
+    </ItemGroup>
+    <ItemGroup>
+        <PackageReference Include="Aspire.Hosting.AppHost" Version="17.0.1" />
+        <PackageReference Include="YamlDotNet" Version="18.1.2" />
+    </ItemGroup>
+</Project>

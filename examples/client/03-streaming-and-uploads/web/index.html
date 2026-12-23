@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>BSignalR 03 — Streaming &amp; Uploads</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 2rem; line-height: 1.5; }
+    h1 { color: #38bdf8; margin-bottom: 0.25rem; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 1rem 1.25rem; margin-top: 1rem; max-width: 780px; }
+    .ok { color: #4ade80; font-weight: 600; }
+    .bad { color: #f87171; font-weight: 600; }
+    pre { background: #020617; padding: 0.75rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; }
+    code { color: #93c5fd; }
+  </style>
+</head>
+<body>
+  <h1>03 — Streaming, Uploads &amp; ClientResult</h1>
+  <p>Server-to-client <code>PriceTicks</code> with early cancel, client-to-server <code>UploadReadings</code>, and bidirectional <code>ApproveOrder</code> on <code>/approval</code>.</p>
+  <div class="card">
+    <div>Status: <span id="badge">loading...</span></div>
+    <p id="summary"></p>
+    <pre id="raw">Fetching /api/status...</pre>
+  </div>
+  <script>
+    fetch('/api/status').then(r => r.json()).then(data => {
+      const el = document.getElementById('badge');
+      el.textContent = data.ok ? 'PASS' : 'FAIL';
+      el.className = data.ok ? 'ok' : 'bad';
+      document.getElementById('summary').textContent =
+        `Ticks: ${data.ticks_received} | Early cancel: ${data.early_cancel_ok} | Uploaded: ${data.upload_count} | Approved: ${data.order_approved}`;
+      document.getElementById('raw').textContent = JSON.stringify(data, null, 2);
+    }).catch(err => {
+      document.getElementById('badge').textContent = 'ERROR';
+      document.getElementById('raw').textContent = String(err);
+    });
+  </script>
+</body>
+</html>

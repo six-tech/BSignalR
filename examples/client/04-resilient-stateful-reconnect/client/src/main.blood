@@ -1,0 +1,281 @@
+namespace ex_client_04_client
+
+@derive(std.Json, Eq, Show)
+priv struct SequenceAck {
+    pub seq: i64
+    pub label: str
+    pub connection_id: str
+    pub recorded_count: u64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ResilientSmokeReport {
+    pub ok: bool
+    pub connection_id_before: str
+    pub connection_id_after: str
+    pub same_connection_id: bool
+    pub same_token: bool
+    pub echo_before: str
+    pub echo_after: str
+    pub recorded_after: u64
+    pub pause_ok: bool
+    pub standard_is_stateful: bool
+    pub lifecycle_events: Vec<str>
+    pub error: str
+}
+
+priv struct DashboardState {
+    priv html: str
+    priv status_json: str
+}
+
+priv fn parse_port(env_name: str, default_port: u16) -> u16 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(env_name) else { return default_port }
+    let parsed: u64 = try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed { .. } => return default_port
+        std.Overflow { .. } => return default_port
+    }
+    if parsed > 65_535u64 { default_port } else { parsed.to_u16() }
+}
+
+priv fn parse_cli() -> (bool, Option<str>) needs { std.sys.Env } {
+    let args = std.os.args()
+    let smoke = false
+    let url: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--smoke" {
+            smoke = true
+        } else if args[i] == "--url" && i + 1u64 < args.len() {
+            url = .Some(args[i + 1u64].clone())
+            i += 1u64
+        }
+        i += 1u64
+    }
+    (smoke, url)
+}
+
+priv fn resolve_url(cli_url: Option<str>, fallback: str) -> str needs { std.sys.Env } {
+    let chosen: str = match cli_url {
+        .Some(u) => u.clone()
+        .None => std.sys.Env.var("SIGNALR_URL") ?? fallback.clone()
+    }
+    let trimmed = chosen.trim()
+    let end = trimmed.len()
+    while end > 0u64 && trimmed.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 { fallback.clone() } else { trimmed[0u64..end].clone() }
+}
+
+priv fn normalize_host(host: str) -> str {
+    if bsignalr_protocol.eq_ignore_case(host, "localhost") { "127.0.0.1" } else { host.clone() }
+}
+
+priv fn make_cfg(base_url: str, hub: str) -> bsignalr_client.ConnectionConfiguration fails { bsignalr_client.Error } {
+    let parsed = bsignalr_client.ConnectionConfiguration.from_url("$base_url/$hub")?
+    let cfg = bsignalr_client.ConnectionConfiguration.new(normalize_host(parsed.domain), hub)
+    cfg.unsecure()
+    if parsed.port is .Some(p) {
+        cfg.with_port(p)
+    }
+    cfg.with_allow_private_ips(true)
+    cfg.with_protocol(.Json)
+    cfg.with_transports(bsignalr_protocol.Transports.web_sockets())
+    cfg.with_connect_timeout_ms(5_000u64)
+    cfg.with_handshake_timeout_ms(5_000u64)
+    cfg
+}
+
+priv fn collect_lifecycle_events(stream: bsignalr_client.EventStream, mut out: Vec<str>) {
+    while stream.try_next() is .Some(ev) {
+        match ev {
+            .Connected { .. } => out.push("Connected")
+            .Reconnecting { .. } => out.push("Reconnecting")
+            .Reconnected { .. } => out.push("Reconnected")
+            .Paused => out.push("Paused")
+            .Closed { .. } => out.push("Closed")
+            _ => ()
+        }
+    }
+}
+
+priv fn run_resilient_smoke(base_url: str) -> ResilientSmokeReport
+    needs { bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, bsignalr_client.AccessTokenProvider, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let report = ResilientSmokeReport {
+        ok: false
+        connection_id_before: ""
+        connection_id_after: ""
+        same_connection_id: false
+        same_token: false
+        echo_before: ""
+        echo_after: ""
+        recorded_after: 0u64
+        pause_ok: false
+        standard_is_stateful: true
+        lifecycle_events: []
+        error: ""
+    }
+    let res: Result<(), bsignalr_client.Error> = try {
+        // 1. Stateful reconnect on /resilient with 256 KiB replay buffer.
+        let cfg = make_cfg(base_url, "resilient")?
+        cfg.with_stateful_reconnect(bsignalr_client.StatefulReconnectConfig.new(262_144u64)?)
+        cfg.with_automatic_reconnect()
+        let c = bsignalr_client.SignalRClient.new(cfg)?
+        defer bsignalr_client.SignalRClient.close(move c)
+        let es = bsignalr_client.EventStream.new(64u64)
+        defer bsignalr_client.EventStream.close(move es)
+        c.attach_event_sink(es.sink())
+        c.start_live()?
+        if !c.is_stateful() {
+            fail bsignalr_client.Error.protocol("expected /resilient to negotiate stateful reconnect")
+        }
+        let cid_before = c.connection_id() ?? ""
+        let tok_before = c.connection_token() ?? ""
+        report.connection_id_before = cid_before.clone()
+
+        report.echo_before = c.invoke_json<str>("Echo", [bsignalr_protocol.Payload.from_json("pre-drop")], 3_000u64)?
+        let _ = c.invoke_json<SequenceAck>("RecordSequence", [bsignalr_protocol.Payload.from_json(1i64), bsignalr_protocol.Payload.from_json("before")], 3_000u64)?
+
+        // Sever physical transport and seamlessly resume same logical connection without re-handshake.
+        c.drop_transport()?
+        c.resume_live()?
+
+        let cid_after = c.connection_id() ?? ""
+        let tok_after = c.connection_token() ?? ""
+        report.connection_id_after = cid_after.clone()
+        report.same_connection_id = !cid_before.is_empty() && cid_before == cid_after
+        report.same_token = !tok_before.is_empty() && tok_before == tok_after
+
+        report.echo_after = c.invoke_json<str>("Echo", [bsignalr_protocol.Payload.from_json("post-resume")], 3_000u64)?
+        let ack2 = c.invoke_json<SequenceAck>("RecordSequence", [bsignalr_protocol.Payload.from_json(2i64), bsignalr_protocol.Payload.from_json("after")], 3_000u64)?
+        report.recorded_after = ack2.recorded_count
+
+        c.pause()?
+        report.pause_ok = c.status() is .Paused
+        c.disconnect()
+        collect_lifecycle_events(es, mut report.lifecycle_events)
+
+        // 2. Compare against /standard with custom exponential policy.
+        let std_cfg = make_cfg(base_url, "standard")?
+        std_cfg.with_stateful_reconnect(bsignalr_client.StatefulReconnectConfig.default())
+        std_cfg.with_reconnection(.Exponential { base_ms: 50u64, max_delay_ms: 500u64, max_attempts: .Some(3u64) })
+        let sc = bsignalr_client.SignalRClient.new(std_cfg)?
+        defer bsignalr_client.SignalRClient.close(move sc)
+        sc.start_live()?
+        report.standard_is_stateful = sc.is_stateful()
+        let _ = sc.invoke_json<str>("Echo", [bsignalr_protocol.Payload.from_json("std-ok")], 3_000u64)?
+        sc.disconnect()
+
+        report.ok = report.same_connection_id
+            && report.same_token
+            && report.echo_before == "pre-drop"
+            && report.echo_after == "post-resume"
+            && report.recorded_after >= 1u64
+            && report.pause_ok
+            && !report.standard_is_stateful
+        if !report.ok {
+            report.error = "one or more stateful reconnect assertions failed"
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if res is .Err(err) {
+        report.ok = false
+        report.error = err.message.clone()
+    }
+    report
+}
+
+priv fn load_html() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("WEB_ROOT") is .Some(root) {
+        let p = std.path.join(root.trim(), "index.html")
+        let opt: Option<str> = try std.sys.Fs.read_text(p)
+        if opt is .Some(content) {
+            return content
+        }
+    }
+    "<!doctype html><html><body><h1>04 - Resilient Stateful Reconnect</h1><pre id=\"s\">loading</pre><script>fetch('/api/status').then(r=>r.text()).then(t=>s.textContent=t)</script></body></html>"
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } {
+    let bytes: [u8] = text
+    std.sys.Stdio.write_out(bytes) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout error: $kind")
+    }
+}
+
+priv fn on_dashboard_http(mut st: DashboardState, move req: bsignalr_server_http.DispatchRequest) -> Option<bsignalr_server_http.DispatchResponse> {
+    if !bsignalr_server.eq_ignore_ascii_case(req.method, "GET") {
+        return .None
+    }
+    if req.path == "/" || req.path == "/index.html" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "text/html; charset=utf-8", st.html))
+    }
+    if req.path == "/api/status" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", st.status_json))
+    }
+    .None
+}
+
+priv fn noop_frame_handler(_frame: bsignalr_server.RawFrame) -> Vec<bsignalr_server.RawFrame> {
+    []
+}
+
+priv fn serve_dashboard(json: str, default_port: u16) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, bsignalr_server.ServerError } {
+    let port = parse_port("CLIENT_PORT", default_port)
+    let html = load_html()
+    let mgr = bsignalr_server_http.HttpConnectionManager.new(bsignalr_server_http.ConnectionOptions.new())?
+    let cfg = bsignalr_server_http.SignalRServerConfig.new("/_internal", bsignalr_server_http.HttpConnectionDispatcherOptions.new())
+        .with_health_path("/health")
+    cfg.addr = http.LOOPBACK
+    cfg.port = port
+    let handler = bsignalr_server_http.LiveFrameHandler.custom(bsignalr_server_http.CustomFrameHandlerFn { handle: noop_frame_handler })
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind(cfg, move handler, move mgr)?
+    let bound_port = srv.port()
+    handle.release()
+    write_line("resilient-client dashboard listening on http://127.0.0.1:$bound_port/\n")
+    srv.run_with_http(DashboardState { html, status_json: json.clone() }, on_dashboard_http)?
+    0u8
+}
+
+priv fn run_client() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, bsignalr_client.AccessTokenProvider } {
+    let (smoke, cli_url) = parse_cli()
+    let base_url = resolve_url(cli_url, "http://127.0.0.1:5104")
+    let report = run_resilient_smoke(base_url)
+    let json = std.json.encode(report)
+    write_line("$json\n")
+    if smoke {
+        return if report.ok { 0u8 } else { 1u8 }
+    }
+    try {
+        serve_dashboard(json, 5204u16)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("resilient-client io error: $kind")
+            1u8
+        }
+        err => {
+            std.sys.Stdio.eprintln("resilient-client error: ${bsignalr_server.server_error_message(err)}")
+            1u8
+        }
+    }
+}
+
+/// Runs the resilient stateful reconnect client (`--smoke` or dashboard server mode).
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        bsignalr_client.NoTokenProvider,
+        bsignalr_client.NoopClientHandler,
+        bsignalr_client.NoopClientTransport,
+    } {
+        run_client()
+    }
+}

@@ -1,0 +1,265 @@
+namespace ex_client_02_server
+
+@derive(std.Json, Eq, Show)
+priv struct ServiceMetadata {
+    pub service: str
+    pub hub: str
+    pub protocol: str
+    pub status: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct TelemetrySample {
+    pub sensor_id: str
+    pub cpu_pct: f64
+    pub mem_mb: u64
+    pub seq: u64
+}
+
+@derive(Copy, std.Json, Eq, Show)
+priv struct BatchSummary {
+    pub count: u64
+    pub avg_cpu: f64
+    pub max_cpu: f64
+    pub alert_count: u64
+    pub threshold: f64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct MetricAlert {
+    pub sensor_id: str
+    pub cpu_pct: f64
+    pub threshold: f64
+    pub severity: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ServerStats {
+    pub protocol: str
+    pub threshold: f64
+    pub max_batch_size: u64
+    pub status: str
+}
+
+priv fn parse_port(env_name: str, default_port: u16) -> u16 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(env_name) else { return default_port }
+    let parsed: u64 = try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed { .. } => return default_port
+        std.Overflow { .. } => return default_port
+    }
+    if parsed > 65_535u64 { default_port } else { parsed.to_u16() }
+}
+
+priv fn load_f64_item(ctx: bsignalr_server.HubMethodContext, key: str, fallback: f64) -> f64 {
+    match ctx.context.get_item(key) {
+        .Some(raw) => try { std.json.decode<f64>(raw)? } catch { std.json.Bad { .. } => fallback }
+        .None => fallback
+    }
+}
+
+priv fn load_u64_item(ctx: bsignalr_server.HubMethodContext, key: str, fallback: u64) -> u64 {
+    match ctx.context.get_item(key) {
+        .Some(raw) => try { std.json.decode<u64>(raw)? } catch { std.json.Bad { .. } => fallback }
+        .None => fallback
+    }
+}
+
+priv fn tel_set_threshold(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 1u64 {
+        return .Err(.InvalidArguments { message: "SetAlertThreshold expects 1 argument" })
+    }
+    let threshold = try { bsignalr_server.EncodedArg.decode<f64>(args[0])? } catch { e => return .Err(e) }
+    ctx.context.set_item("threshold", std.json.encode(threshold))
+    ctx.send_to(
+        .All,
+        "ThresholdChanged",
+        [bsignalr_server.EncodedArg.from_json(threshold)],
+    )
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(threshold)))
+}
+
+priv fn tel_ingest_batch(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 1u64 {
+        return .Err(.InvalidArguments { message: "IngestBatch expects (samples)" })
+    }
+    let samples = try { bsignalr_server.EncodedArg.decode<Vec<TelemetrySample>>(args[0])? } catch { e => return .Err(e) }
+    let threshold = load_f64_item(ctx, "threshold", 85.0)
+    let seen = load_u64_item(ctx, "samples_seen", 0u64)
+    let alerts_total = load_u64_item(ctx, "alerts_emitted", 0u64)
+    let total_cpu: f64 = 0.0
+    let max_cpu: f64 = 0.0
+    let batch_alerts: u64 = 0u64
+    let cid = ctx.context.connection_id()
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        total_cpu += s.cpu_pct
+        if s.cpu_pct > max_cpu {
+            max_cpu = s.cpu_pct
+        }
+        if s.cpu_pct >= threshold {
+            batch_alerts += 1u64
+            let alert = MetricAlert {
+                sensor_id: s.sensor_id.clone()
+                cpu_pct: s.cpu_pct
+                threshold
+                severity: if s.cpu_pct >= 95.0 { "critical" } else { "warning" }
+            }
+            ctx.send_to(
+                .Single { connection_id: cid.clone() },
+                "MetricAlert",
+                [bsignalr_server.EncodedArg.from_json(alert)],
+            )
+        }
+    }
+    let count = samples.len()
+    let avg_cpu = if count > 0u64 { total_cpu / count.to_f64() } else { 0.0 }
+    ctx.context.set_item("samples_seen", std.json.encode(seen + count))
+    ctx.context.set_item("alerts_emitted", std.json.encode(alerts_total + batch_alerts))
+    let summary = BatchSummary {
+        count
+        avg_cpu
+        max_cpu
+        alert_count: batch_alerts
+        threshold
+    }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(summary)))
+}
+
+priv fn tel_push_sample(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 1u64 {
+        return .Err(.InvalidArguments { message: "PushSample expects (sample)" })
+    }
+    let s = try { bsignalr_server.EncodedArg.decode<TelemetrySample>(args[0])? } catch { e => return .Err(e) }
+    let threshold = load_f64_item(ctx, "threshold", 85.0)
+    let seen = load_u64_item(ctx, "samples_seen", 0u64) + 1u64
+    ctx.context.set_item("samples_seen", std.json.encode(seen))
+    let cid = ctx.context.connection_id()
+    ctx.send_to(
+        .Single { connection_id: cid.clone() },
+        "TelemetryUpdate",
+        [bsignalr_server.EncodedArg.from_json(s)],
+    )
+    if s.cpu_pct >= threshold {
+        let alerts_total = load_u64_item(ctx, "alerts_emitted", 0u64) + 1u64
+        ctx.context.set_item("alerts_emitted", std.json.encode(alerts_total))
+        let alert = MetricAlert {
+            sensor_id: s.sensor_id.clone()
+            cpu_pct: s.cpu_pct
+            threshold
+            severity: "warning"
+        }
+        ctx.send_to(
+            .Single { connection_id: cid },
+            "MetricAlert",
+            [bsignalr_server.EncodedArg.from_json(alert)],
+        )
+    }
+    .Ok(.None)
+}
+
+priv fn tel_get_stats(
+    mut ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let stats = ServerStats {
+        protocol: bsignalr_protocol.protocol_name(bsignalr_msgpack.kind())
+        threshold: load_f64_item(ctx, "threshold", 85.0)
+        max_batch_size: 1000u64
+        status: "active"
+    }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(stats)))
+}
+
+priv fn build_telemetry_hub(key: std.crypto.SipKey) -> bsignalr_server.HubDescriptor fails { bsignalr_server.ServerError } {
+    let b = bsignalr_server.HubBuilder.with_sip_key("TelemetryHub", key)
+    b.method("SetAlertThreshold", tel_set_threshold)?
+    b.method("IngestBatch", tel_ingest_batch)?
+    b.method("PushSample", tel_push_sample)?
+    b.method("GetServerStats", tel_get_stats)?
+    b.build()
+}
+
+priv fn on_http(mut _state: (), move req: bsignalr_server_http.DispatchRequest) -> Option<bsignalr_server_http.DispatchResponse> {
+    if bsignalr_server.eq_ignore_ascii_case(req.method, "GET") && req.path == "/" {
+        let meta = ServiceMetadata {
+            service: "telemetry-server"
+            hub: "/telemetry"
+            protocol: bsignalr_protocol.protocol_name(bsignalr_msgpack.kind())
+            status: "ready"
+        }
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", std.json.encode(meta)))
+    }
+    .None
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } {
+    let bytes: [u8] = text
+    std.sys.Stdio.write_out(bytes) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout error: $kind")
+    }
+}
+
+priv fn run_server_inner() -> u8
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, bsignalr_server.ServerError } {
+    let port = parse_port("PORT", 5102u16)
+    let key = match (try std.crypto.SipKey.random()) {
+        .Ok(k) => k
+        .Err(err) => {
+            std.sys.Stdio.eprintln("telemetry-server rng error: ${err.code}")
+            return 1u8
+        }
+    }
+    let desc = build_telemetry_hub(key)?
+    let cfg = bsignalr_server_http.SignalRServerConfig.new("/telemetry", bsignalr_server_http.HttpConnectionDispatcherOptions.new())
+        .with_health_path("/health")
+    cfg.addr = http.LOOPBACK
+    cfg.port = port
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind_hub_with_config(
+        cfg,
+        move desc,
+        bsignalr_server.HubOptions.new(),
+        bsignalr_server.ServiceProvider.with_sip_key(key),
+    )?
+    let bound_port = srv.port()
+    handle.release()
+    write_line("telemetry-server listening on http://127.0.0.1:$bound_port/telemetry\n")
+    srv.run_with_http((), on_http)?
+    0u8
+}
+
+priv fn run_server() -> u8
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        run_server_inner()?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("telemetry-server io error: $kind")
+            1u8
+        }
+        err => {
+            std.sys.Stdio.eprintln("telemetry-server error: ${bsignalr_server.server_error_message(err)}")
+            1u8
+        }
+    }
+}
+
+/// Starts the binary MessagePack IoT telemetry SignalR server.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run_server()
+    }
+}

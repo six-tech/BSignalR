@@ -1,0 +1,251 @@
+namespace ex_client_03_server
+
+@derive(std.Json, Eq, Show)
+priv struct ServiceMetadata {
+    pub service: str
+    pub hubs: Vec<str>
+    pub protocol: str
+    pub status: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct PriceTick {
+    pub symbol: str
+    pub seq: i64
+    pub price: f64
+}
+
+@derive(Copy, std.Json, Eq, Show)
+priv struct SensorReading {
+    pub seq: u64
+    pub temp_c: f64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct UploadSummary {
+    pub sensor_id: str
+    pub count: u64
+    pub min_temp: f64
+    pub max_temp: f64
+    pub avg_temp: f64
+}
+
+priv fn parse_port(env_name: str, default_port: u16) -> u16 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(env_name) else { return default_port }
+    let parsed: u64 = try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed { .. } => return default_port
+        std.Overflow { .. } => return default_port
+    }
+    if parsed > 65_535u64 { default_port } else { parsed.to_u16() }
+}
+
+priv fn hub_price_ticks(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>>, bsignalr_server.ServerError> {
+    if args.len() != 2u64 {
+        return .Err(.InvalidArguments { message: "PriceTicks expects (symbol, count)" })
+    }
+    let symbol = try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    let count = try { bsignalr_server.EncodedArg.decode<i64>(args[1])? } catch { e => return .Err(e) }
+    let out: Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>> = []
+    let i: i64 = 1i64
+    while i <= count {
+        let tick = PriceTick {
+            symbol: symbol.clone()
+            seq: i
+            price: 100.0 + (i.to_f64() * 0.75)
+        }
+        out.push(.Ok(bsignalr_server.EncodedArg.from_json(tick)))
+        i += 1i64
+    }
+    .Ok(out)
+}
+
+priv fn hub_upload_readings(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if streams.is_empty() {
+        return .Err(.InvalidArguments { message: "UploadReadings expects 1 upload stream" })
+    }
+    let sensor_id = if args.is_empty() {
+        "sensor-01"
+    } else {
+        try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    }
+    let rx = std.mem.replace(mut streams[0], bsignalr_server.ClientStreamReceiver.new(""))
+    let entries = rx.drain_all()
+    let count: u64 = 0u64
+    let sum_temp: f64 = 0.0
+    let min_temp: f64 = 0.0
+    let max_temp: f64 = 0.0
+    for i in 0u64..entries.len() {
+        if entries[i] is .Item { payload } {
+            let r = payload.decode_json<SensorReading>() catch {
+                err => return .Err(.InvalidArguments { message: "invalid SensorReading payload: $err" })
+            }
+            if count == 0u64 {
+                min_temp = r.temp_c
+                max_temp = r.temp_c
+            } else {
+                if r.temp_c < min_temp { min_temp = r.temp_c }
+                if r.temp_c > max_temp { max_temp = r.temp_c }
+            }
+            sum_temp += r.temp_c
+            count += 1u64
+        }
+    }
+    let avg_temp = if count > 0u64 { sum_temp / count.to_f64() } else { 0.0 }
+    let summary = UploadSummary {
+        sensor_id
+        count
+        min_temp
+        max_temp
+        avg_temp
+    }
+    ctx.send_to(
+        .Single { connection_id: ctx.context.connection_id() },
+        "UploadComplete",
+        [bsignalr_server.EncodedArg.from_json(summary)],
+    )
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(summary)))
+}
+
+priv fn hub_ping(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let label = if args.is_empty() {
+        "ok"
+    } else {
+        try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_str("pong:$label")))
+}
+
+priv fn build_streaming_hub(key: std.crypto.SipKey) -> bsignalr_server.HubDescriptor fails { bsignalr_server.ServerError } {
+    let b = bsignalr_server.HubBuilder.with_sip_key("StreamingHub", key)
+    b.stream_method("PriceTicks", hub_price_ticks)?
+    let upload_desc = bsignalr_server.HubMethodDescriptor.unary("UploadReadings", [], hub_upload_readings)
+        .with_upload_streams(1u64)
+    b.descriptor(upload_desc)?
+    b.method("Ping", hub_ping)?
+    b.build()
+}
+
+priv fn approval_frame_handler(frame: bsignalr_server.RawFrame) -> Vec<bsignalr_server.RawFrame> {
+    let text = match frame {
+        .Text { text } => text
+        .Binary { .. } => return []
+    }
+    if text.contains("\"protocol\"") {
+        return [.Text { text: "{}\x1e" }]
+    }
+    if text.contains("RequestOrderApproval") {
+        let req = "{\"type\":1,\"invocationId\":\"appr-1\",\"target\":\"ApproveOrder\",\"arguments\":[{\"order_id\":\"ORD-101\",\"symbol\":\"BSIG\",\"qty\":50,\"limit_price\":145.5}]}\x1e"
+        return [.Text { text: req }]
+    }
+    if text.contains("\"type\":3") && text.contains("\"invocationId\":\"appr-1\"") {
+        let encoded = std.json.encode(text)
+        return [.Text { text: "{\"type\":1,\"target\":\"OrderDecision\",\"arguments\":[$encoded]}\x1e" }]
+    }
+    []
+}
+
+priv fn on_http(mut _state: (), move req: bsignalr_server_http.DispatchRequest) -> Option<bsignalr_server_http.DispatchResponse> {
+    if bsignalr_server.eq_ignore_ascii_case(req.method, "GET") && req.path == "/" {
+        let meta = ServiceMetadata {
+            service: "streaming-server"
+            hubs: ["/streaming", "/approval"]
+            protocol: bsignalr_protocol.protocol_name(.Json)
+            status: "ready"
+        }
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", std.json.encode(meta)))
+    }
+    .None
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } {
+    let bytes: [u8] = text
+    std.sys.Stdio.write_out(bytes) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout error: $kind")
+    }
+}
+
+priv fn run_server_inner() -> u8
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, bsignalr_server.ServerError } {
+    let port = parse_port("PORT", 5103u16)
+    let key = match (try std.crypto.SipKey.random()) {
+        .Ok(k) => k
+        .Err(err) => {
+            std.sys.Stdio.eprintln("streaming-server rng error: ${err.code}")
+            return 1u8
+        }
+    }
+    let desc = build_streaming_hub(key)?
+    let route_stream = bsignalr_server_http.SignalRRoute.new_hub(
+        "/streaming",
+        bsignalr_server_http.HttpConnectionDispatcherOptions.new(),
+        bsignalr_server_http.ConnectionOptions.new(),
+        move desc,
+        bsignalr_server.HubOptions.new(),
+        bsignalr_server.ServiceProvider.with_sip_key(key),
+    )?
+    let mgr_appr = match (try bsignalr_server_http.HttpConnectionManager.new(bsignalr_server_http.ConnectionOptions.new())) {
+        .Ok(m) => move m
+        .Err(err) => {
+            route_stream.release()
+            fail err
+        }
+    }
+    let route_appr = bsignalr_server_http.SignalRRoute.new(
+        "/approval",
+        bsignalr_server_http.HttpConnectionDispatcherOptions.new(),
+        bsignalr_server_http.LiveFrameHandler.custom(bsignalr_server_http.CustomFrameHandlerFn { handle: approval_frame_handler }),
+        move mgr_appr,
+    )
+    let routes: Vec<bsignalr_server_http.SignalRRoute> = Vec.new_linear<bsignalr_server_http.SignalRRoute>()
+    routes.push(move route_stream)
+    routes.push(move route_appr)
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind_routes(
+        http.LOOPBACK,
+        port,
+        move routes,
+        .Some("/health"),
+        500u64,
+        .Some(25u64),
+    )?
+    let bound_port = srv.port()
+    handle.release()
+    write_line("streaming-server listening on http://127.0.0.1:$bound_port (/streaming, /approval)\n")
+    srv.run_with_http((), on_http)?
+    0u8
+}
+
+priv fn run_server() -> u8
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        run_server_inner()?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("streaming-server io error: $kind")
+            1u8
+        }
+        err => {
+            std.sys.Stdio.eprintln("streaming-server error: ${bsignalr_server.server_error_message(err)}")
+            1u8
+        }
+    }
+}
+
+/// Starts the streaming, upload, and bidirectional ClientResult SignalR server.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run_server()
+    }
+}

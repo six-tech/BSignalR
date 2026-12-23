@@ -1,0 +1,331 @@
+namespace ex_client_05_client
+
+@derive(std.Json, Eq, Show)
+priv struct IdentityInfo {
+    pub identity: str
+    pub role: str
+    pub scheme: str
+    pub authenticated: bool
+}
+
+@derive(std.Json, Eq, Show)
+priv struct HeaderSnapshot {
+    pub origin: str
+    pub client_app: str
+    pub correlation_id: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct SecuritySmokeReport {
+    pub ok: bool
+    pub unauth_rejected: bool
+    pub user_identity: str
+    pub origin_echo: str
+    pub client_app_echo: str
+    pub correlation_id_echo: str
+    pub user_admin_denied: bool
+    pub refresh_status_ok: bool
+    pub admin_after_refresh: str
+    pub basic_identity: str
+    pub direct_ws_echo: str
+    pub tls_note: str
+    pub error: str
+}
+
+priv struct DashboardState {
+    priv html: str
+    priv status_json: str
+}
+
+priv fn parse_port(env_name: str, default_port: u16) -> u16 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(env_name) else { return default_port }
+    let parsed: u64 = try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed { .. } => return default_port
+        std.Overflow { .. } => return default_port
+    }
+    if parsed > 65_535u64 { default_port } else { parsed.to_u16() }
+}
+
+priv fn parse_cli() -> (bool, Option<str>) needs { std.sys.Env } {
+    let args = std.os.args()
+    let smoke = false
+    let url: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--smoke" {
+            smoke = true
+        } else if args[i] == "--url" && i + 1u64 < args.len() {
+            url = .Some(args[i + 1u64].clone())
+            i += 1u64
+        }
+        i += 1u64
+    }
+    (smoke, url)
+}
+
+priv fn resolve_url(cli_url: Option<str>, fallback: str) -> str needs { std.sys.Env } {
+    let chosen: str = match cli_url {
+        .Some(u) => u.clone()
+        .None => std.sys.Env.var("SIGNALR_URL") ?? fallback.clone()
+    }
+    let trimmed = chosen.trim()
+    let end = trimmed.len()
+    while end > 0u64 && trimmed.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 { fallback.clone() } else { trimmed[0u64..end].clone() }
+}
+
+priv fn normalize_host(host: str) -> str {
+    if bsignalr_protocol.eq_ignore_case(host, "localhost") { "127.0.0.1" } else { host.clone() }
+}
+
+priv fn parse_host_port(base_url: str) -> (str, u16) fails { bsignalr_client.Error } {
+    let parsed = bsignalr_client.ConnectionConfiguration.from_url("$base_url/secure")?
+    (normalize_host(parsed.domain), parsed.port ?? 5105u16)
+}
+
+priv fn make_cfg(base_url: str, hub: str) -> bsignalr_client.ConnectionConfiguration fails { bsignalr_client.Error } {
+    let (host, port) = parse_host_port(base_url)?
+    let cfg = bsignalr_client.ConnectionConfiguration.new(host, hub)
+    cfg.unsecure()
+    cfg.with_port(port)
+    cfg.with_allow_private_ips(true)
+    cfg.with_protocol(.Json)
+    cfg.with_transports(bsignalr_protocol.Transports.web_sockets())
+    cfg.with_connect_timeout_ms(5_000u64)
+    cfg.with_handshake_timeout_ms(5_000u64)
+    cfg
+}
+
+priv fn send_refresh_post(port: u16, conn_token: str, bearer_token: str) -> bool
+    needs { std.sys.Net } {
+    let resp: str = try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let req = "POST /secure/refresh HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: Bearer $bearer_token\r\nX-SignalR-Connection-Token: $conn_token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let req_bytes: [u8] = req
+        let _ = std.sys.Net.send(fd, req_bytes)?
+        let out = std.bytes.Bytes.new()
+        loop {
+            let before = out.len()
+            let n = std.sys.Net.recv_upto(fd, mut out, 4096u64)?
+            if n == 0u64 || out.len() == before { break }
+        }
+        std.bytes.to_str(out.view_of())?
+    } catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    resp.contains("200 OK")
+}
+
+priv fn run_security_smoke(base_url: str) -> SecuritySmokeReport
+    needs { bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let report = SecuritySmokeReport {
+        ok: false
+        unauth_rejected: false
+        user_identity: ""
+        origin_echo: ""
+        client_app_echo: ""
+        correlation_id_echo: ""
+        user_admin_denied: false
+        refresh_status_ok: false
+        admin_after_refresh: ""
+        basic_identity: ""
+        direct_ws_echo: ""
+        tls_note: "plain loopback http/ws (pkg/tls is unaudited in Blood pre-alpha)"
+        error: ""
+    }
+    let res: Result<(), bsignalr_client.Error> = try {
+        let (_, port) = parse_host_port(base_url)?
+
+        // 1. Probe /strict without credentials -> expect HTTP 401 -> ErrorKind.Authentication.
+        let unauth_err: Option<bsignalr_client.Error> = provide { bsignalr_client.NoTokenProvider } {
+            try {
+                let uc = bsignalr_client.SignalRClient.new(make_cfg(base_url, "strict")?)?
+                defer bsignalr_client.SignalRClient.close(move uc)
+                uc.start_live()?
+                .None
+            } catch {
+                e => .Some(e)
+            }
+        }
+        if unauth_err is .Some(err) {
+            report.unauth_rejected = err.kind is .Authentication
+        }
+
+        // 2. Dynamic AccessTokenProvider (user role) + custom headers + AdminAction denial + refresh to admin.
+        provide { bsignalr_client.StaticTokenProvider("tok-user-v1") } {
+            let cfg = make_cfg(base_url, "secure")?
+            cfg.with_access_token_service()
+            cfg.with_header("Origin", "http://127.0.0.1")
+            cfg.with_header("X-Client-App", "bsignalr-ex05")
+            cfg.with_header("X-Correlation-Id", "corr-001")
+            let c = bsignalr_client.SignalRClient.new(cfg)?
+            defer bsignalr_client.SignalRClient.close(move c)
+            c.start_live()?
+
+            let who = c.invoke_json<IdentityInfo>("WhoAmI", [], 3_000u64)?
+            report.user_identity = who.identity.clone()
+
+            let hdrs = c.invoke_json<HeaderSnapshot>("InspectHeaders", [], 3_000u64)?
+            report.origin_echo = hdrs.origin.clone()
+            report.client_app_echo = hdrs.client_app.clone()
+            report.correlation_id_echo = hdrs.correlation_id.clone()
+
+            let denied_opt: Option<bsignalr_client.Error> = try {
+                let _ = c.invoke_json<str>("AdminAction", [bsignalr_protocol.Payload.from_json("rotate-keys")], 3_000u64)?
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            if denied_opt is .Some(derr) {
+                report.user_admin_denied = derr.kind is .Hub
+            }
+
+            let tok = c.connection_token() ?? ""
+            report.refresh_status_ok = send_refresh_post(port, tok, "tok-admin-v2")
+            report.admin_after_refresh = c.invoke_json<str>("AdminAction", [bsignalr_protocol.Payload.from_json("rotate-keys")], 3_000u64)?
+            c.disconnect()
+        }
+
+        // 3. HTTP Basic authentication on /secure.
+        provide { bsignalr_client.NoTokenProvider } {
+            let bcfg = make_cfg(base_url, "secure")?
+            bcfg.authenticate_basic("ops", .Some("signalr-demo"))
+            let bc = bsignalr_client.SignalRClient.new(bcfg)?
+            defer bsignalr_client.SignalRClient.close(move bc)
+            bc.start_live()?
+            let bwho = bc.invoke_json<IdentityInfo>("WhoAmI", [], 3_000u64)?
+            report.basic_identity = bwho.identity.clone()
+            bc.disconnect()
+        }
+
+        // 4. Direct ws:// skip_negotiation with dynamic AccessTokenProvider (service role) on /direct.
+        provide { bsignalr_client.StaticTokenProvider("tok-service-v1") } {
+            let dcfg = make_cfg(base_url, "direct")?
+            dcfg.with_access_token_service()
+            dcfg.set_skip_negotiation(true)
+            let dc = bsignalr_client.SignalRClient.new(dcfg)?
+            defer bsignalr_client.SignalRClient.close(move dc)
+            dc.start_live()?
+            report.direct_ws_echo = dc.invoke_json<str>("VerifyEcho", [bsignalr_protocol.Payload.from_json("direct-ws-ok")], 3_000u64)?
+            let _ = dc.invoke_json<str>("AdminAction", [bsignalr_protocol.Payload.from_json("ping")], 3_000u64)?
+            dc.disconnect()
+        }
+
+        report.ok = report.unauth_rejected
+            && report.user_identity == "Bearer:alice"
+            && report.origin_echo == "http://127.0.0.1"
+            && report.client_app_echo == "bsignalr-ex05"
+            && report.correlation_id_echo == "corr-001"
+            && report.user_admin_denied
+            && report.refresh_status_ok
+            && report.admin_after_refresh == "executed:rotate-keys"
+            && report.basic_identity == "Basic:ops"
+            && report.direct_ws_echo == "direct-ws-ok"
+        if !report.ok {
+            report.error = "one or more auth/header smoke assertions failed"
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if res is .Err(err) {
+        report.ok = false
+        report.error = err.message.clone()
+    }
+    report
+}
+
+priv fn load_html() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("WEB_ROOT") is .Some(root) {
+        let p = std.path.join(root.trim(), "index.html")
+        let opt: Option<str> = try std.sys.Fs.read_text(p)
+        if opt is .Some(content) {
+            return content
+        }
+    }
+    "<!doctype html><html><body><h1>05 - Auth and Custom Headers</h1><pre id=\"s\">loading</pre><script>fetch('/api/status').then(r=>r.text()).then(t=>s.textContent=t)</script></body></html>"
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } {
+    let bytes: [u8] = text
+    std.sys.Stdio.write_out(bytes) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout error: $kind")
+    }
+}
+
+priv fn on_dashboard_http(mut st: DashboardState, move req: bsignalr_server_http.DispatchRequest) -> Option<bsignalr_server_http.DispatchResponse> {
+    if !bsignalr_server.eq_ignore_ascii_case(req.method, "GET") {
+        return .None
+    }
+    if req.path == "/" || req.path == "/index.html" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "text/html; charset=utf-8", st.html))
+    }
+    if req.path == "/api/status" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", st.status_json))
+    }
+    .None
+}
+
+priv fn noop_frame_handler(_frame: bsignalr_server.RawFrame) -> Vec<bsignalr_server.RawFrame> {
+    []
+}
+
+priv fn serve_dashboard(json: str, default_port: u16) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, bsignalr_server.ServerError } {
+    let port = parse_port("CLIENT_PORT", default_port)
+    let html = load_html()
+    let mgr = bsignalr_server_http.HttpConnectionManager.new(bsignalr_server_http.ConnectionOptions.new())?
+    let cfg = bsignalr_server_http.SignalRServerConfig.new("/_internal", bsignalr_server_http.HttpConnectionDispatcherOptions.new())
+        .with_health_path("/health")
+    cfg.addr = http.LOOPBACK
+    cfg.port = port
+    let handler = bsignalr_server_http.LiveFrameHandler.custom(bsignalr_server_http.CustomFrameHandlerFn { handle: noop_frame_handler })
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind(cfg, move handler, move mgr)?
+    let bound_port = srv.port()
+    handle.release()
+    write_line("security-client dashboard listening on http://127.0.0.1:$bound_port/\n")
+    srv.run_with_http(DashboardState { html, status_json: json.clone() }, on_dashboard_http)?
+    0u8
+}
+
+priv fn run_client() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, bsignalr_client.ClientTransport, bsignalr_client.ClientHandler } {
+    let (smoke, cli_url) = parse_cli()
+    let base_url = resolve_url(cli_url, "http://127.0.0.1:5105")
+    let report = run_security_smoke(base_url)
+    let json = std.json.encode(report)
+    write_line("$json\n")
+    if smoke {
+        return if report.ok { 0u8 } else { 1u8 }
+    }
+    try {
+        serve_dashboard(json, 5205u16)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("security-client io error: $kind")
+            1u8
+        }
+        err => {
+            std.sys.Stdio.eprintln("security-client error: ${bsignalr_server.server_error_message(err)}")
+            1u8
+        }
+    }
+}
+
+/// Runs the auth, token-refresh, custom-headers, and direct-WS client (`--smoke` or dashboard mode).
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        bsignalr_client.NoopClientHandler,
+        bsignalr_client.NoopClientTransport,
+    } {
+        run_client()
+    }
+}

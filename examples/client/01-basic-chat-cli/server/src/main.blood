@@ -1,0 +1,258 @@
+namespace ex_client_01_server
+
+@derive(std.Json, Eq, Show)
+priv struct ServiceMetadata {
+    pub service: str
+    pub hub: str
+    pub protocol: str
+    pub status: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ChatEntry {
+    pub room: str
+    pub user: str
+    pub text: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct WhoAmIInfo {
+    pub connection_id: str
+    pub user: str
+    pub room: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct RoomStatsInfo {
+    pub room: str
+    pub connection_id: str
+    pub protocol: str
+    pub status: str
+}
+
+priv fn parse_port(env_name: str, default_port: u16) -> u16 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(env_name) else { return default_port }
+    let parsed: u64 = try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed { .. } => return default_port
+        std.Overflow { .. } => return default_port
+    }
+    if parsed > 65_535u64 { default_port } else { parsed.to_u16() }
+}
+
+priv fn decode_history(raw_opt: Option<str>) -> Vec<ChatEntry> {
+    let .Some(raw) = raw_opt else { return [] }
+    try { std.json.decode<Vec<ChatEntry>>(raw)? } catch {
+        std.json.Bad { .. } => []
+    }
+}
+
+priv fn chat_join_room(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 2u64 {
+        return .Err(.InvalidArguments { message: "JoinRoom expects (room, user)" })
+    }
+    let room = try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    let user = try { bsignalr_server.EncodedArg.decode<str>(args[1])? } catch { e => return .Err(e) }
+    ctx.context.set_item("room", std.json.encode(room))
+    ctx.context.set_item("user", std.json.encode(user))
+    ctx.add_to_group(ctx.context.connection_id(), room)
+    ctx.send_to(
+        .Group { group_name: room.clone() },
+        "UserJoined",
+        [bsignalr_server.EncodedArg.from_str(room), bsignalr_server.EncodedArg.from_str(user)],
+    )
+    .Ok(.Some(bsignalr_server.EncodedArg.from_str("joined:$room:$user")))
+}
+
+priv fn chat_leave_room(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 2u64 {
+        return .Err(.InvalidArguments { message: "LeaveRoom expects (room, user)" })
+    }
+    let room = try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    let user = try { bsignalr_server.EncodedArg.decode<str>(args[1])? } catch { e => return .Err(e) }
+    ctx.send_to(
+        .Group { group_name: room.clone() },
+        "UserLeft",
+        [bsignalr_server.EncodedArg.from_str(room), bsignalr_server.EncodedArg.from_str(user)],
+    )
+    ctx.remove_from_group(ctx.context.connection_id(), room)
+    .Ok(.Some(bsignalr_server.EncodedArg.from_str("left:$room")))
+}
+
+priv fn chat_send_message(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 3u64 {
+        return .Err(.InvalidArguments { message: "SendMessage expects (room, user, text)" })
+    }
+    let room = try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    let user = try { bsignalr_server.EncodedArg.decode<str>(args[1])? } catch { e => return .Err(e) }
+    let text = try { bsignalr_server.EncodedArg.decode<str>(args[2])? } catch { e => return .Err(e) }
+    if text.contains("forbidden") {
+        return .Err(bsignalr_server.hub_exception_err("Message blocked by moderation policy"))
+    }
+    let history = decode_history(ctx.context.get_item("history"))
+    history.push(ChatEntry { room: room.clone(), user: user.clone(), text: text.clone() })
+    let count = history.len()
+    ctx.context.set_item("history", std.json.encode(history))
+    ctx.context.set_item("room", std.json.encode(room))
+    ctx.context.set_item("user", std.json.encode(user))
+    ctx.send_to(
+        .Group { group_name: room.clone() },
+        "ReceiveMessage",
+        [
+            bsignalr_server.EncodedArg.from_str(room),
+            bsignalr_server.EncodedArg.from_str(user),
+            bsignalr_server.EncodedArg.from_str(text),
+        ],
+    )
+    .Ok(.Some(bsignalr_server.EncodedArg.from_str("sent:$count")))
+}
+
+priv fn extract_chat_user(req: bsignalr_server_http.DispatchRequest) -> (Option<bsignalr_server.ClaimsPrincipal>, bool) {
+    match req.header("x-chat-user") {
+        .Some(name) if !name.trim().is_empty() => {
+            (.Some(bsignalr_server.ClaimsPrincipal.with_user_id(name.trim())), true)
+        }
+        _ => (.None, false)
+    }
+}
+
+priv fn chat_whoami(
+    mut ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let user = ctx.context.user_identifier() ?? "anonymous"
+    let room = match ctx.context.get_http_context() {
+        .Some(hf) => hf.query.lookup("room") ?? "lobby"
+        .None => "lobby"
+    }
+    let info = WhoAmIInfo {
+        connection_id: ctx.context.connection_id()
+        user
+        room
+    }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(info)))
+}
+
+priv fn chat_room_stats(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let room = if args.is_empty() {
+        "lobby"
+    } else {
+        try { bsignalr_server.EncodedArg.decode<str>(args[0])? } catch { e => return .Err(e) }
+    }
+    let stats = RoomStatsInfo {
+        room
+        connection_id: ctx.context.connection_id()
+        protocol: bsignalr_protocol.protocol_name(.Json)
+        status: "active"
+    }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(stats)))
+}
+
+priv fn chat_get_history(
+    mut ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let history = decode_history(ctx.context.get_item("history"))
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(history)))
+}
+
+priv fn build_chat_hub(key: std.crypto.SipKey) -> bsignalr_server.HubDescriptor fails { bsignalr_server.ServerError } {
+    let b = bsignalr_server.HubBuilder.with_sip_key("ChatHub", key)
+    b.method("JoinRoom", chat_join_room)?
+    b.method("LeaveRoom", chat_leave_room)?
+    b.method("SendMessage", chat_send_message)?
+    b.method("WhoAmI", chat_whoami)?
+    b.method("RoomStats", chat_room_stats)?
+    b.method("GetHistory", chat_get_history)?
+    b.build()
+}
+
+priv fn on_http(mut _state: (), move req: bsignalr_server_http.DispatchRequest) -> Option<bsignalr_server_http.DispatchResponse> {
+    if bsignalr_server.eq_ignore_ascii_case(req.method, "GET") && req.path == "/" {
+        let meta = ServiceMetadata {
+            service: "chat-server"
+            hub: "/chat"
+            protocol: bsignalr_protocol.protocol_name(.Json)
+            status: "ready"
+        }
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", std.json.encode(meta)))
+    }
+    .None
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } {
+    let bytes: [u8] = text
+    std.sys.Stdio.write_out(bytes) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout error: $kind")
+    }
+}
+
+priv fn run_server_inner() -> u8
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, bsignalr_server.ServerError } {
+    let port = parse_port("PORT", 5101u16)
+    let key = match (try std.crypto.SipKey.random()) {
+        .Ok(k) => k
+        .Err(err) => {
+            std.sys.Stdio.eprintln("chat-server rng error: ${err.code}")
+            return 1u8
+        }
+    }
+    let desc = build_chat_hub(key)?
+    let cfg = bsignalr_server_http.SignalRServerConfig.new("/chat", bsignalr_server_http.HttpConnectionDispatcherOptions.new())
+        .with_health_path("/health")
+    cfg.addr = http.LOOPBACK
+    cfg.port = port
+    cfg.auth_hook = .Some(bsignalr_server_http.RequestAuthHook { extract: extract_chat_user })
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind_hub_with_config(
+        cfg,
+        move desc,
+        bsignalr_server.HubOptions.new(),
+        bsignalr_server.ServiceProvider.with_sip_key(key),
+    )?
+    let bound_port = srv.port()
+    handle.release()
+    write_line("chat-server listening on http://127.0.0.1:$bound_port/chat\n")
+    srv.run_with_http((), on_http)?
+    0u8
+}
+
+priv fn run_server() -> u8
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        run_server_inner()?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("chat-server io error: $kind")
+            1u8
+        }
+        err => {
+            std.sys.Stdio.eprintln("chat-server error: ${bsignalr_server.server_error_message(err)}")
+            1u8
+        }
+    }
+}
+
+/// Starts the live multi-user chat SignalR server.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run_server()
+    }
+}

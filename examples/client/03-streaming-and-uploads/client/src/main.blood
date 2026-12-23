@@ -1,0 +1,347 @@
+namespace ex_client_03_client
+
+@derive(std.Json, Eq, Show)
+priv struct PriceTick {
+    pub symbol: str
+    pub seq: i64
+    pub price: f64
+}
+
+@derive(Copy, std.Json, Eq, Show)
+priv struct SensorReading {
+    pub seq: u64
+    pub temp_c: f64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct UploadSummary {
+    pub sensor_id: str
+    pub count: u64
+    pub min_temp: f64
+    pub max_temp: f64
+    pub avg_temp: f64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct OrderRequest {
+    pub order_id: str
+    pub symbol: str
+    pub qty: i64
+    pub limit_price: f64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct OrderDecision {
+    pub order_id: str
+    pub approved: bool
+    pub reason: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct StreamingSmokeReport {
+    pub ok: bool
+    pub ticks_received: u64
+    pub early_cancel_ok: bool
+    pub post_cancel_ping: str
+    pub upload_count: u64
+    pub upload_avg_temp: f64
+    pub order_approved: bool
+    pub decision_echo: str
+    pub error: str
+}
+
+priv struct DashboardState {
+    priv html: str
+    priv status_json: str
+}
+
+priv layer RiskApprovalHandler: bsignalr_client.ClientHandler {
+    fn on_invoke(target: str, args: [bsignalr_protocol.Payload]) -> Option<bsignalr_protocol.Payload> fails { bsignalr_protocol.ProtocolError } {
+        if bsignalr_protocol.eq_ignore_case(target, "ApproveOrder") {
+            if args.len() != 1u64 {
+                fail bsignalr_protocol.serialization_err("ApproveOrder expects 1 OrderRequest argument")
+            }
+            let req = args[0].decode_json<OrderRequest>()?
+            let within_qty = req.qty <= 100i64
+            let within_price = req.limit_price <= 200.0
+            let approved = within_qty && within_price
+            let decision = OrderDecision {
+                order_id: req.order_id.clone()
+                approved
+                reason: if approved { "within-risk-limits" } else { "risk-limit-exceeded" }
+            }
+            return .Some(bsignalr_protocol.Payload.from_json(decision))
+        }
+        .None
+    }
+}
+
+priv fn parse_port(env_name: str, default_port: u16) -> u16 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(env_name) else { return default_port }
+    let parsed: u64 = try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed { .. } => return default_port
+        std.Overflow { .. } => return default_port
+    }
+    if parsed > 65_535u64 { default_port } else { parsed.to_u16() }
+}
+
+priv fn parse_cli() -> (bool, Option<str>) needs { std.sys.Env } {
+    let args = std.os.args()
+    let smoke = false
+    let url: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--smoke" {
+            smoke = true
+        } else if args[i] == "--url" && i + 1u64 < args.len() {
+            url = .Some(args[i + 1u64].clone())
+            i += 1u64
+        }
+        i += 1u64
+    }
+    (smoke, url)
+}
+
+priv fn resolve_url(cli_url: Option<str>, fallback: str) -> str needs { std.sys.Env } {
+    let chosen: str = match cli_url {
+        .Some(u) => u.clone()
+        .None => std.sys.Env.var("SIGNALR_URL") ?? fallback.clone()
+    }
+    let trimmed = chosen.trim()
+    let end = trimmed.len()
+    while end > 0u64 && trimmed.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 { fallback.clone() } else { trimmed[0u64..end].clone() }
+}
+
+priv fn normalize_host(host: str) -> str {
+    if bsignalr_protocol.eq_ignore_case(host, "localhost") { "127.0.0.1" } else { host.clone() }
+}
+
+priv fn make_cfg(base_url: str, hub: str) -> bsignalr_client.ConnectionConfiguration fails { bsignalr_client.Error } {
+    let parsed = bsignalr_client.ConnectionConfiguration.from_url("$base_url/$hub")?
+    let cfg = bsignalr_client.ConnectionConfiguration.new(normalize_host(parsed.domain), hub)
+    cfg.unsecure()
+    if parsed.port is .Some(p) {
+        cfg.with_port(p)
+    }
+    cfg.with_allow_private_ips(true)
+    cfg.with_protocol(.Json)
+    cfg.with_transports(bsignalr_protocol.Transports.web_sockets())
+    cfg.with_connect_timeout_ms(5_000u64)
+    cfg.with_handshake_timeout_ms(5_000u64)
+    cfg
+}
+
+priv fn wait_invocation(
+    mut client: bsignalr_client.SignalRClient,
+    stream: bsignalr_client.EventStream,
+    expected_target: str,
+    max_polls: u64,
+) -> Option<Vec<bsignalr_protocol.Payload>>
+    needs { bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    for _i in 0u64..max_polls {
+        while stream.try_next() is .Some(ev) {
+            if ev is .Invocation { target, args, .. } {
+                if target == expected_target {
+                    return .Some(args)
+                }
+            }
+        }
+        let _ = client.poll_once(250u64)?
+    }
+    while stream.try_next() is .Some(ev) {
+        if ev is .Invocation { target, args, .. } {
+            if target == expected_target {
+                return .Some(args)
+            }
+        }
+    }
+    .None
+}
+
+priv fn run_streaming_smoke(base_url: str) -> StreamingSmokeReport
+    needs { bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, bsignalr_client.AccessTokenProvider, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let report = StreamingSmokeReport {
+        ok: false
+        ticks_received: 0u64
+        early_cancel_ok: false
+        post_cancel_ping: ""
+        upload_count: 0u64
+        upload_avg_temp: 0.0
+        order_approved: false
+        decision_echo: ""
+        error: ""
+    }
+    let res: Result<(), bsignalr_client.Error> = try {
+        // 1. ServerStream download + early cancel + C->S upload batch on /streaming.
+        let sc = bsignalr_client.SignalRClient.new(make_cfg(base_url, "streaming")?)?
+        defer bsignalr_client.SignalRClient.close(move sc)
+        let ses = bsignalr_client.EventStream.new(64u64)
+        defer bsignalr_client.EventStream.close(move ses)
+        sc.attach_event_sink(ses.sink())
+        sc.start_live()?
+
+        let s1 = sc.start_server_stream("PriceTicks", [bsignalr_protocol.Payload.from_json("BSIG"), bsignalr_protocol.Payload.from_json(4i64)])?
+        for _p in 0u64..16u64 {
+            if s1.is_exhausted() { break }
+            sc.advance_stream(mut s1, 500u64)?
+            while s1.next_json<PriceTick>()? is .Some(_tick) {
+                report.ticks_received += 1u64
+            }
+        }
+
+        let s2 = sc.start_server_stream("PriceTicks", [bsignalr_protocol.Payload.from_json("BSIG"), bsignalr_protocol.Payload.from_json(50i64)])?
+        sc.cancel_stream(mut s2)?
+        report.early_cancel_ok = s2.cancelled
+        report.post_cancel_ping = sc.invoke_json<str>("Ping", [bsignalr_protocol.Payload.from_json("post-cancel")], 3_000u64)?
+
+        let writer = sc.start_upload_stream("UploadReadings", [bsignalr_protocol.Payload.from_json("rack-7")])?
+        let temps: [f64; 4] = [21.5, 22.0, 23.5, 25.0]
+        for i in 0u64..4u64 {
+            let item = SensorReading { seq: i + 1u64, temp_c: temps[i] }
+            sc.send_upload_item(mut writer, bsignalr_protocol.Payload.from_json(item))?
+        }
+        sc.complete_upload_stream(mut writer)?
+        let up_args = wait_invocation(mut sc, ses, "UploadComplete", 16u64)?
+        match up_args {
+            .Some(args) if !args.is_empty() => {
+                let summary = try { args[0].decode_json<UploadSummary>()? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+                report.upload_count = summary.count
+                report.upload_avg_temp = summary.avg_temp
+            }
+            _ => fail bsignalr_client.Error.protocol("missing UploadComplete callback")
+        }
+        sc.disconnect()
+
+        // 2. Bidirectional server->client ClientResult callback on /approval.
+        let ac = bsignalr_client.SignalRClient.new(make_cfg(base_url, "approval")?)?
+        defer bsignalr_client.SignalRClient.close(move ac)
+        let aes = bsignalr_client.EventStream.new(32u64)
+        defer bsignalr_client.EventStream.close(move aes)
+        ac.attach_event_sink(aes.sink())
+        ac.start_live()?
+        ac.send_raw("RequestOrderApproval", [])?
+        let dec_args = wait_invocation(mut ac, aes, "OrderDecision", 16u64)?
+        match dec_args {
+            .Some(args) if !args.is_empty() => {
+                let raw = try { args[0].decode_json<str>()? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+                report.decision_echo = raw.clone()
+                report.order_approved = raw.contains("\"approved\":true") && raw.contains("\"invocationId\":\"appr-1\"")
+            }
+            _ => fail bsignalr_client.Error.protocol("missing OrderDecision callback")
+        }
+        ac.disconnect()
+
+        report.ok = report.ticks_received == 4u64
+            && report.early_cancel_ok
+            && report.post_cancel_ping == "pong:post-cancel"
+            && report.upload_count == 4u64
+            && report.order_approved
+        if !report.ok {
+            report.error = "one or more streaming smoke assertions failed"
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if res is .Err(err) {
+        report.ok = false
+        report.error = err.message.clone()
+    }
+    report
+}
+
+priv fn load_html() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("WEB_ROOT") is .Some(root) {
+        let p = std.path.join(root.trim(), "index.html")
+        let opt: Option<str> = try std.sys.Fs.read_text(p)
+        if opt is .Some(content) {
+            return content
+        }
+    }
+    "<!doctype html><html><body><h1>03 - Streaming and Uploads</h1><pre id=\"s\">loading</pre><script>fetch('/api/status').then(r=>r.text()).then(t=>s.textContent=t)</script></body></html>"
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } {
+    let bytes: [u8] = text
+    std.sys.Stdio.write_out(bytes) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout error: $kind")
+    }
+}
+
+priv fn on_dashboard_http(mut st: DashboardState, move req: bsignalr_server_http.DispatchRequest) -> Option<bsignalr_server_http.DispatchResponse> {
+    if !bsignalr_server.eq_ignore_ascii_case(req.method, "GET") {
+        return .None
+    }
+    if req.path == "/" || req.path == "/index.html" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "text/html; charset=utf-8", st.html))
+    }
+    if req.path == "/api/status" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", st.status_json))
+    }
+    .None
+}
+
+priv fn noop_frame_handler(_frame: bsignalr_server.RawFrame) -> Vec<bsignalr_server.RawFrame> {
+    []
+}
+
+priv fn serve_dashboard(json: str, default_port: u16) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, bsignalr_server.ServerError } {
+    let port = parse_port("CLIENT_PORT", default_port)
+    let html = load_html()
+    let mgr = bsignalr_server_http.HttpConnectionManager.new(bsignalr_server_http.ConnectionOptions.new())?
+    let cfg = bsignalr_server_http.SignalRServerConfig.new("/_internal", bsignalr_server_http.HttpConnectionDispatcherOptions.new())
+        .with_health_path("/health")
+    cfg.addr = http.LOOPBACK
+    cfg.port = port
+    let handler = bsignalr_server_http.LiveFrameHandler.custom(bsignalr_server_http.CustomFrameHandlerFn { handle: noop_frame_handler })
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind(cfg, move handler, move mgr)?
+    let bound_port = srv.port()
+    handle.release()
+    write_line("streaming-client dashboard listening on http://127.0.0.1:$bound_port/\n")
+    srv.run_with_http(DashboardState { html, status_json: json.clone() }, on_dashboard_http)?
+    0u8
+}
+
+priv fn run_client() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, bsignalr_client.AccessTokenProvider } {
+    let (smoke, cli_url) = parse_cli()
+    let base_url = resolve_url(cli_url, "http://127.0.0.1:5103")
+    let report = run_streaming_smoke(base_url)
+    let json = std.json.encode(report)
+    write_line("$json\n")
+    if smoke {
+        return if report.ok { 0u8 } else { 1u8 }
+    }
+    try {
+        serve_dashboard(json, 5203u16)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("streaming-client io error: $kind")
+            1u8
+        }
+        err => {
+            std.sys.Stdio.eprintln("streaming-client error: ${bsignalr_server.server_error_message(err)}")
+            1u8
+        }
+    }
+}
+
+/// Runs the streaming, upload, and bidirectional ClientResult client (`--smoke` or dashboard mode).
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        bsignalr_client.NoTokenProvider,
+        RiskApprovalHandler,
+        bsignalr_client.NoopClientTransport,
+    } {
+        run_client()
+    }
+}

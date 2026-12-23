@@ -1,0 +1,366 @@
+namespace ex_client_01_client
+
+@derive(std.Json, Eq, Show)
+priv struct WhoAmIInfo {
+    pub connection_id: str
+    pub user: str
+    pub room: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct RoomStatsInfo {
+    pub room: str
+    pub connection_id: str
+    pub protocol: str
+    pub status: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ChatEntry {
+    pub room: str
+    pub user: str
+    pub text: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ChatSmokeReport {
+    pub ok: bool
+    pub room: str
+    pub bot_reply: str
+    pub whoami_user: str
+    pub room_status: str
+    pub transcript_count: u64
+    pub user_joined_seen: bool
+    pub callback_unregistered: bool
+    pub hub_exception_caught: bool
+    pub hub_exception_message: str
+    pub error: str
+}
+
+priv struct DashboardState {
+    priv html: str
+    priv status_json: str
+}
+
+priv fn parse_port(env_name: str, default_port: u16) -> u16 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(env_name) else { return default_port }
+    let parsed: u64 = try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed { .. } => return default_port
+        std.Overflow { .. } => return default_port
+    }
+    if parsed > 65_535u64 { default_port } else { parsed.to_u16() }
+}
+
+priv fn parse_cli() -> (bool, Option<str>) needs { std.sys.Env } {
+    let args = std.os.args()
+    let smoke = false
+    let url: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--smoke" {
+            smoke = true
+        } else if args[i] == "--url" && i + 1u64 < args.len() {
+            url = .Some(args[i + 1u64].clone())
+            i += 1u64
+        }
+        i += 1u64
+    }
+    (smoke, url)
+}
+
+priv fn resolve_url(cli_url: Option<str>, fallback: str) -> str needs { std.sys.Env } {
+    let chosen: str = match cli_url {
+        .Some(u) => u.clone()
+        .None => std.sys.Env.var("SIGNALR_URL") ?? fallback.clone()
+    }
+    let trimmed = chosen.trim()
+    let end = trimmed.len()
+    while end > 0u64 && trimmed.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 { fallback.clone() } else { trimmed[0u64..end].clone() }
+}
+
+priv fn normalize_host(host: str) -> str {
+    if bsignalr_protocol.eq_ignore_case(host, "localhost") { "127.0.0.1" } else { host.clone() }
+}
+
+priv fn make_cfg(base_url: str, hub: str, user: str) -> bsignalr_client.ConnectionConfiguration fails { bsignalr_client.Error } {
+    let parsed = bsignalr_client.ConnectionConfiguration.from_url("$base_url/$hub")?
+    let cfg = bsignalr_client.ConnectionConfiguration.new(normalize_host(parsed.domain), hub)
+    cfg.unsecure()
+    if parsed.port is .Some(p) {
+        cfg.with_port(p)
+    }
+    cfg.with_allow_private_ips(true)
+    cfg.with_protocol(.Json)
+    cfg.with_transports(bsignalr_protocol.Transports.web_sockets())
+    cfg.with_connect_timeout_ms(5_000u64)
+    cfg.with_handshake_timeout_ms(5_000u64)
+    cfg.with_header("X-Chat-User", user)
+    cfg
+}
+
+priv fn wait_invocation(
+    mut client: bsignalr_client.SignalRClient,
+    stream: bsignalr_client.EventStream,
+    expected_target: str,
+    max_polls: u64,
+) -> Option<Vec<bsignalr_protocol.Payload>>
+    needs { bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { bsignalr_client.Error } {
+    for _i in 0u64..max_polls {
+        while stream.try_next() is .Some(ev) {
+            if ev is .Invocation { target, args, .. } {
+                if target == expected_target {
+                    return .Some(args)
+                }
+            }
+        }
+        let _ = client.poll_once(250u64)?
+    }
+    while stream.try_next() is .Some(ev) {
+        if ev is .Invocation { target, args, .. } {
+            if target == expected_target {
+                return .Some(args)
+            }
+        }
+    }
+    .None
+}
+
+priv fn run_chat_smoke(base_url: str) -> ChatSmokeReport
+    needs { bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, bsignalr_client.AccessTokenProvider, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let report = ChatSmokeReport {
+        ok: false
+        room: "lobby"
+        bot_reply: ""
+        whoami_user: ""
+        room_status: ""
+        transcript_count: 0u64
+        user_joined_seen: false
+        callback_unregistered: false
+        hub_exception_caught: false
+        hub_exception_message: ""
+        error: ""
+    }
+    let res: Result<(), bsignalr_client.Error> = try {
+        let alice = bsignalr_client.SignalRClient.new(make_cfg(base_url, "chat", "alice")?)?
+        defer bsignalr_client.SignalRClient.close(move alice)
+        let alice_es = bsignalr_client.EventStream.new(64u64)
+        defer bsignalr_client.EventStream.close(move alice_es)
+        alice.attach_event_sink(alice_es.sink())
+        let _reg_id = alice.register_callback("ReceiveMessage")
+        alice.start_live()?
+
+        let bot = bsignalr_client.SignalRClient.new(make_cfg(base_url, "chat", "blood-bot")?)?
+        defer bsignalr_client.SignalRClient.close(move bot)
+        let bot_es = bsignalr_client.EventStream.new(64u64)
+        defer bsignalr_client.EventStream.close(move bot_es)
+        bot.attach_event_sink(bot_es.sink())
+        let _bot_reg = bot.register_callback("ReceiveMessage")
+        bot.start_live()?
+
+        let _ = alice.invoke_json<str>("JoinRoom", [bsignalr_protocol.Payload.from_json("lobby"), bsignalr_protocol.Payload.from_json("alice")], 3_000u64)?
+        let _ = bot.invoke_json<str>("JoinRoom", [bsignalr_protocol.Payload.from_json("lobby"), bsignalr_protocol.Payload.from_json("blood-bot")], 3_000u64)?
+
+        let joined = wait_invocation(mut alice, alice_es, "UserJoined", 16u64)?
+        report.user_joined_seen = joined.is_some()
+
+        let _ = alice.invoke_json<str>(
+            "SendMessage",
+            [
+                bsignalr_protocol.Payload.from_json("lobby"),
+                bsignalr_protocol.Payload.from_json("alice"),
+                bsignalr_protocol.Payload.from_json("hello lobby"),
+            ],
+            3_000u64,
+        )?
+
+        let bot_msg = wait_invocation(mut bot, bot_es, "ReceiveMessage", 16u64)?
+        let heard = match bot_msg {
+            .Some(args) if args.len() >= 3u64 => try { args[2].decode_json<str>()? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+            _ => fail bsignalr_client.Error.protocol("blood-bot did not receive ReceiveMessage")
+        }
+        report.transcript_count += 1u64
+
+        let _ = bot.invoke_json<str>(
+            "SendMessage",
+            [
+                bsignalr_protocol.Payload.from_json("lobby"),
+                bsignalr_protocol.Payload.from_json("blood-bot"),
+                bsignalr_protocol.Payload.from_json("bot-ack: $heard"),
+            ],
+            3_000u64,
+        )?
+
+        let alice_reply_args: Option<Vec<bsignalr_protocol.Payload>> = .None
+        for _p in 0u64..16u64 {
+            let candidate = wait_invocation(mut alice, alice_es, "ReceiveMessage", 1u64)?
+            if candidate is .Some(args) {
+                if args.len() >= 3u64 {
+                    let sender = try { args[1].decode_json<str>()? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+                    if sender == "blood-bot" {
+                        alice_reply_args = .Some(args)
+                        break
+                    }
+                }
+            }
+        }
+        report.bot_reply = match alice_reply_args {
+            .Some(args) if args.len() >= 3u64 => {
+                report.transcript_count += 1u64
+                try { args[2].decode_json<str>()? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+            }
+            _ => fail bsignalr_client.Error.protocol("alice did not receive reply from blood-bot")
+        }
+
+        let who = alice.invoke_json<WhoAmIInfo>("WhoAmI", [], 3_000u64)?
+        report.whoami_user = who.user.clone()
+
+        let stats = alice.invoke_json<RoomStatsInfo>("RoomStats", [bsignalr_protocol.Payload.from_json("lobby")], 3_000u64)?
+        report.room_status = stats.status.clone()
+
+        let _hist = alice.invoke_json<Vec<ChatEntry>>("GetHistory", [], 3_000u64)?
+
+        alice.unregister_callbacks("ReceiveMessage")
+        report.callback_unregistered = true
+
+        let mod_err: Option<bsignalr_client.Error> = try {
+            let _ = alice.invoke_json<str>(
+                "SendMessage",
+                [
+                    bsignalr_protocol.Payload.from_json("lobby"),
+                    bsignalr_protocol.Payload.from_json("alice"),
+                    bsignalr_protocol.Payload.from_json("forbidden word"),
+                ],
+                3_000u64,
+            )?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        if mod_err is .Some(err) {
+            if err.kind is .Hub {
+                report.hub_exception_caught = true
+                report.hub_exception_message = err.message.clone()
+            }
+        }
+
+        let _ = alice.invoke_json<str>("LeaveRoom", [bsignalr_protocol.Payload.from_json("lobby"), bsignalr_protocol.Payload.from_json("alice")], 3_000u64)?
+        let _ = bot.invoke_json<str>("LeaveRoom", [bsignalr_protocol.Payload.from_json("lobby"), bsignalr_protocol.Payload.from_json("blood-bot")], 3_000u64)?
+        alice.disconnect()
+        bot.disconnect()
+
+        report.ok = report.user_joined_seen
+            && report.bot_reply == "bot-ack: hello lobby"
+            && report.whoami_user == "alice"
+            && report.room_status == "active"
+            && report.transcript_count == 2u64
+            && report.callback_unregistered
+            && report.hub_exception_caught
+        if !report.ok {
+            report.error = "one or more chat smoke assertions failed"
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if res is .Err(err) {
+        report.ok = false
+        report.error = err.message.clone()
+    }
+    report
+}
+
+priv fn load_html() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("WEB_ROOT") is .Some(root) {
+        let p = std.path.join(root.trim(), "index.html")
+        let opt: Option<str> = try std.sys.Fs.read_text(p)
+        if opt is .Some(content) {
+            return content
+        }
+    }
+    "<!doctype html><html><body><h1>01 - Basic Chat Client</h1><pre id=\"s\">loading</pre><script>fetch('/api/status').then(r=>r.text()).then(t=>s.textContent=t)</script></body></html>"
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } {
+    let bytes: [u8] = text
+    std.sys.Stdio.write_out(bytes) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout error: $kind")
+    }
+}
+
+priv fn on_dashboard_http(mut st: DashboardState, move req: bsignalr_server_http.DispatchRequest) -> Option<bsignalr_server_http.DispatchResponse> {
+    if !bsignalr_server.eq_ignore_ascii_case(req.method, "GET") {
+        return .None
+    }
+    if req.path == "/" || req.path == "/index.html" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "text/html; charset=utf-8", st.html))
+    }
+    if req.path == "/api/status" {
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", st.status_json))
+    }
+    .None
+}
+
+priv fn noop_frame_handler(_frame: bsignalr_server.RawFrame) -> Vec<bsignalr_server.RawFrame> {
+    []
+}
+
+priv fn serve_dashboard(json: str, default_port: u16) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, bsignalr_server.ServerError } {
+    let port = parse_port("CLIENT_PORT", default_port)
+    let html = load_html()
+    let mgr = bsignalr_server_http.HttpConnectionManager.new(bsignalr_server_http.ConnectionOptions.new())?
+    let cfg = bsignalr_server_http.SignalRServerConfig.new("/_internal", bsignalr_server_http.HttpConnectionDispatcherOptions.new())
+        .with_health_path("/health")
+    cfg.addr = http.LOOPBACK
+    cfg.port = port
+    let handler = bsignalr_server_http.LiveFrameHandler.custom(bsignalr_server_http.CustomFrameHandlerFn { handle: noop_frame_handler })
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind(cfg, move handler, move mgr)?
+    let bound_port = srv.port()
+    handle.release()
+    write_line("chat-client dashboard listening on http://127.0.0.1:$bound_port/\n")
+    srv.run_with_http(DashboardState { html, status_json: json.clone() }, on_dashboard_http)?
+    0u8
+}
+
+priv fn run_client() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, bsignalr_client.AccessTokenProvider } {
+    let (smoke, cli_url) = parse_cli()
+    let base_url = resolve_url(cli_url, "http://127.0.0.1:5101")
+    let report = run_chat_smoke(base_url)
+    let json = std.json.encode(report)
+    write_line("$json\n")
+    if smoke {
+        return if report.ok { 0u8 } else { 1u8 }
+    }
+    try {
+        serve_dashboard(json, 5201u16)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("chat-client io error: $kind")
+            1u8
+        }
+        err => {
+            std.sys.Stdio.eprintln("chat-client error: ${bsignalr_server.server_error_message(err)}")
+            1u8
+        }
+    }
+}
+
+/// Runs the multi-user live chat SignalR client (`--smoke` or dashboard server mode).
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        bsignalr_client.NoTokenProvider,
+        bsignalr_client.NoopClientHandler,
+        bsignalr_client.NoopClientTransport,
+    } {
+        run_client()
+    }
+}

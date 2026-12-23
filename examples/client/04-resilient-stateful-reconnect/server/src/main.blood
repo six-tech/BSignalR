@@ -1,0 +1,198 @@
+namespace ex_client_04_server
+
+@derive(std.Json, Eq, Show)
+priv struct ServiceMetadata {
+    pub service: str
+    pub hubs: Vec<str>
+    pub protocol: str
+    pub status: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct SequenceAck {
+    pub seq: i64
+    pub label: str
+    pub connection_id: str
+    pub recorded_count: u64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct HubStatusInfo {
+    pub connection_id: str
+    pub recorded_count: u64
+    pub status: str
+}
+
+priv fn parse_port(env_name: str, default_port: u16) -> u16 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(env_name) else { return default_port }
+    let parsed: u64 = try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed { .. } => return default_port
+        std.Overflow { .. } => return default_port
+    }
+    if parsed > 65_535u64 { default_port } else { parsed.to_u16() }
+}
+
+priv fn load_count(ctx: bsignalr_server.HubMethodContext) -> u64 {
+    match ctx.context.get_item("recorded_count") {
+        .Some(raw) => try { std.json.decode<u64>(raw)? } catch { std.json.Bad { .. } => 0u64 }
+        .None => 0u64
+    }
+}
+
+priv fn res_echo(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.is_empty() {
+        return .Ok(.Some(bsignalr_server.EncodedArg.from_str("")))
+    }
+    .Ok(.Some(args[0].duplicate()))
+}
+
+priv fn res_record_sequence(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.len() != 2u64 {
+        return .Err(.InvalidArguments { message: "RecordSequence expects (seq, label)" })
+    }
+    let seq = try { bsignalr_server.EncodedArg.decode<i64>(args[0])? } catch { e => return .Err(e) }
+    let label = try { bsignalr_server.EncodedArg.decode<str>(args[1])? } catch { e => return .Err(e) }
+    let count = load_count(ctx) + 1u64
+    ctx.context.set_item("recorded_count", std.json.encode(count))
+    let ack = SequenceAck {
+        seq
+        label
+        connection_id: ctx.context.connection_id()
+        recorded_count: count
+    }
+    ctx.send_to(
+        .Single { connection_id: ctx.context.connection_id() },
+        "SequenceEvent",
+        [bsignalr_server.EncodedArg.from_json(ack)],
+    )
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(ack)))
+}
+
+priv fn res_hub_status(
+    mut ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let info = HubStatusInfo {
+        connection_id: ctx.context.connection_id()
+        recorded_count: load_count(ctx)
+        status: "healthy"
+    }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_json(info)))
+}
+
+priv fn build_resilient_hub(name: str, key: std.crypto.SipKey) -> bsignalr_server.HubDescriptor fails { bsignalr_server.ServerError } {
+    let b = bsignalr_server.HubBuilder.with_sip_key(name, key)
+    b.method("Echo", res_echo)?
+    b.method("RecordSequence", res_record_sequence)?
+    b.method("HubStatus", res_hub_status)?
+    b.build()
+}
+
+priv fn on_http(mut _state: (), move req: bsignalr_server_http.DispatchRequest) -> Option<bsignalr_server_http.DispatchResponse> {
+    if bsignalr_server.eq_ignore_ascii_case(req.method, "GET") && req.path == "/" {
+        let meta = ServiceMetadata {
+            service: "resilient-server"
+            hubs: ["/resilient", "/standard"]
+            protocol: bsignalr_protocol.protocol_name(.Json)
+            status: "ready"
+        }
+        return .Some(bsignalr_server_http.DispatchResponse.text(200u16, "application/json", std.json.encode(meta)))
+    }
+    .None
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } {
+    let bytes: [u8] = text
+    std.sys.Stdio.write_out(bytes) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("stdout error: $kind")
+    }
+}
+
+priv fn run_server_inner() -> u8
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, bsignalr_server.ServerError } {
+    let port = parse_port("PORT", 5104u16)
+    let key = match (try std.crypto.SipKey.random()) {
+        .Ok(k) => k
+        .Err(err) => {
+            std.sys.Stdio.eprintln("resilient-server rng error: ${err.code}")
+            return 1u8
+        }
+    }
+    let desc_res = build_resilient_hub("ResilientHub", key)?
+    let desc_std = build_resilient_hub("StandardHub", key)?
+    let opts_res = bsignalr_server_http.HttpConnectionDispatcherOptions.new()
+    opts_res.allow_stateful_reconnects = true
+    let route_res = bsignalr_server_http.SignalRRoute.new_hub(
+        "/resilient",
+        opts_res,
+        bsignalr_server_http.ConnectionOptions.new(),
+        move desc_res,
+        bsignalr_server.HubOptions.new(),
+        bsignalr_server.ServiceProvider.with_sip_key(key),
+    )?
+    let opts_std = bsignalr_server_http.HttpConnectionDispatcherOptions.new()
+    opts_std.allow_stateful_reconnects = false
+    let route_std = match (try bsignalr_server_http.SignalRRoute.new_hub(
+        "/standard",
+        opts_std,
+        bsignalr_server_http.ConnectionOptions.new(),
+        move desc_std,
+        bsignalr_server.HubOptions.new(),
+        bsignalr_server.ServiceProvider.with_sip_key(key),
+    )) {
+        .Ok(r) => move r
+        .Err(err) => {
+            route_res.release()
+            fail err
+        }
+    }
+    let routes: Vec<bsignalr_server_http.SignalRRoute> = Vec.new_linear<bsignalr_server_http.SignalRRoute>()
+    routes.push(move route_res)
+    routes.push(move route_std)
+    let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind_routes(
+        http.LOOPBACK,
+        port,
+        move routes,
+        .Some("/health"),
+        500u64,
+        .Some(25u64),
+    )?
+    let bound_port = srv.port()
+    handle.release()
+    write_line("resilient-server listening on http://127.0.0.1:$bound_port (/resilient, /standard)\n")
+    srv.run_with_http((), on_http)?
+    0u8
+}
+
+priv fn run_server() -> u8
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        run_server_inner()?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("resilient-server io error: $kind")
+            1u8
+        }
+        err => {
+            std.sys.Stdio.eprintln("resilient-server error: ${bsignalr_server.server_error_message(err)}")
+            1u8
+        }
+    }
+}
+
+/// Starts the resilient stateful-reconnect comparison SignalR server.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run_server()
+    }
+}
