@@ -1,0 +1,314 @@
+/// Long Polling server transport (`GET` poll, `POST` send, `DELETE` terminate) and
+/// `DefaultTransportFactory`, matching ASP.NET Core's `LongPollingServerTransport`.
+namespace bsignalr_server_http
+
+/// Outcome of a single Long Polling `GET` request.
+@derive(Eq, Show)
+pub struct LongPollingResponse {
+    /// HTTP status code: `200` (data or poll timeout) or `204` (channel complete / closed / superseded).
+    pub status: u16
+    /// Concatenated response payload bytes.
+    pub body: Vec<u8>
+    /// Whether `Cache-Control: no-cache, no-store` headers were applied.
+    pub has_no_cache_headers: bool
+}
+
+/// Server-side Long Polling transport driver.
+@derive(Copy, Eq, Show)
+pub struct LongPollingTransport {
+    priv options: LongPollingOptions
+}
+
+/// Creates a new `LongPollingTransport` with `options`.
+pub fn LongPollingTransport.new(options: LongPollingOptions) -> LongPollingTransport {
+    LongPollingTransport { options }
+}
+
+/// Creates a new `LongPollingTransport` with exact ASP.NET Core defaults.
+pub fn LongPollingTransport.default() -> LongPollingTransport {
+    LongPollingTransport { options: LongPollingOptions.new() }
+}
+
+/// Returns the configured poll timeout in milliseconds.
+pub fn LongPollingTransport.poll_timeout_ms(t: LongPollingTransport) -> u64 {
+    t.options.poll_timeout_ms
+}
+
+/// Executes a single Long Polling receive cycle against a `Receiver<Vec<u8>>` using
+/// `std.sync.IoSlot` + `std.sync.wait_any`, returning `204` when closed, `200` empty on timeout,
+/// or `200` with all immediately available payloads concatenated.
+pub fn LongPollingTransport.poll_once(
+    t: LongPollingTransport,
+    move rx: std.sync.Receiver<Vec<u8>>,
+) -> LongPollingResponse needs { std.sys.Poll } {
+    // Drain any already-buffered frames before parking in `wait_any` so closed-with-data
+    // channels always return `200 OK` with their buffered bytes (never `204`).
+    match rx.try_recv() {
+        .Ok(first) => {
+            let body: Vec<u8> = bsignalr_server.copy_bytes(first.view_of())
+            loop {
+                match rx.try_recv() {
+                    .Ok(next) => body.push_bytes(next.view_of())
+                    .Err(_) => break
+                }
+            }
+            rx.release()
+            return LongPollingResponse {
+                status: 200u16
+                body
+                has_no_cache_headers: true
+            }
+        }
+        .Err(.Closed) => {
+            rx.release()
+            return LongPollingResponse {
+                status: 204u16
+                body: []
+                has_no_cache_headers: true
+            }
+        }
+        .Err(.Empty) => ()
+    }
+
+    let slot = std.sync.IoSlot.new()
+    let data_chan = slot.chan<Vec<u8>>(rx)
+    let sources: [std.sync.WaitSource; 1] = [data_chan.source()]
+    let deadline_ns: u64 = std.sync.wait_clock_ns() + t.options.poll_timeout_ms * 1_000_000u64
+
+    let wait_res: Option<Option<u32>> = try std.sync.wait_any(mut slot, sources, .Some(deadline_ns))
+    let resp: LongPollingResponse = match wait_res {
+        .Some(.None) => LongPollingResponse {
+            status: 200u16
+            body: []
+            has_no_cache_headers: true
+        }
+        .Some(.Some(_)) => match slot.chan_recv(data_chan) {
+            .Ok(first) => {
+                let body: Vec<u8> = bsignalr_server.copy_bytes(first.view_of())
+                loop {
+                    match slot.chan_recv(data_chan) {
+                        .Ok(next) => body.push_bytes(next.view_of())
+                        .Err(_) => break
+                    }
+                }
+                LongPollingResponse {
+                    status: 200u16
+                    body
+                    has_no_cache_headers: true
+                }
+            }
+            .Err(.Closed) => LongPollingResponse {
+                status: 204u16
+                body: []
+                has_no_cache_headers: true
+            }
+            .Err(.Empty) => LongPollingResponse {
+                status: 200u16
+                body: []
+                has_no_cache_headers: true
+            }
+        }
+        .None => LongPollingResponse {
+            status: 204u16
+            body: []
+            has_no_cache_headers: true
+        }
+    }
+
+    let _ = slot.remove_chan(move data_chan)
+    if (try slot.close()) is .Err(_) { () }
+    rx.release()
+    resp
+}
+
+/// Executes a Long Polling receive cycle against `rx` with a `cancel_rx` channel for
+/// supersede/termination cancellation using `std.sync.IoSlot` + `std.sync.wait_any`.
+pub fn LongPollingTransport.poll_raw_frames(
+    t: LongPollingTransport,
+    move rx: std.sync.Receiver<bsignalr_server.RawFrame>,
+    move cancel_rx: std.sync.Receiver<()>,
+) -> LongPollingResponse needs { std.sys.Poll } {
+    if cancel_rx.is_closed() {
+        rx.release()
+        cancel_rx.release()
+        return LongPollingResponse {
+            status: 204u16
+            body: []
+            has_no_cache_headers: true
+        }
+    }
+    match cancel_rx.try_recv() {
+        .Ok(()) => {
+            rx.release()
+            cancel_rx.release()
+            return LongPollingResponse {
+                status: 204u16
+                body: []
+                has_no_cache_headers: true
+            }
+        }
+        .Err(.Closed) => {
+            rx.release()
+            cancel_rx.release()
+            return LongPollingResponse {
+                status: 204u16
+                body: []
+                has_no_cache_headers: true
+            }
+        }
+        .Err(.Empty) => ()
+    }
+
+    match rx.try_recv() {
+        .Ok(first) => {
+            let body: Vec<u8> = first.to_bytes()
+            loop {
+                match rx.try_recv() {
+                    .Ok(next) => {
+                        let nb = next.to_bytes()
+                        body.push_bytes(nb.view_of())
+                    }
+                    .Err(_) => break
+                }
+            }
+            rx.release()
+            cancel_rx.release()
+            return LongPollingResponse {
+                status: 200u16
+                body
+                has_no_cache_headers: true
+            }
+        }
+        .Err(.Closed) => {
+            rx.release()
+            cancel_rx.release()
+            return LongPollingResponse {
+                status: 204u16
+                body: []
+                has_no_cache_headers: true
+            }
+        }
+        .Err(.Empty) => ()
+    }
+
+    let slot = std.sync.IoSlot.new()
+    let data_chan = slot.chan<bsignalr_server.RawFrame>(rx)
+    let cancel_chan = slot.chan<()>(cancel_rx)
+    let sources: [std.sync.WaitSource; 2] = [cancel_chan.source(), data_chan.source()]
+    let deadline_ns: u64 = std.sync.wait_clock_ns() + t.options.poll_timeout_ms * 1_000_000u64
+
+    let wait_res: Option<Option<u32>> = try std.sync.wait_any(mut slot, sources, .Some(deadline_ns))
+    let resp: LongPollingResponse = match wait_res {
+        .Some(.None) => LongPollingResponse {
+            status: 200u16
+            body: []
+            has_no_cache_headers: true
+        }
+        .Some(.Some(0u32)) => LongPollingResponse {
+            status: 204u16
+            body: []
+            has_no_cache_headers: true
+        }
+        .Some(.Some(_)) => match slot.chan_recv(data_chan) {
+            .Ok(first) => {
+                let body: Vec<u8> = first.to_bytes()
+                loop {
+                    match slot.chan_recv(data_chan) {
+                        .Ok(next) => {
+                            let nb = next.to_bytes()
+                            body.push_bytes(nb.view_of())
+                        }
+                        .Err(_) => break
+                    }
+                }
+                LongPollingResponse {
+                    status: 200u16
+                    body
+                    has_no_cache_headers: true
+                }
+            }
+            .Err(.Closed) => LongPollingResponse {
+                status: 204u16
+                body: []
+                has_no_cache_headers: true
+            }
+            .Err(.Empty) => LongPollingResponse {
+                status: 200u16
+                body: []
+                has_no_cache_headers: true
+            }
+        }
+        .None => LongPollingResponse {
+            status: 204u16
+            body: []
+            has_no_cache_headers: true
+        }
+    }
+
+    let _ = slot.remove_chan(move data_chan)
+    let _ = slot.remove_chan(move cancel_chan)
+    if (try slot.close()) is .Err(_) { () }
+    rx.release()
+    cancel_rx.release()
+    resp
+}
+
+/// Transport selection helper matching ASP.NET Core's `DefaultTransportFactory`.
+@derive(Copy, Eq, Show)
+pub struct DefaultTransportFactory {
+    priv requested_transports: bsignalr_protocol.Transports
+    priv has_http_client: bool
+    priv websockets_supported: bool
+}
+
+/// Creates a `DefaultTransportFactory`, rejecting non-WebSockets transports when `factory_options.has_http_client` is `false`.
+pub fn DefaultTransportFactory.new(
+    requested_transports: bsignalr_protocol.Transports,
+    factory_options: TransportFactoryOptions,
+) -> DefaultTransportFactory fails { bsignalr_server.ServerError } {
+    let needs_http = requested_transports.contains(.ServerSentEvents)
+        || requested_transports.contains(.LongPolling)
+    if !factory_options.has_http_client && needs_http {
+        fail .ArgumentNull { param: "http_client" }
+    }
+    DefaultTransportFactory {
+        requested_transports
+        has_http_client: factory_options.has_http_client
+        websockets_supported: factory_options.websockets_supported
+    }
+}
+
+/// Returns whether an HTTP client is available for SSE and Long Polling.
+pub fn DefaultTransportFactory.has_http_client(f: DefaultTransportFactory) -> bool {
+    f.has_http_client
+}
+
+/// Selects the highest-priority transport available from `available_transports` matching `requested_format`.
+/// Note: Server-Sent Events is strictly `Text`-only (skipped for `Binary` / MessagePack).
+pub fn DefaultTransportFactory.create_transport(
+    f: DefaultTransportFactory,
+    available_transports: bsignalr_protocol.Transports,
+    requested_format: bsignalr_protocol.TransferFormat,
+) -> bsignalr_protocol.TransportKind fails { bsignalr_server.ServerError } {
+    if f.websockets_supported
+        && f.requested_transports.contains(.WebSockets)
+        && available_transports.contains(.WebSockets)
+    {
+        return .WebSockets
+    }
+
+    if f.requested_transports.contains(.ServerSentEvents)
+        && available_transports.contains(.ServerSentEvents)
+        && requested_format == .Text
+    {
+        return .ServerSentEvents
+    }
+
+    if f.requested_transports.contains(.LongPolling)
+        && available_transports.contains(.LongPolling)
+    {
+        return .LongPolling
+    }
+
+    fail .InvalidOperation { message: "No requested transports available on the server." }
+}

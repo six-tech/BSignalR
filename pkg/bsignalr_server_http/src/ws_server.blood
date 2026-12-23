@@ -1,0 +1,868 @@
+/// Pure-Blood RFC 6455 server WebSocket state machine (`WsServer`) layered over `pkg/http`'s
+/// `websocket_accept_key`, `ws_decode_frame`, `ws_encode_frame_into`, and linear `http.Duplex`,
+/// plus a single-owner full-duplex event loop over `std.sync.IoSlot` + `std.sync.wait_any`.
+namespace bsignalr_server_http
+
+/// Normal closure (RFC 6455 §7.4.1).
+pub const WS_CLOSE_NORMAL: u16 = 1000u16
+
+/// Protocol error (RFC 6455 §7.4.1).
+pub const WS_CLOSE_PROTOCOL_ERROR: u16 = 1002u16
+
+/// Invalid frame payload data such as invalid UTF-8 (RFC 6455 §7.4.1).
+pub const WS_CLOSE_INVALID_PAYLOAD: u16 = 1007u16
+
+/// Message too big to process (RFC 6455 §7.4.1).
+pub const WS_CLOSE_MESSAGE_TOO_BIG: u16 = 1009u16
+
+/// Internal server error (RFC 6455 §7.4.1).
+pub const WS_CLOSE_INTERNAL_ERROR: u16 = 1011u16
+
+priv const WS_MAX_CONTROL_BYTES: u64 = 125u64
+priv const WS_READ_CHUNK_BYTES: u64 = 16_384u64
+
+/// Computes the RFC 6455 `Sec-WebSocket-Accept` response header value for `sec_websocket_key`,
+/// delegating directly to `http.websocket_accept_key`.
+pub fn compute_websocket_accept_key(sec_websocket_key: str) -> str {
+    http.websocket_accept_key(sec_websocket_key)
+}
+
+/// Checks whether a comma-separated header value contains `target` (case-insensitive, trimmed).
+priv fn header_has_token_ci(value: str, target: str) -> bool {
+    let parts = value.split(",")
+    for i in 0..parts.len() {
+        let tok = parts[i].trim()
+        if bsignalr_server.eq_ignore_ascii_case(tok, target) {
+            return true
+        }
+    }
+    false
+}
+
+/// Looks up a header value case-insensitively inside a `Map<str, str>`.
+priv fn lookup_header_ci(headers: Map<str, str>, name: str) -> Option<str> {
+    if headers.get_view(name) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    let keys = headers.keys_view()
+    for i in 0..keys.len() {
+        if bsignalr_server.eq_ignore_ascii_case(keys[i], name) {
+            if headers.get_view(keys[i]) is .Some(v) {
+                return .Some(v.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+/// Detects whether an HTTP/1.1 Upgrade or HTTP/2 Extended CONNECT (RFC 8441) request is a
+/// WebSocket upgrade request.
+pub fn is_websocket_upgrade_headers(
+    method: str,
+    headers: Map<str, str>,
+    extended_connect_protocol: Option<str>,
+) -> bool {
+    if bsignalr_server.eq_ignore_ascii_case(method, "CONNECT") {
+        return match extended_connect_protocol {
+            .Some(proto) => bsignalr_server.eq_ignore_ascii_case(proto, "websocket")
+            .None => false
+        }
+    }
+    if !bsignalr_server.eq_ignore_ascii_case(method, "GET") {
+        return false
+    }
+    let has_upgrade = match lookup_header_ci(headers, "upgrade") {
+        .Some(v) => header_has_token_ci(v, "websocket")
+        .None => false
+    }
+    let has_conn_upgrade = match lookup_header_ci(headers, "connection") {
+        .Some(v) => header_has_token_ci(v, "upgrade")
+        .None => false
+    }
+    let has_key = match lookup_header_ci(headers, "sec-websocket-key") {
+        .Some(v) => !v.trim().is_empty()
+        .None => false
+    }
+    has_upgrade && has_conn_upgrade && has_key
+}
+
+/// Parses comma-separated `Sec-WebSocket-Protocol` offered values from one or more header values.
+pub fn parse_offered_sub_protocols(header_values: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..header_values.len() {
+        let parts = header_values[i].split(",")
+        for j in 0..parts.len() {
+            let trimmed = parts[j].trim()
+            if !trimmed.is_empty() {
+                out.push(trimmed)
+            }
+        }
+    }
+    out
+}
+
+/// Configuration for the sans-I/O RFC 6455 server state machine `WsServer`.
+@derive(Copy, Eq, Show)
+pub struct WsServerConfig {
+    /// Maximum incoming payload bytes for a single data frame (default 1 MiB).
+    pub max_frame_bytes: u64 = 1_048_576u64
+    /// Maximum total incoming payload bytes for a reassembled message (default 4 MiB).
+    pub max_message_bytes: u64 = 4_194_304u64
+    /// Automatically queue an unmasked Pong frame replying to client Pings (default true).
+    pub auto_pong: bool = true
+}
+
+/// Creates `WsServerConfig` with default RFC 6455 bounds.
+pub fn WsServerConfig.new() -> WsServerConfig {
+    WsServerConfig {
+        max_frame_bytes: 1_048_576u64
+        max_message_bytes: 4_194_304u64
+        auto_pong: true
+    }
+}
+
+/// Lifecycle phase of `WsServer`.
+@derive(Copy, Eq, Show)
+pub enum WsServerPhase {
+    Open
+    Closing
+    Closed
+}
+
+/// Protocol error surfaced by `WsServer`.
+@derive(Copy, Eq, Show)
+pub enum WsServerError {
+    /// RFC 6455 §5.1 requires every client-to-server frame to be masked.
+    UnmaskedClientFrame
+    FragmentedControl
+    ControlTooLarge { len: u64 }
+    UnexpectedContinuation
+    InterleavedDataFrame
+    InvalidUtf8
+    TooLarge { len: u64, max: u64 }
+    MalformedFrame
+    InvalidState
+}
+
+/// Returns the RFC 6455 close status code corresponding to a `WsServerError`.
+pub fn WsServerError.close_code(err: WsServerError) -> u16 {
+    match err {
+        .InvalidUtf8 => WS_CLOSE_INVALID_PAYLOAD
+        .TooLarge { .. } => WS_CLOSE_MESSAGE_TOO_BIG
+        _ => WS_CLOSE_PROTOCOL_ERROR
+    }
+}
+
+/// One event emitted by `WsServer.receive` or `WsServer.on_eof`.
+@derive(Eq, Show)
+pub enum WsServerEvent {
+    Message { message: http.WsMessage }
+    Ping { payload: Vec<u8> }
+    Pong { payload: Vec<u8> }
+    Closed { close: http.WsClosed }
+}
+
+@derive(Copy, Eq)
+priv enum WsDataKind {
+    Text
+    Binary
+}
+
+priv enum WsAssembly {
+    Idle
+    Collecting { kind: WsDataKind, buf: Vec<u8> }
+}
+
+/// Pure sans-I/O RFC 6455 server state machine (zero sockets, zero `unsafe`).
+/// Enforces client-masking bit, fragment reassembly, strict UTF-8 on text frames,
+/// auto-Pong, and reciprocal Close handshake.
+pub struct WsServer {
+    priv config: WsServerConfig
+    priv phase: WsServerPhase
+    priv assembly: WsAssembly
+    priv rx: std.bytes.Bytes
+    priv rx_at: u64
+    priv tx: std.bytes.Bytes
+}
+
+/// Creates a new `WsServer` in the `Open` phase, optionally seeded with trailing unread bytes
+/// already received after the HTTP/1.1 `101 Switching Protocols` request head.
+pub fn WsServer.new(config: WsServerConfig, trailing_bytes: [u8]) -> WsServer {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    if trailing_bytes.len() > 0u64 {
+        rx.push_bytes(trailing_bytes)
+    }
+    WsServer {
+        config
+        phase: .Open
+        assembly: .Idle
+        rx
+        rx_at: 0u64
+        tx: std.bytes.Bytes.new()
+    }
+}
+
+/// Returns the current `WsServerPhase`.
+pub fn WsServer.phase(s: WsServer) -> WsServerPhase {
+    s.phase
+}
+
+/// Returns the number of unread buffered bytes remaining.
+pub fn WsServer.buffered_len(s: WsServer) -> u64 {
+    if s.rx_at >= s.rx.len() { 0u64 } else { s.rx.len() - s.rx_at }
+}
+
+/// Appends raw bytes read from the upgraded stream into `s`'s decode buffer.
+pub fn WsServer.feed(mut s: WsServer, chunk: [u8]) {
+    if chunk.len() > 0u64 {
+        s.rx.push_bytes(chunk)
+    }
+}
+
+/// Returns whether outbound encoded server frames are queued to flush.
+pub fn WsServer.has_pending_tx(s: WsServer) -> bool {
+    s.tx.len() > 0u64
+}
+
+/// Takes and clears all queued outbound wire bytes encoded by `WsServer`.
+pub fn WsServer.take_tx(mut s: WsServer) -> std.bytes.Bytes {
+    std.mem.replace(mut s.tx, std.bytes.Bytes.new())
+}
+
+/// Encodes an unmasked server text frame into `s`'s outbound buffer.
+pub fn WsServer.send_text(mut s: WsServer, text: str) fails { WsServerError } {
+    if s.phase != .Open {
+        fail .InvalidState
+    }
+    let payload: [u8] = text
+    http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_TEXT, payload, .None)
+}
+
+/// Encodes an unmasked server binary frame into `s`'s outbound buffer.
+pub fn WsServer.send_binary(mut s: WsServer, data: [u8]) fails { WsServerError } {
+    if s.phase != .Open {
+        fail .InvalidState
+    }
+    http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_BINARY, data, .None)
+}
+
+/// Encodes an unmasked server Ping control frame (<= 125 bytes).
+pub fn WsServer.send_ping(mut s: WsServer, payload: [u8]) fails { WsServerError } {
+    if s.phase != .Open {
+        fail .InvalidState
+    }
+    if payload.len() > WS_MAX_CONTROL_BYTES {
+        fail .ControlTooLarge { len: payload.len() }
+    }
+    http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_PING, payload, .None)
+}
+
+/// Encodes an unmasked server Pong control frame (<= 125 bytes).
+pub fn WsServer.send_pong(mut s: WsServer, payload: [u8]) fails { WsServerError } {
+    if s.phase == .Closed {
+        fail .InvalidState
+    }
+    if payload.len() > WS_MAX_CONTROL_BYTES {
+        fail .ControlTooLarge { len: payload.len() }
+    }
+    http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_PONG, payload, .None)
+}
+
+priv fn encode_close_payload(code: u16, reason: str) -> Vec<u8> fails { WsServerError } {
+    let rb: [u8] = reason
+    if !http.WsClose.is_valid_send_code(code) {
+        fail .MalformedFrame
+    }
+    let total = 2u64 + rb.len()
+    if total > WS_MAX_CONTROL_BYTES {
+        fail .ControlTooLarge { len: total }
+    }
+    if !std.bytes.is_valid_utf8(rb) {
+        fail .InvalidUtf8
+    }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    out.push(((code >> 8) & 0xffu16).to_u8())
+    out.push((code & 0xffu16).to_u8())
+    out.push_bytes(rb)
+    out
+}
+
+/// Initiates a server-side Close handshake (transitions `Open` -> `Closing`).
+pub fn WsServer.send_close(mut s: WsServer, code: u16, reason: str) fails { WsServerError } {
+    if s.phase == .Closed {
+        return
+    }
+    if s.phase == .Closing {
+        return
+    }
+    let payload = encode_close_payload(code, reason)?
+    http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_CLOSE, payload.view_of(), .None)
+    s.phase = .Closing
+}
+
+/// Queues a protocol-error Close frame (best effort) and transitions to `Closed`.
+pub fn WsServer.fail_protocol(mut s: WsServer, err: WsServerError) {
+    if s.phase == .Open {
+        let code = err.close_code()
+        let p: [u8; 2] = [((code >> 8) & 0xffu16).to_u8(), (code & 0xffu16).to_u8()]
+        http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_CLOSE, p, .None)
+    }
+    s.assembly = .Idle
+    s.phase = .Closed
+}
+
+/// Signals an abrupt transport EOF before receiving a peer Close frame.
+pub fn WsServer.on_eof(mut s: WsServer) -> Option<WsServerEvent> {
+    if s.phase == .Closed {
+        return .None
+    }
+    s.assembly = .Idle
+    s.phase = .Closed
+    .Some(.Closed { close: .Abnormal })
+}
+
+priv fn compact_rx(mut s: WsServer) {
+    if s.rx_at == 0u64 {
+        return
+    }
+    if s.rx_at >= s.rx.len() {
+        s.rx = std.bytes.Bytes.new()
+        s.rx_at = 0u64
+        return
+    }
+    if s.rx_at >= 4096u64 || s.rx_at * 2u64 >= s.rx.len() {
+        let rem: Vec<u8> = bsignalr_server.copy_bytes(s.rx.view_range(s.rx_at, s.rx.len()))
+        let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem.len())
+        next.push_bytes(rem.view_of())
+        s.rx = move next
+        s.rx_at = 0u64
+    }
+}
+
+priv fn decode_close_from_payload(payload: [u8]) -> http.WsClose fails { WsServerError } {
+    if payload.len() == 0u64 {
+        return .NoStatus
+    }
+    if payload.len() < 2u64 {
+        fail .MalformedFrame
+    }
+    let code: u16 = (payload[0].to_u16() << 8) | payload[1].to_u16()
+    if !http.WsClose.is_valid_send_code(code) {
+        fail .MalformedFrame
+    }
+    let reason: str = if payload.len() == 2u64 {
+        ""
+    } else {
+        match (try std.bytes.to_str(payload[2..payload.len()])) {
+            .Ok(text) => text
+            .Err(_) => fail .InvalidUtf8
+        }
+    }
+    .Status { code, reason }
+}
+
+/// Attempts to decode the next complete event from `s`'s receive buffer.
+/// Returns `.None` when more bytes are needed.
+pub fn WsServer.next_event(mut s: WsServer) -> Option<WsServerEvent> fails { WsServerError } {
+    if s.phase == .Closed {
+        return .None
+    }
+    let max_frame = s.config.max_frame_bytes
+    loop {
+        if s.rx_at >= s.rx.len() {
+            compact_rx(mut s)
+            return .None
+        }
+        let view_rx: [u8] = s.rx.view_range(s.rx_at, s.rx.len())
+        let decoded = http.ws_decode_frame(view_rx, max_frame)
+        match decoded {
+            .Incomplete => {
+                compact_rx(mut s)
+                return .None
+            }
+            .TooLarge { len, max } => {
+                let err: WsServerError = .TooLarge { len, max }
+                s.fail_protocol(err.duplicate_err())
+                fail err
+            }
+            .Malformed => {
+                s.fail_protocol(.MalformedFrame)
+                fail .MalformedFrame
+            }
+            .Frame { frame, consumed } => {
+                s.rx_at += consumed
+                compact_rx(mut s)
+                // RFC 6455 §5.1: every client-to-server frame MUST be masked.
+                if !frame.masked {
+                    s.fail_protocol(.UnmaskedClientFrame)
+                    fail .UnmaskedClientFrame
+                }
+                let op = frame.opcode
+                let fin = frame.fin
+                let payload = frame.payload
+
+                if op == http.WS_OPCODE_PING {
+                    if !fin {
+                        s.fail_protocol(.FragmentedControl)
+                        fail .FragmentedControl
+                    }
+                    if payload.len() > WS_MAX_CONTROL_BYTES {
+                        let plen = payload.len()
+                        s.fail_protocol(.ControlTooLarge { len: plen })
+                        fail .ControlTooLarge { len: plen }
+                    }
+                    if s.config.auto_pong && s.phase != .Closed {
+                        http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_PONG, payload.view_of(), .None)
+                    }
+                    return .Some(.Ping { payload })
+                }
+
+                if op == http.WS_OPCODE_PONG {
+                    if !fin {
+                        s.fail_protocol(.FragmentedControl)
+                        fail .FragmentedControl
+                    }
+                    if payload.len() > WS_MAX_CONTROL_BYTES {
+                        let plen = payload.len()
+                        s.fail_protocol(.ControlTooLarge { len: plen })
+                        fail .ControlTooLarge { len: plen }
+                    }
+                    return .Some(.Pong { payload })
+                }
+
+                if op == http.WS_OPCODE_CLOSE {
+                    if !fin {
+                        s.fail_protocol(.FragmentedControl)
+                        fail .FragmentedControl
+                    }
+                    if payload.len() > WS_MAX_CONTROL_BYTES {
+                        let plen = payload.len()
+                        s.fail_protocol(.ControlTooLarge { len: plen })
+                        fail .ControlTooLarge { len: plen }
+                    }
+                    let close_val = match (try decode_close_from_payload(payload.view_of())) {
+                        .Ok(cv) => cv
+                        .Err(e) => {
+                            s.fail_protocol(e.duplicate_err())
+                            fail e
+                        }
+                    }
+                    if s.phase == .Open {
+                        let echo_code: u16 = match close_val {
+                            .NoStatus => WS_CLOSE_NORMAL
+                            .Status { code, .. } => code
+                        }
+                        let ep: [u8; 2] = [((echo_code >> 8) & 0xffu16).to_u8(), (echo_code & 0xffu16).to_u8()]
+                        http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_CLOSE, ep, .None)
+                    }
+                    s.assembly = .Idle
+                    s.phase = .Closed
+                    return .Some(.Closed { close: .Clean(close_val) })
+                }
+
+                if op == http.WS_OPCODE_TEXT || op == http.WS_OPCODE_BINARY {
+                    if !(s.assembly is .Idle) {
+                        s.fail_protocol(.InterleavedDataFrame)
+                        fail .InterleavedDataFrame
+                    }
+                    let kind: WsDataKind = if op == http.WS_OPCODE_TEXT { .Text } else { .Binary }
+                    if payload.len() > s.config.max_message_bytes {
+                        let plen = payload.len()
+                        let mmax = s.config.max_message_bytes
+                        s.fail_protocol(.TooLarge { len: plen, max: mmax })
+                        fail .TooLarge { len: plen, max: mmax }
+                    }
+                    if fin {
+                        if kind == .Text {
+                            let text = match (try std.bytes.to_str(payload.view_of())) {
+                                .Ok(t) => t
+                                .Err(_) => {
+                                    s.fail_protocol(.InvalidUtf8)
+                                    fail .InvalidUtf8
+                                }
+                            }
+                            return .Some(.Message { message: .Text(text) })
+                        } else {
+                            return .Some(.Message { message: .Binary(move payload) })
+                        }
+                    } else {
+                        s.assembly = .Collecting { kind, buf: move payload }
+                        continue
+                    }
+                }
+
+                if op == http.WS_OPCODE_CONTINUATION {
+                    let prev: WsAssembly = std.mem.replace(mut s.assembly, .Idle)
+                    match move prev {
+                        .Idle => {
+                            s.fail_protocol(.UnexpectedContinuation)
+                            fail .UnexpectedContinuation
+                        }
+                        .Collecting { kind, buf } => {
+                            if payload.len() > s.config.max_message_bytes
+                                || buf.len() > s.config.max_message_bytes - payload.len()
+                            {
+                                let total = buf.len() + payload.len()
+                                let mmax = s.config.max_message_bytes
+                                s.fail_protocol(.TooLarge { len: total, max: mmax })
+                                fail .TooLarge { len: total, max: mmax }
+                            }
+                            buf.push_bytes(payload.view_of())
+                            if !fin {
+                                s.assembly = .Collecting { kind, buf: move buf }
+                                continue
+                            }
+                            if kind == .Text {
+                                let text = match (try std.bytes.to_str(buf.view_of())) {
+                                    .Ok(t) => t
+                                    .Err(_) => {
+                                        s.fail_protocol(.InvalidUtf8)
+                                        fail .InvalidUtf8
+                                    }
+                                }
+                                return .Some(.Message { message: .Text(text) })
+                            } else {
+                                return .Some(.Message { message: .Binary(move buf) })
+                            }
+                        }
+                    }
+                }
+
+                s.fail_protocol(.MalformedFrame)
+                fail .MalformedFrame
+            }
+        }
+    }
+}
+
+priv fn WsServerError.duplicate_err(e: WsServerError) -> WsServerError {
+    match e {
+        .UnmaskedClientFrame => .UnmaskedClientFrame
+        .FragmentedControl => .FragmentedControl
+        .ControlTooLarge { len } => .ControlTooLarge { len }
+        .UnexpectedContinuation => .UnexpectedContinuation
+        .InterleavedDataFrame => .InterleavedDataFrame
+        .InvalidUtf8 => .InvalidUtf8
+        .TooLarge { len, max } => .TooLarge { len, max }
+        .MalformedFrame => .MalformedFrame
+        .InvalidState => .InvalidState
+    }
+}
+
+/// Flushes queued bytes from `out_buf[out_at..]` to `duplex` without blocking.
+/// Returns `(next_duplex, next_out_buf, next_out_at, failed_or_ended)`.
+priv fn flush_duplex_bytes(
+    move duplex: http.Duplex,
+    move out_buf: std.bytes.Bytes,
+    out_at: u64,
+) -> (http.Duplex, std.bytes.Bytes, u64, bool) needs { std.sys.Net } {
+    let d = move duplex
+    let buf = move out_buf
+    let at = out_at
+    while at < buf.len() {
+        let (d2, flow) = d.write(buf.view_range(at, buf.len()))
+        d = move d2
+        match flow {
+            .Moved { n } => {
+                at += n
+                if n == 0u64 {
+                    return (move d, move buf, at, true)
+                }
+            }
+            .Blocked => return (move d, move buf, at, false)
+            .Ended => return (move d, move buf, at, true)
+            .Failed { .. } => return (move d, move buf, at, true)
+        }
+    }
+    buf = std.bytes.Bytes.new()
+    at = 0u64
+    if d.wants_write() {
+        let (d2, fl) = d.flush()
+        d = move d2
+        match fl {
+            .Done => ()
+            .Pending => ()
+            .Failed { .. } => return (move d, move buf, at, true)
+        }
+    }
+    (move d, move buf, at, false)
+}
+
+/// Outbound command sent into the single-owner `run_ws_duplex` loop.
+pub enum WsOutboundCmd {
+    Text { text: str }
+    Binary { data: Vec<u8> }
+    Close { code: u16, reason: str }
+}
+
+/// Drives a full-duplex RFC 6455 server WebSocket over `http.Duplex` in a single-owner loop
+/// using `std.sync.IoSlot` + `std.sync.wait_any` (multiplexing socket `Io`, outbound `Chan`,
+/// cancel `Chan`, and optional keepalive/close timeout `Timer`).
+///
+/// Always removes the `Io` wait source before closing `duplex`.
+/// Returns `true` if the peer completed a graceful RFC 6455 Close handshake, or `false` on
+/// abnormal disconnect, write error, or cancel (allowing stateful reconnect to retain the session).
+pub fn run_ws_duplex(
+    move duplex: http.Duplex,
+    config: WsServerConfig,
+    close_timeout_ms: u64,
+    move outbound_rx: std.sync.Receiver<WsOutboundCmd>,
+    move cancel_rx: std.sync.Receiver<()>,
+    on_message: (http.WsMessage) -> bool from { on_message },
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Preserve any unread trailing bytes already attached to `Duplex` by draining them first.
+    let trailing: Vec<u8> = bsignalr_server.copy_bytes(duplex.buffered_view())
+    let ws: WsServer = WsServer.new(config, trailing.view_of())
+    let d: http.Duplex = move duplex
+    let read_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    if trailing.len() > 0u64 {
+        // Consume the already-copied buffered bytes from `d` so they are never processed twice.
+        let (d_next, _) = d.read(mut read_buf, trailing.len())
+        d = move d_next
+        read_buf = std.bytes.Bytes.new()
+    }
+
+    let raw_fd: i32 = d.fd()
+    let slot: std.sync.IoSlot = std.sync.IoSlot.new()
+    let out_chan = slot.chan<WsOutboundCmd>(outbound_rx)
+    let cancel_chan = slot.chan<()>(cancel_rx)
+    let out_src: std.sync.WaitSource = out_chan.source()
+    let cancel_src: std.sync.WaitSource = cancel_chan.source()
+
+    let want_write_reg: bool = false
+    let io_src: Option<std.sync.WaitSource> = .None
+    let out_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out_at: u64 = 0u64
+    let graceful_close: bool = false
+    let closing_deadline_ns: Option<u64> = .None
+    let outbound_closed: bool = false
+    let cancel_closed: bool = false
+
+    let done: bool = false
+    loop {
+        if done { break }
+
+        // 1. Drain any pending events from bytes already in `ws.rx` (including trailing bytes).
+        loop {
+            let ev_res = try ws.next_event()
+            match ev_res {
+                .Ok(.Some(ev)) => match ev {
+                    .Message { message } => {
+                        if !on_message(message) {
+                            if (try ws.send_close(WS_CLOSE_NORMAL, "")) is .Err(_) {
+                                done = true
+                            }
+                            let now_ns = std.sys.Clock.now()
+                            closing_deadline_ns = .Some(now_ns + close_timeout_ms * 1_000_000u64)
+                            break
+                        }
+                    }
+                    .Ping { .. } => ()
+                    .Pong { .. } => ()
+                    .Closed { close } => {
+                        graceful_close = close is .Clean(_)
+                        done = true
+                        break
+                    }
+                }
+                .Ok(.None) => break
+                .Err(_) => {
+                    graceful_close = false
+                    done = true
+                    break
+                }
+            }
+        }
+
+        // 2. Move newly encoded `ws.tx` bytes into `out_buf` and flush non-blockingly.
+        if ws.has_pending_tx() {
+            let pending = ws.take_tx()
+            out_buf.push_bytes(pending.view_of())
+        }
+        if out_at < out_buf.len() || d.wants_write() {
+            let (d2, b2, at2, wfail) = flush_duplex_bytes(d, move out_buf, out_at)
+            d = move d2
+            out_buf = move b2
+            out_at = at2
+            if wfail {
+                done = true
+            }
+        }
+        if done && out_at >= out_buf.len() {
+            break
+        }
+        if ws.phase() == .Closed && out_at >= out_buf.len() {
+            break
+        }
+
+        // 3. Check close timeout deadline if closing.
+        if closing_deadline_ns is .Some(dl) {
+            if std.sys.Clock.now() >= dl {
+                done = true
+                break
+            }
+        }
+
+        // 4. Register / update socket readiness interest on `slot` before parking.
+        let need_write: bool = out_at < out_buf.len() || d.wants_write()
+        let need_rereg: bool = match io_src {
+            .None => true
+            .Some(_) => need_write != want_write_reg
+        }
+        if need_rereg {
+            if io_src is .Some(old_io) {
+                if (try slot.remove(old_io)) is .Err(_) { () }
+                io_src = .None
+            }
+            let interest = if need_write {
+                std.sys.Interest.of(.Readable).with(.Writable)
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+            let tmp_fd: std.os.Fd = std.os.from_raw(raw_fd)
+            let bfd: std.os.BorrowedFd = tmp_fd.borrow()
+            let reg_res = try slot.io(bfd, interest)
+            let _ = std.os.into_raw(move tmp_fd)
+            match reg_res {
+                .Ok(src) => {
+                    io_src = .Some(src)
+                    want_write_reg = need_write
+                }
+                .Err(_) => {
+                    done = true
+                    break
+                }
+            }
+        }
+
+        // 5. Build active wait sources (cancel, socket io, outbound channel).
+        let sources: Vec<std.sync.WaitSource> = []
+        let idx_cancel: i64 = -1i64
+        let idx_io: i64 = -1i64
+        let idx_out: i64 = -1i64
+        if !cancel_closed {
+            idx_cancel = sources.len().to_i64()
+            sources.push(cancel_src)
+        }
+        if io_src is .Some(s_io) {
+            idx_io = sources.len().to_i64()
+            sources.push(s_io)
+        }
+        if !outbound_closed && ws.phase() == .Open {
+            idx_out = sources.len().to_i64()
+            sources.push(out_src)
+        }
+        if sources.is_empty() {
+            break
+        }
+
+        let wait_res: Option<Option<u32>> = try std.sync.wait_any(mut slot, sources.view_of(), closing_deadline_ns)
+        let woken_idx: i64 = match wait_res {
+            .Some(.Some(i)) => i.to_i64()
+            .Some(.None) => {
+                // Deadline expired during Close handshake.
+                done = true
+                break
+            }
+            .None => {
+                done = true
+                break
+            }
+        }
+
+        if idx_cancel >= 0i64 && woken_idx == idx_cancel {
+            match slot.chan_recv(cancel_chan) {
+                .Ok(()) => {
+                    if (try ws.send_close(WS_CLOSE_NORMAL, "")) is .Err(_) { () }
+                    let pending = ws.take_tx()
+                    if pending.len() > 0u64 {
+                        out_buf.push_bytes(pending.view_of())
+                        let (d2, b2, at2, _) = flush_duplex_bytes(d, move out_buf, out_at)
+                        d = move d2
+                        out_buf = move b2
+                        out_at = at2
+                    }
+                    graceful_close = false
+                    done = true
+                }
+                .Err(.Closed) => cancel_closed = true
+                .Err(.Empty) => ()
+            }
+        } else if idx_out >= 0i64 && woken_idx == idx_out {
+            match slot.chan_recv(out_chan) {
+                .Ok(cmd) => match cmd {
+                    .Text { text } => {
+                        if (try ws.send_text(text)) is .Err(_) { done = true }
+                    }
+                    .Binary { data } => {
+                        if (try ws.send_binary(data.view_of())) is .Err(_) { done = true }
+                    }
+                    .Close { code, reason } => {
+                        if (try ws.send_close(code, reason)) is .Err(_) { done = true }
+                        closing_deadline_ns = .Some(std.sys.Clock.now() + close_timeout_ms * 1_000_000u64)
+                    }
+                }
+                .Err(.Closed) => {
+                    outbound_closed = true
+                    if ws.phase() == .Open {
+                        if (try ws.send_close(WS_CLOSE_NORMAL, "")) is .Err(_) { done = true }
+                        closing_deadline_ns = .Some(std.sys.Clock.now() + close_timeout_ms * 1_000_000u64)
+                    }
+                }
+                .Err(.Empty) => ()
+            }
+        } else if idx_io >= 0i64 && woken_idx == idx_io {
+            // Flush any queued outbound bytes first when writable.
+            if out_at < out_buf.len() || d.wants_write() {
+                let (d2, b2, at2, wfail) = flush_duplex_bytes(d, move out_buf, out_at)
+                d = move d2
+                out_buf = move b2
+                out_at = at2
+                if wfail {
+                    done = true
+                }
+            }
+            // Drain all immediately readable bytes into `ws`.
+            if !done {
+                loop {
+                    read_buf = std.bytes.Bytes.new()
+                    let (d2, rflow) = d.read(mut read_buf, WS_READ_CHUNK_BYTES)
+                    d = move d2
+                    match rflow {
+                        .Moved { n } => {
+                            if n == 0u64 {
+                                break
+                            }
+                            ws.feed(read_buf.view_of())
+                        }
+                        .Blocked => break
+                        .Ended => {
+                            let _ = ws.on_eof()
+                            graceful_close = false
+                            done = true
+                            break
+                        }
+                        .Failed { .. } => {
+                            let _ = ws.on_eof()
+                            graceful_close = false
+                            done = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Always detach WaitSources before closing the underlying socket descriptor.
+    if io_src is .Some(old_io) {
+        if (try slot.remove(old_io)) is .Err(_) { () }
+    }
+    let _ = slot.remove_chan(move out_chan)
+    let _ = slot.remove_chan(move cancel_chan)
+    if (try slot.close()) is .Err(_) { () }
+    outbound_rx.release()
+    cancel_rx.release()
+    d.close()
+    graceful_close
+}

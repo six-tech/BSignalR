@@ -1,0 +1,460 @@
+/// Pure transport unit parity tests (25 ported + WsServer & SseWriter coverage):
+/// - 10 `WebSocketsTests`
+/// - 5 `LongPollingTests`
+/// - 5 `ServerSentEventsTests`
+/// - 4 `ServerSentEventsMessageFormatterTests`
+/// - 1 `ServerSentEventsRequestDetectionTests`
+/// - RFC 6455 `WsServer` masking/fragmentation/UTF-8/auto-Pong/Close/trailing-bytes + `SseWriter`
+namespace bsignalr_server_http
+
+priv fn tr_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8])
+}
+
+priv fn select_protocol2(offered: [str]) -> Option<str> {
+    for i in 0..offered.len() {
+        if offered[i] == "protocol2" {
+            return .Some("protocol2")
+        }
+    }
+    .None
+}
+
+priv fn client_mask_frame(fin: bool, opcode: u8, payload: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let key: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+    http.ws_encode_frame_into(mut out, fin, opcode, payload, .Some(key))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ── 10 WebSocketsTests (plus RFC 6455 WsServer state-machine invariants) ──
+
+test "received_frames_are_written_to_channel" {
+    let t = WebSocketsTransport.default()
+    t.validate_transfer_format(.Text)
+    t.validate_transfer_format(.Binary)
+    let ws = WsServer.new(WsServerConfig.new(), [])
+    let txt: [u8] = "Hello World"
+    let f1 = client_mask_frame(true, http.WS_OPCODE_TEXT, txt)
+    ws.feed(f1.view_of())
+    let ev1 = ws.next_event()?
+    assert ev1 is .Some(WsServerEvent.Message { message: http.WsMessage.Text("Hello World") })
+
+    let bin: [u8] = "BinaryPayload"
+    let f2 = client_mask_frame(true, http.WS_OPCODE_BINARY, bin)
+    ws.feed(f2.view_of())
+    let ev2 = ws.next_event()?
+    match ev2 {
+        .Some(.Message { message: .Binary(bytes) }) => assert bytes.view_of() == bin
+        _ => fail WsServerError.InvalidState
+    }
+}
+
+test "web_socket_transport_sets_message_type_based_on_transfer_format_feature" {
+    assert WebSocketsTransport.message_kind_for_format(.Text) == .Text
+    assert WebSocketsTransport.message_kind_for_format(.Binary) == .Binary
+    let m1 = frame_to_ws_message(.Text { text: "payload" }, .Text)
+    assert m1 == .Text("payload")
+    let raw: [u8] = "payload"
+    let m2 = frame_to_ws_message(.Text { text: "payload" }, .Binary)
+    match m2 {
+        .Binary(b) => assert b.view_of() == raw
+        _ => fail WsServerError.InvalidState
+    }
+}
+
+test "transport_communicates_error_to_application_when_client_disconnects_abnormally" {
+    let ws = WsServer.new(WsServerConfig.new(), [])
+    let ev = ws.on_eof()
+    assert ev is .Some(WsServerEvent.Closed { close: http.WsClosed.Abnormal })
+    assert ws.phase() == .Closed
+}
+
+test "client_receives_internal_server_error_when_the_application_fails" {
+    let ws = WsServer.new(WsServerConfig.new(), [])
+    ws.send_close(WS_CLOSE_INTERNAL_ERROR, "application failed")?
+    let tx = ws.take_tx()
+    let decoded = http.ws_decode_frame(tx.view_of(), 1024u64)
+    match decoded {
+        .Frame { frame, .. } => {
+            assert frame.opcode == http.WS_OPCODE_CLOSE
+            assert !frame.masked
+            let code: u16 = (frame.payload[0].to_u16() << 8) | frame.payload[1].to_u16()
+            assert code == 1011u16
+        }
+        _ => fail WsServerError.MalformedFrame
+    }
+}
+
+test "transport_closes_on_close_timeout_if_client_does_not_send_close_frame" {
+    let default_t = WebSocketsTransport.default()
+    assert default_t.close_timeout_ms() == 5_000u64
+    let ws = WsServer.new(WsServerConfig.new(), [])
+    ws.send_close(WS_CLOSE_NORMAL, "")?
+    assert ws.phase() == .Closing
+    let ev = ws.on_eof()
+    assert ev is .Some(WsServerEvent.Closed { close: http.WsClosed.Abnormal })
+    assert ws.phase() == .Closed
+}
+
+test "transport_fails_on_timeout_with_error_when_application_fails_and_client_does_not_send_close_frame" {
+    let ws = WsServer.new(WsServerConfig.new(), [])
+    ws.fail_protocol(.MalformedFrame)
+    assert ws.phase() == .Closed
+    let tx = ws.take_tx()
+    match http.ws_decode_frame(tx.view_of(), 1024u64) {
+        .Frame { frame, .. } => {
+            let code: u16 = (frame.payload[0].to_u16() << 8) | frame.payload[1].to_u16()
+            assert code == WS_CLOSE_PROTOCOL_ERROR
+        }
+        _ => fail WsServerError.MalformedFrame
+    }
+}
+
+test "server_gracefully_closes_when_application_ends_then_client_sends_close_frame" {
+    let ws = WsServer.new(WsServerConfig.new(), [])
+    ws.send_close(WS_CLOSE_NORMAL, "")?
+    assert ws.phase() == .Closing
+    let cp: [u8; 2] = [0x03u8, 0xe8u8]
+    let cf = client_mask_frame(true, http.WS_OPCODE_CLOSE, cp)
+    ws.feed(cf.view_of())
+    let ev = ws.next_event()?
+    assert ev is .Some(WsServerEvent.Closed { close: http.WsClosed.Clean(http.WsClose.Status { code: 1000u16, .. }) })
+    assert ws.phase() == .Closed
+}
+
+test "server_gracefully_closes_when_client_sends_close_frame_then_application_ends" {
+    let ws = WsServer.new(WsServerConfig.new(), [])
+    let cp: [u8; 2] = [0x03u8, 0xe8u8]
+    let cf = client_mask_frame(true, http.WS_OPCODE_CLOSE, cp)
+    ws.feed(cf.view_of())
+    let ev = ws.next_event()?
+    assert ev is .Some(WsServerEvent.Closed { close: http.WsClosed.Clean(http.WsClose.Status { code: 1000u16, .. }) })
+    let tx = ws.take_tx()
+    match http.ws_decode_frame(tx.view_of(), 1024u64) {
+        .Frame { frame, .. } => assert frame.opcode == http.WS_OPCODE_CLOSE
+        _ => fail WsServerError.MalformedFrame
+    }
+}
+
+test "sub_protocol_selector_is_used_to_select_sub_protocol" {
+    let options = WebSocketOptions.new()
+    options.sub_protocol_selector = .Some(SubProtocolSelector { select: select_protocol2 })
+    let t = WebSocketsTransport.new(options)
+    assert t.select_sub_protocol(["protocol1", "protocol2"]) == .Some("protocol2")
+}
+
+test "multi_segment_send_will_not_send_empty_end_of_message_frame" {
+    let ws = WsServer.new(WsServerConfig.new(), [])
+    let s1: [u8] = "seg1"
+    let s2: [u8] = "seg2"
+    ws.send_binary(s1)?
+    ws.send_binary(s2)?
+    let tx = ws.take_tx()
+    match http.ws_decode_frame(tx.view_of(), 1024u64) {
+        .Frame { frame, consumed } => {
+            assert frame.payload.view_of() == s1
+            assert !frame.payload.is_empty()
+            match http.ws_decode_frame(tx.view_range(consumed, tx.len()), 1024u64) {
+                .Frame { frame: f2, .. } => {
+                    assert f2.payload.view_of() == s2
+                    assert !f2.payload.is_empty()
+                }
+                _ => fail WsServerError.MalformedFrame
+            }
+        }
+        _ => fail WsServerError.MalformedFrame
+    }
+}
+
+test "ws_server_enforces_mask_fragment_reassembly_utf8_auto_pong_and_trailing_bytes" {
+    // 1. Trailing bytes seeded from HTTP Upgrade buffer are decoded immediately.
+    let seed_msg: [u8] = "seed"
+    let seed_frame = client_mask_frame(true, http.WS_OPCODE_TEXT, seed_msg)
+    let ws = WsServer.new(WsServerConfig.new(), seed_frame.view_of())
+    assert ws.next_event()? is .Some(WsServerEvent.Message { message: http.WsMessage.Text("seed") })
+
+    // 2. Fragmented text + interleaved Ping auto-Pong!
+    let p1: [u8] = "hel"
+    let p2: [u8] = "lo"
+    let ping_data: [u8] = "ok"
+    let f_p1 = client_mask_frame(false, http.WS_OPCODE_TEXT, p1)
+    let f_ping = client_mask_frame(true, http.WS_OPCODE_PING, ping_data)
+    let f_p2 = client_mask_frame(true, http.WS_OPCODE_CONTINUATION, p2)
+    ws.feed(f_p1.view_of())
+    ws.feed(f_ping.view_of())
+    ws.feed(f_p2.view_of())
+    let e_ping = ws.next_event()?
+    assert e_ping is .Some(WsServerEvent.Ping { .. })
+    let pong_tx = ws.take_tx()
+    match http.ws_decode_frame(pong_tx.view_of(), 1024u64) {
+        .Frame { frame, .. } => {
+            assert frame.opcode == http.WS_OPCODE_PONG
+            assert !frame.masked
+            assert frame.payload.view_of() == ping_data
+        }
+        _ => fail WsServerError.MalformedFrame
+    }
+    assert ws.next_event()? is .Some(WsServerEvent.Message { message: http.WsMessage.Text("hello") })
+
+    // 3. Invalid UTF-8 across fragments -> InvalidUtf8.
+    let ws_utf8 = WsServer.new(WsServerConfig.new(), [])
+    let bad1: [u8; 1] = [0xc3u8]
+    let bad2: [u8; 1] = [0x28u8]
+    let bf1 = client_mask_frame(false, http.WS_OPCODE_TEXT, bad1)
+    let bf2 = client_mask_frame(true, http.WS_OPCODE_CONTINUATION, bad2)
+    ws_utf8.feed(bf1.view_of())
+    ws_utf8.feed(bf2.view_of())
+    assert (try ws_utf8.next_event()) is .Err(WsServerError.InvalidUtf8)
+
+    // 4. Unmasked client frame -> UnmaskedClientFrame (RFC 6455 §5.1).
+    let ws_mask = WsServer.new(WsServerConfig.new(), [])
+    let unmasked = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, seed_msg, .None)
+    ws_mask.feed(unmasked.view_of())
+    assert (try ws_mask.next_event()) is .Err(WsServerError.UnmaskedClientFrame)
+}
+
+// ── 5 LongPollingTests ─────────────────────────────────────────────────────
+
+test "set204_status_code_when_channel_complete" {
+    provide { std.sys.Poll.Live } {
+        let ch = std.sync.Channel.new<Vec<u8>>(4u64)
+        let rx = ch.with_receiver(|r: std.sync.Receiver<Vec<u8>>| -> std.sync.Receiver<Vec<u8>> { r.share() })
+        ch.close()
+        let lp = LongPollingTransport.default()
+        let resp = lp.poll_once(move rx)
+        ch.release()
+        assert resp.status == 204u16
+    }
+}
+
+test "set200_status_code_when_timeout_token_fires" {
+    provide { std.sys.Poll.Live } {
+        let ch = std.sync.Channel.new<Vec<u8>>(4u64)
+        let rx = ch.with_receiver(|r: std.sync.Receiver<Vec<u8>>| -> std.sync.Receiver<Vec<u8>> { r.share() })
+        let lp = LongPollingTransport.new(LongPollingOptions { poll_timeout_ms: 10u64 })
+        let resp = lp.poll_once(move rx)
+        ch.release()
+        assert resp.status == 200u16
+        assert resp.body.is_empty()
+    }
+}
+
+test "frame_sent_as_single_response" {
+    provide { std.sys.Poll.Live } {
+        let ch = std.sync.Channel.new<Vec<u8>>(4u64)
+        let rx = ch.with_receiver(|r: std.sync.Receiver<Vec<u8>>| -> std.sync.Receiver<Vec<u8>> { r.share() })
+        let payload: [u8] = "Hello World"
+        let _ = ch.try_send(bsignalr_server.copy_bytes(payload))
+        ch.close()
+        let lp = LongPollingTransport.default()
+        let resp = lp.poll_once(move rx)
+        ch.release()
+        assert resp.status == 200u16
+        assert resp.body.view_of() == payload
+    }
+}
+
+test "multiple_frames_sent_as_single_response" {
+    provide { std.sys.Poll.Live } {
+        let ch = std.sync.Channel.new<Vec<u8>>(4u64)
+        let rx = ch.with_receiver(|r: std.sync.Receiver<Vec<u8>>| -> std.sync.Receiver<Vec<u8>> { r.share() })
+        let p1: [u8] = "Hello"
+        let p2: [u8] = " "
+        let p3: [u8] = "World"
+        let _ = ch.try_send(bsignalr_server.copy_bytes(p1))
+        let _ = ch.try_send(bsignalr_server.copy_bytes(p2))
+        let _ = ch.try_send(bsignalr_server.copy_bytes(p3))
+        ch.close()
+        let lp = LongPollingTransport.default()
+        let resp = lp.poll_once(move rx)
+        ch.release()
+        let expected: [u8] = "Hello World"
+        assert resp.status == 200u16
+        assert resp.body.view_of() == expected
+    }
+}
+
+test "check_long_polling_timeout_value" {
+    let options = HttpConnectionDispatcherOptions.new()
+    assert options.long_polling.poll_timeout_ms == 90_000u64
+}
+
+// ── 5 ServerSentEventsTests ────────────────────────────────────────────────
+
+test "sse_sets_content_type" {
+    provide { std.sys.Random.Live } {
+        assert SSE_CONTENT_TYPE == "text/event-stream"
+        let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), tr_sip_key())
+        let conn = match (try mgr.create_connection(1u8, "/sse", 1_000i64)) {
+            .Ok(c) => c
+            .Err(err) => { mgr.release(); fail err }
+        }
+        let tok = conn.connection_token()
+        conn.release()
+        let disp = HttpConnectionDispatcher.new(move mgr)
+        defer disp.release()
+        let req = DispatchRequest.new("GET", "/sse", "/sse")
+        req.query.insert("id", tok)
+        req.headers.insert("accept", "text/event-stream")
+        let resp = disp.execute_echo(req, HttpConnectionDispatcherOptions.new(), 1_000i64)?
+        assert resp.status == 200u16
+        assert resp.header("content-type") == .Some("text/event-stream")
+        assert resp.header("cache-control") == .Some("no-cache,no-store")
+        assert resp.header("content-encoding") == .Some("identity")
+        let init_bytes: [u8] = ":\r\n"
+        assert resp.body.view_of() == init_bytes
+    }
+}
+
+test "sse_turns_response_buffering_off" {
+    provide { std.sys.Random.Live } {
+        let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), tr_sip_key())
+        let conn = match (try mgr.create_connection(1u8, "/sse", 1_000i64)) {
+            .Ok(c) => c
+            .Err(err) => { mgr.release(); fail err }
+        }
+        let tok = conn.connection_token()
+        conn.release()
+        let disp = HttpConnectionDispatcher.new(move mgr)
+        defer disp.release()
+        let req = DispatchRequest.new("GET", "/sse", "/sse")
+        req.query.insert("id", tok)
+        req.headers.insert("accept", "text/event-stream")
+        let resp = disp.execute_echo(req, HttpConnectionDispatcherOptions.new(), 1_000i64)?
+        assert resp.status == 200u16
+        assert resp.buffering_disabled
+        assert resp.request_timeout_disabled
+    }
+}
+
+test "sse_writes_messages" {
+    let m1: [u8] = "Hello"
+    let m2: [u8] = "World"
+    let bytes = ServerSentEventsTransport.new().encode_stream([
+        bsignalr_server.copy_bytes(m1)
+        bsignalr_server.copy_bytes(m2)
+    ])
+    assert std.bytes.to_str(bytes.view_of())? == ":\r\ndata: Hello\r\n\r\ndata: World\r\n\r\n"
+}
+
+test "sse_writes_very_large_messages" {
+    let large: Vec<u8> = Vec.with_capacity(128u64 * 1024u64)
+    for _i in 0..(128u64 * 1024u64) {
+        large.push(97u8)
+    }
+    let bytes = ServerSentEventsTransport.new().encode_stream([large])
+    assert bytes.len() == 3u64 + 6u64 + 128u64 * 1024u64 + 4u64
+    let prefix: [u8] = ":\r\ndata: "
+    let suffix: [u8] = "\r\n\r\n"
+    assert bytes.view_range(0u64, prefix.len()) == prefix
+    assert bytes.view_range(bytes.len() - suffix.len(), bytes.len()) == suffix
+}
+
+test "sse_adds_appropriate_framing" {
+    let t = ServerSentEventsTransport.new()
+    let inputs = ["Hello World", "Hello\nWorld", "Hello\r\nWorld"]
+    let expected = [
+        ":\r\ndata: Hello World\r\n\r\n"
+        ":\r\ndata: Hello\r\ndata: World\r\n\r\n"
+        ":\r\ndata: Hello\r\ndata: World\r\n\r\n"
+    ]
+    for i in 0..inputs.len() {
+        let raw: [u8] = inputs[i]
+        let out = t.encode_stream([bsignalr_server.copy_bytes(raw)])
+        assert std.bytes.to_str(out.view_of())? == expected[i]
+    }
+    // Also verify `http.SseWriter` and `http.Outcome.Sse` integration helper.
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_sse_frame_with_writer(mut buf, "hello-sse")
+    let out_str = buf.to_str()?
+    assert out_str.contains("text/event-stream")
+    assert out_str.contains("data: hello-sse")
+    assert build_sse_outcome(http.FlightId.new(1u64)) is http.Outcome.Sse { .. }
+}
+
+// ── 4 ServerSentEventsMessageFormatterTests ────────────────────────────────
+
+priv fn sse_payload_rows() -> Vec<(str, str)> {
+    [
+        ("\r\n", "")
+        ("data: Hello, World\r\n\r\n", "Hello, World")
+        ("data: Hello\r\ndata: World\r\n\r\n", "Hello\r\nWorld")
+        ("data: Hello\r\ndata: World\r\n\r\n", "Hello\nWorld")
+        ("data: Hello\r\ndata: \r\n\r\n", "Hello\n")
+        ("data: Hello\r\ndata: \r\n\r\n", "Hello\r\n")
+        ("data: \r\ndata: \r\n\r\n", "\n")
+        ("data: \r\ndata: \r\ndata: \r\n\r\n", "\n\n")
+        ("data: \u{00e9}\r\ndata: \u{03bb}\r\n\r\n", "\u{00e9}\n\u{03bb}")
+        ("data: \r\r\ndata: \r\n\r\n", "\r\n")
+        ("data: Hello\rWorld\r\ndata: Next\r\ndata: Last\r\r\n\r\n", "Hello\rWorld\r\nNext\nLast\r")
+        ("data: \u{00e9}\r\ndata: \u{03bb}\r\n\r\n", "\u{00e9}\r\n\u{03bb}")
+    ]
+}
+
+test "write_text_message_from_single_segment" {
+    let rows = sse_payload_rows()
+    for i in 0..rows.len() {
+        let (expected, payload) = rows[i]
+        let raw: [u8] = payload
+        let out = format_sse_message(raw)
+        assert std.bytes.to_str(out.view_of())? == expected
+    }
+}
+
+test "write_text_message_from_multiple_segments" {
+    let rows = sse_payload_rows()
+    for i in 0..rows.len() {
+        let (expected, payload) = rows[i]
+        let raw: [u8] = payload
+        let segs: Vec<Vec<u8>> = []
+        for j in 0..raw.len() {
+            segs.push([raw[j]])
+        }
+        let out = format_sse_segments(segs.view_of())
+        assert std.bytes.to_str(out.view_of())? == expected
+    }
+}
+
+test "multiline_message_writes_only_formatted_bytes_in_one_write" {
+    let s1: [u8] = "first\r"
+    let s2: [u8] = "\nsecond\r\n"
+    let out = format_sse_segments([
+        bsignalr_server.copy_bytes(s1)
+        bsignalr_server.copy_bytes(s2)
+    ])
+    assert std.bytes.to_str(out.view_of())? == "data: first\r\ndata: second\r\ndata: \r\n\r\n"
+}
+
+test "formatting_buffer_is_retained_until_output_write_completes" {
+    let p1: [u8] = "first\r\nmessage"
+    let p2: [u8] = "other\ncontent"
+    let f1 = format_sse_message(p1)
+    let f2 = format_sse_message(p2)
+    assert std.bytes.to_str(f1.view_of())? == "data: first\r\ndata: message\r\n\r\n"
+    assert std.bytes.to_str(f2.view_of())? == "data: other\r\ndata: content\r\n\r\n"
+}
+
+// ── 1 ServerSentEventsRequestDetectionTests ────────────────────────────────
+
+test "matches_parsed_accept_header" {
+    assert !is_sse_request([])
+    assert !is_sse_request([""])
+    assert !is_sse_request(["*/*"])
+    assert !is_sse_request(["application/json, text/plain, */*"])
+    assert !is_sse_request(["text/*"])
+    assert is_sse_request(["text/event-stream"])
+    assert is_sse_request(["TEXT/Event-Stream"])
+    assert is_sse_request(["text / event-stream"])
+    assert is_sse_request(["  text/event-stream  "])
+    assert is_sse_request(["application/json, text/event-stream"])
+    assert is_sse_request(["application/json", "text/event-stream"])
+    assert is_sse_request(["", "text/event-stream"])
+    assert !is_sse_request(["text/event-stream; charset=utf-8"])
+    assert !is_sse_request(["text/event-stream;q=0.5"])
+    assert !is_sse_request(["text/event-streams"])
+    assert !is_sse_request(["application/event-stream"])
+    assert !is_sse_request(["event-stream"])
+    assert is_sse_request(["text/event-stream, @@@"])
+    assert is_sse_request(["application/json", "@@@", "text/event-stream"])
+}

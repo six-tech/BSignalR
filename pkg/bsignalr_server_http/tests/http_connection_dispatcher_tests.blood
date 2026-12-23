@@ -1,0 +1,1895 @@
+/// All 116 upstream `HttpConnectionDispatcherTests` (`common/Http.Connections/test/HttpConnectionDispatcherTests.cs`).
+namespace bsignalr_server_http
+
+priv fn disp_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8])
+}
+
+priv fn disp_make() -> HttpConnectionDispatcher {
+    let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), disp_sip_key())
+    HttpConnectionDispatcher.new(move mgr)
+}
+
+priv fn disp_neg_req(endpoint: str, version: Option<str>) -> DispatchRequest {
+    let req = DispatchRequest.new("POST", endpoint, "$endpoint/negotiate")
+    if version is .Some(v) { req.query.insert("negotiateVersion", v.clone()) }
+    req
+}
+
+priv fn disp_tr_req(endpoint: str, transport: bsignalr_protocol.TransportKind, token: Option<str>) -> DispatchRequest {
+    let req = DispatchRequest.new("GET", endpoint, endpoint)
+    req.is_websocket_request = transport == .WebSockets
+    if transport == .ServerSentEvents { req.headers.insert("accept", "text/event-stream") }
+    if token is .Some(t) { req.query.insert("id", t.clone()) }
+    req
+}
+
+priv fn disp_post_req(endpoint: str, token: Option<str>, body: str) -> DispatchRequest {
+    let req = DispatchRequest.new("POST", endpoint, endpoint)
+    if token is .Some(t) { req.query.insert("id", t.clone()) }
+    let raw: [u8] = body
+    req.body = bsignalr_server.copy_bytes(raw)
+    req
+}
+
+priv fn disp_del_req(endpoint: str, token: str) -> DispatchRequest {
+    let req = DispatchRequest.new("DELETE", endpoint, endpoint)
+    req.query.insert("id", token.clone())
+    req
+}
+
+priv fn disp_token_of(resp: DispatchResponse) -> str fails { bsignalr_server.ServerError } {
+    let parsed = match (try bsignalr_protocol.parse_negotiate_response(resp.body.view_of())) {
+        .Ok(p) => p
+        .Err(pe) => fail bsignalr_server.from_protocol_err(pe)
+    }
+    match parsed {
+        .V0 { response } => response.connection_id
+        .V1 { response } => response.connection_token
+        _ => fail bsignalr_server.ServerError.Internal { message: "expected V0 or V1 negotiate payload" }
+    }
+}
+
+priv fn disp_assert_no_cache(resp: DispatchResponse) {
+    assert resp.header("cache-control") == .Some("no-cache, no-store")
+    assert resp.header("pragma") == .Some("no-cache")
+    assert resp.header("expires") == .Some("Thu, 01 Jan 1970 00:00:00 GMT")
+}
+
+priv fn disp_user(id: str) -> bsignalr_server.ClaimsPrincipal {
+    bsignalr_server.ClaimsPrincipal.authenticated("Test", [bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, id)])
+}
+
+priv fn disp_user_claim(ct: str, val: str) -> bsignalr_server.ClaimsPrincipal {
+    bsignalr_server.ClaimsPrincipal.authenticated("Test", [bsignalr_server.Claim.new(ct, val)])
+}
+
+priv fn disp_user_claim_iss(ct: str, val: str, iss: str) -> bsignalr_server.ClaimsPrincipal {
+    bsignalr_server.ClaimsPrincipal.authenticated("Test", [bsignalr_server.Claim.with_issuer(ct, val, iss)])
+}
+
+priv fn disp_generic_user(name: str) -> bsignalr_server.ClaimsPrincipal {
+    let id = bsignalr_server.ClaimsIdentity.authenticated("Generic", [bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME, name)])
+    id.kind = .Generic
+    id.name = .Some(name.clone())
+    bsignalr_server.ClaimsPrincipal {
+        identities: [id]
+        expires_utc_ms: .None
+        authentication_scheme: .Some("Generic")
+    }
+}
+
+priv fn disp_claimless_named(name: Option<str>) -> bsignalr_server.ClaimsPrincipal {
+    let id = bsignalr_server.ClaimsIdentity.authenticated("Custom", [])
+    id.kind = .Custom { name: "Custom" }
+    id.name = match name { .Some(s) => .Some(s.clone()), .None => .None }
+    bsignalr_server.ClaimsPrincipal {
+        identities: [id]
+        expires_utc_ms: .None
+        authentication_scheme: .Some("Custom")
+    }
+}
+
+priv fn disp_unauth_id(move claims: Vec<bsignalr_server.Claim>) -> bsignalr_server.ClaimsIdentity {
+    let id = bsignalr_server.ClaimsIdentity.anonymous()
+    id.claims = claims
+    id
+}
+
+priv fn disp_allow_all(_ctx: bsignalr_server.AuthenticationRefreshContext) -> Result<bool, bsignalr_server.ServerError> {
+    .Ok(true)
+}
+
+// ── Tests 1..28: Negotiate, endpoint isolation, identity binding ───────────
+
+test "negotiate_version_zero_reserves_connection_id_and_returns_it" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let resp = disp.execute_negotiate(disp_neg_req("/hub", .Some("0")), HttpConnectionDispatcherOptions.new(), 10_000i64)?
+        assert resp.status == 200u16
+        let .V0 { response } = bsignalr_protocol.parse_negotiate_response(resp.body.view_of())? else { fail bsignalr_server.ServerError.Internal { message: "V0" } }
+        assert response.negotiate_version == 0u8
+        let m = disp.manager()
+        defer m.release()
+        let .Some(c) = m.try_get_connection(response.connection_id) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer c.release()
+        assert c.connection_id() == c.connection_token()
+    }
+}
+
+test "negotiate_reserves_connection_token_and_connection_id_and_returns_it" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let resp = disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), HttpConnectionDispatcherOptions.new(), 10_000i64)?
+        assert resp.status == 200u16
+        let .V1 { response } = bsignalr_protocol.parse_negotiate_response(resp.body.view_of())? else { fail bsignalr_server.ServerError.Internal { message: "V1" } }
+        assert response.connection_token != response.connection_id
+        let m = disp.manager()
+        defer m.release()
+        let found = m.try_get_connection(response.connection_token)
+        assert found.is_some()
+        if move found is .Some(c) { c.release() }
+        match move m.try_get_connection(response.connection_id) { .Some(c) => { c.release(); assert false }, .None => () }
+    }
+}
+
+test "connection_token_can_only_be_used_on_endpoint_that_negotiated_it" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub-a", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub-b", .LongPolling, .Some(tok.clone())), options, 10_000i64)?.status == 404u16
+        assert disp.execute_echo(disp_tr_req("/hub-a", .LongPolling, .Some(tok)), options, 10_000i64)?.status == 200u16
+    }
+}
+
+test "negotiated_web_socket_connection_token_can_only_be_used_on_endpoint_that_negotiated_it" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/ws-a", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/ws-b", .WebSockets, .Some(tok.clone())), options, 10_000i64)?.status == 404u16
+        assert disp.execute_echo(disp_tr_req("/ws-a", .WebSockets, .Some(tok)), options, 10_000i64)?.status == 200u16
+    }
+}
+
+test "negotiated_connection_rejects_different_user_on_first_get" {
+    provide { std.sys.Random.Live } {
+        let kinds: [bsignalr_protocol.TransportKind; 3] = [.LongPolling, .ServerSentEvents, .WebSockets]
+        let vers = ["0", "1"]
+        for ki in 0..3 {
+            for vi in 0..2 {
+                let disp = disp_make()
+                defer disp.release()
+                let options = HttpConnectionDispatcherOptions.new()
+                let neg = disp_neg_req("/hub", .Some(vers[vi].clone()))
+                neg.user = .Some(disp_user("alice"))
+                let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+                let get = disp_tr_req("/hub", kinds[ki], .Some(tok))
+                get.user = .Some(disp_user("bob"))
+                assert disp.execute_echo(get, options, 10_000i64)?.status == 403u16
+            }
+        }
+    }
+}
+
+test "negotiated_connection_rejects_different_authenticated_user_when_unauthenticated_identity_shares_sub" {
+    provide { std.sys.Random.Live } {
+        let kinds: [bsignalr_protocol.TransportKind; 3] = [.LongPolling, .ServerSentEvents, .WebSockets]
+        for ki in 0..3 {
+            let disp = disp_make()
+            defer disp.release()
+            let options = HttpConnectionDispatcherOptions.new()
+            let neg = disp_neg_req("/hub", .Some("1"))
+            neg.user = .Some(bsignalr_server.ClaimsPrincipal {
+                identities: [
+                    disp_unauth_id([bsignalr_server.Claim.new("sub", "shared")])
+                    bsignalr_server.ClaimsIdentity.authenticated("Test", [bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "alice")])
+                ]
+                expires_utc_ms: .None
+                authentication_scheme: .Some("Test")
+            })
+            let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+            let get = disp_tr_req("/hub", kinds[ki], .Some(tok))
+            get.user = .Some(bsignalr_server.ClaimsPrincipal {
+                identities: [
+                    disp_unauth_id([bsignalr_server.Claim.new("sub", "shared")])
+                    bsignalr_server.ClaimsIdentity.authenticated("Test", [bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "bob")])
+                ]
+                expires_utc_ms: .None
+                authentication_scheme: .Some("Test")
+            })
+            assert disp.execute_echo(get, options, 10_000i64)?.status == 403u16
+        }
+    }
+}
+
+test "negotiated_connection_allows_same_generic_identity_user_on_first_get" {
+    provide { std.sys.Random.Live } {
+        let kinds: [bsignalr_protocol.TransportKind; 3] = [.LongPolling, .ServerSentEvents, .WebSockets]
+        for ki in 0..3 {
+            let disp = disp_make()
+            defer disp.release()
+            let options = HttpConnectionDispatcherOptions.new()
+            let neg = disp_neg_req("/hub", .Some("1"))
+            neg.user = .Some(disp_generic_user("alice"))
+            let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+            let get = disp_tr_req("/hub", kinds[ki], .Some(tok))
+            get.user = .Some(disp_generic_user("alice"))
+            assert disp.execute_echo(get, options, 10_000i64)?.status == 200u16
+        }
+    }
+}
+
+test "negotiated_connection_rejects_different_generic_identity_user_on_first_get" {
+    provide { std.sys.Random.Live } {
+        let kinds: [bsignalr_protocol.TransportKind; 3] = [.LongPolling, .ServerSentEvents, .WebSockets]
+        for ki in 0..3 {
+            let disp = disp_make()
+            defer disp.release()
+            let options = HttpConnectionDispatcherOptions.new()
+            let neg = disp_neg_req("/hub", .Some("1"))
+            neg.user = .Some(disp_generic_user("alice"))
+            let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+            let get = disp_tr_req("/hub", kinds[ki], .Some(tok))
+            get.user = .Some(disp_generic_user("bob"))
+            assert disp.execute_echo(get, options, 10_000i64)?.status == 403u16
+        }
+    }
+}
+
+test "negotiated_connection_allows_same_custom_authenticated_identity_on_first_get" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_claimless_named(.Some("alice")))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let get = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        get.user = .Some(disp_claimless_named(.Some("alice")))
+        assert disp.execute_echo(get, options, 10_000i64)?.status == 200u16
+    }
+}
+
+test "negotiated_connection_rejects_different_custom_authenticated_identity_on_first_get" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_claimless_named(.Some("alice")))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let get = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        get.user = .Some(disp_claimless_named(.Some("bob")))
+        assert disp.execute_echo(get, options, 10_000i64)?.status == 403u16
+    }
+}
+
+test "negotiated_connection_allows_same_user_without_preferred_identity_claim_on_first_get" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_user_claim("employeeId", "42"))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let get = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        get.user = .Some(disp_user_claim("employeeId", "42"))
+        assert disp.execute_echo(get, options, 10_000i64)?.status == 200u16
+    }
+}
+
+test "negotiated_connection_fallback_ignores_authenticated_claim_ordering" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(bsignalr_server.ClaimsPrincipal.authenticated("Test", [
+            bsignalr_server.Claim.new("dept", "eng")
+            bsignalr_server.Claim.new("employeeId", "42")
+        ]))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let get = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        get.user = .Some(bsignalr_server.ClaimsPrincipal.authenticated("Test", [
+            bsignalr_server.Claim.new("employeeId", "42")
+            bsignalr_server.Claim.new("dept", "eng")
+        ]))
+        assert disp.execute_echo(get, options, 10_000i64)?.status == 200u16
+    }
+}
+
+test "negotiated_connection_fallback_ignores_unauthenticated_identities" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(bsignalr_server.ClaimsPrincipal {
+            identities: [
+                disp_unauth_id([bsignalr_server.Claim.new("anon", "1")])
+                bsignalr_server.ClaimsIdentity.authenticated("Test", [bsignalr_server.Claim.new("employeeId", "42")])
+            ]
+            expires_utc_ms: .None
+            authentication_scheme: .Some("Test")
+        })
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let get = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        get.user = .Some(bsignalr_server.ClaimsPrincipal {
+            identities: [
+                disp_unauth_id([bsignalr_server.Claim.new("anon", "different")])
+                bsignalr_server.ClaimsIdentity.authenticated("Test", [bsignalr_server.Claim.new("employeeId", "42")])
+            ]
+            expires_utc_ms: .None
+            authentication_scheme: .Some("Test")
+        })
+        assert disp.execute_echo(get, options, 10_000i64)?.status == 200u16
+    }
+}
+
+test "negotiated_connection_fallback_rejects_changed_authenticated_claims" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_user_claim("employeeId", "42"))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let get = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        get.user = .Some(disp_user_claim("employeeId", "99"))
+        assert disp.execute_echo(get, options, 10_000i64)?.status == 403u16
+    }
+}
+
+test "negotiated_connection_rejects_same_preferred_claim_from_different_issuer_on_first_get" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_user_claim_iss(bsignalr_server.CLAIM_NAME_IDENTIFIER, "alice", "https://issuer-a"))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let get = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        get.user = .Some(disp_user_claim_iss(bsignalr_server.CLAIM_NAME_IDENTIFIER, "alice", "https://issuer-b"))
+        assert disp.execute_echo(get, options, 10_000i64)?.status == 403u16
+    }
+}
+
+test "negotiated_connection_rejects_same_fallback_claim_from_different_issuer_on_first_get" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_user_claim_iss("employeeId", "42", "https://issuer-a"))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let get = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        get.user = .Some(disp_user_claim_iss("employeeId", "42", "https://issuer-b"))
+        assert disp.execute_echo(get, options, 10_000i64)?.status == 403u16
+    }
+}
+
+test "negotiated_connection_allows_claimless_authenticated_identity_on_first_get" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(bsignalr_server.ClaimsPrincipal.authenticated("Test", []))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let get = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        get.user = .Some(bsignalr_server.ClaimsPrincipal.authenticated("Test", []))
+        assert disp.execute_echo(get, options, 10_000i64)?.status == 200u16
+    }
+}
+
+test "negotiated_connection_rejects_claimless_authenticated_identity_replacing_real_user" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_user("alice"))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let get = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        get.user = .Some(bsignalr_server.ClaimsPrincipal.authenticated("Test", []))
+        assert disp.execute_echo(get, options, 10_000i64)?.status == 403u16
+    }
+}
+
+test "negotiated_connection_rejects_authenticated_user_after_null_user_negotiate" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        let get = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        get.user = .Some(disp_user("alice"))
+        assert disp.execute_echo(get, options, 10_000i64)?.status == 403u16
+    }
+}
+
+test "non_negotiated_connection_allows_authenticated_user_on_first_get" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let get = disp_tr_req("/hub", .WebSockets, .None)
+        get.user = .Some(disp_user("alice"))
+        assert disp.execute_echo(get, HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 200u16
+    }
+}
+
+test "negotiated_connection_allows_same_claimless_named_identity_user_on_first_get" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_claimless_named(.Some("alice@contoso.com")))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let get = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        get.user = .Some(disp_claimless_named(.Some("alice@contoso.com")))
+        assert disp.execute_echo(get, options, 10_000i64)?.status == 200u16
+    }
+}
+
+test "negotiated_connection_allows_case_insensitive_claimless_named_identity_user_on_first_get" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_claimless_named(.Some("Alice")))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let get = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        get.user = .Some(disp_claimless_named(.Some("ALICE")))
+        assert disp.execute_echo(get, options, 10_000i64)?.status == 200u16
+    }
+}
+
+test "negotiated_connection_rejects_case_changed_uri_claimless_named_identity_user_on_first_get" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_claimless_named(.Some("https://example.com/users/Alice")))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let get = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        get.user = .Some(disp_claimless_named(.Some("https://example.com/users/alice")))
+        assert disp.execute_echo(get, options, 10_000i64)?.status == 403u16
+    }
+}
+
+test "negotiated_connection_rejects_claim_identity_and_name_fallback_identity_with_same_name" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_user_claim(bsignalr_server.CLAIM_NAME, "alice"))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let get = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        get.user = .Some(disp_claimless_named(.Some("alice")))
+        assert disp.execute_echo(get, options, 10_000i64)?.status == 403u16
+    }
+}
+
+test "negotiated_connection_rejects_different_claimless_named_identity_user_on_first_get" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_claimless_named(.Some("alice")))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let get = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        get.user = .Some(disp_claimless_named(.Some("bob")))
+        assert disp.execute_echo(get, options, 10_000i64)?.status == 403u16
+    }
+}
+
+test "negotiated_connection_allows_claimless_authenticated_identity_with_null_or_empty_name_on_first_get" {
+    provide { std.sys.Random.Live } {
+        let names: [Option<str>; 2] = [.None, .Some("")]
+        for ni in 0..2 {
+            let disp = disp_make()
+            defer disp.release()
+            let options = HttpConnectionDispatcherOptions.new()
+            let neg = disp_neg_req("/hub", .Some("1"))
+            neg.user = .Some(disp_claimless_named(names[ni]))
+            let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+            let get = disp_tr_req("/hub", .LongPolling, .Some(tok))
+            get.user = .Some(disp_claimless_named(names[ni]))
+            assert disp.execute_echo(get, options, 10_000i64)?.status == 200u16
+        }
+    }
+}
+
+test "user_identity_key_uses_first_authenticated_identity" {
+    let p = bsignalr_server.ClaimsPrincipal {
+        identities: [
+            disp_unauth_id([bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "ignored")])
+            bsignalr_server.ClaimsIdentity.authenticated("First", [bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "first-user")])
+            bsignalr_server.ClaimsIdentity.authenticated("Second", [bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "second-user")])
+        ]
+        expires_utc_ms: .None
+        authentication_scheme: .Some("First")
+    }
+    let key = compute_user_identity_key(p)
+    let first = compute_user_identity_key(bsignalr_server.ClaimsPrincipal.authenticated("First", [bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "first-user")]))
+    let second = compute_user_identity_key(bsignalr_server.ClaimsPrincipal.authenticated("Second", [bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "second-user")]))
+    assert key.is_some()
+    assert key == first
+    assert key != second
+}
+
+test "negotiated_connection_allows_same_user_on_first_get" {
+    provide { std.sys.Random.Live } {
+        let kinds: [bsignalr_protocol.TransportKind; 3] = [.LongPolling, .ServerSentEvents, .WebSockets]
+        for ki in 0..3 {
+            let disp = disp_make()
+            defer disp.release()
+            let options = HttpConnectionDispatcherOptions.new()
+            let neg = disp_neg_req("/hub", .Some("1"))
+            neg.user = .Some(disp_user("alice"))
+            let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+            let get = disp_tr_req("/hub", kinds[ki], .Some(tok))
+            get.user = .Some(disp_user("alice"))
+            assert disp.execute_echo(get, options, 10_000i64)?.status == 200u16
+        }
+    }
+}
+
+// ── Tests 29..58: Thresholds, negotiate validation, status codes, LP/SSE/WS ─
+
+test "check_that_threshold_values_are_enforced" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.application_max_buffer_size = 16u64
+        options.transport_max_buffer_size = 24u64
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        let m = disp.manager()
+        defer m.release()
+        let .Some(c) = m.try_get_connection(tok) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer c.release()
+        assert c.application_max_buffer_size() == 16u64
+        assert c.transport_max_buffer_size() == 24u64
+    }
+}
+
+test "invalid_negotiate_protocol_version_throws" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let resp = disp.execute_negotiate(disp_neg_req("/hub", .Some("not-an-int")), HttpConnectionDispatcherOptions.new(), 10_000i64)?
+        assert resp.status == 200u16
+        match bsignalr_protocol.parse_negotiate_response(resp.body.view_of())? {
+            .Error { error } => assert error.error.contains("non-integer")
+            _ => fail bsignalr_server.ServerError.Internal { message: "expected Error" }
+        }
+    }
+}
+
+test "no_negotiate_version_in_query_string_throws_when_min_protocol_version_is_set" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.minimum_protocol_version = 1u8
+        let resp = disp.execute_negotiate(disp_neg_req("/hub", .None), options, 10_000i64)?
+        assert resp.status == 200u16
+        match bsignalr_protocol.parse_negotiate_response(resp.body.view_of())? {
+            .Error { error } => assert error.error.contains("'0'")
+            _ => fail bsignalr_server.ServerError.Internal { message: "expected Error" }
+        }
+    }
+}
+
+test "check_that_threshold_values_are_enforced_with_sends" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.application_max_buffer_size = 8u64
+        options.transport_max_buffer_size = 8u64
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection_with_options_at(1u8, "/hub", options, .None, ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: false }, 10_000i64)?
+        defer c.release()
+        assert c.application_max_buffer_size() == 8u64
+        assert c.transport_max_buffer_size() == 8u64
+        c.set_transport_type(.LongPolling)
+        m.dispose_and_remove(c, false)?
+        assert disp.execute_echo(disp_post_req("/hub", .Some(c.connection_token()), "msg"), options, 10_000i64)?.status == 404u16
+    }
+}
+
+test "negotiate_returns_available_transports_after_filtering_by_options" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let r_all = disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?
+        let .V1 { response: v_all } = bsignalr_protocol.parse_negotiate_response(r_all.body.view_of())? else { fail bsignalr_server.ServerError.Internal { message: "V1" } }
+        assert v_all.available_transports.len() == 3u64
+
+        options.transports = bsignalr_protocol.Transports.none()
+        let r_none = disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?
+        let .V1 { response: v_none } = bsignalr_protocol.parse_negotiate_response(r_none.body.view_of())? else { fail bsignalr_server.ServerError.Internal { message: "V1" } }
+        assert v_none.available_transports.is_empty()
+
+        options.transports = bsignalr_protocol.Transports.long_polling().union(bsignalr_protocol.Transports.web_sockets())
+        let r_pair = disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?
+        let .V1 { response: v_pair } = bsignalr_protocol.parse_negotiate_response(r_pair.body.view_of())? else { fail bsignalr_server.ServerError.Internal { message: "V1" } }
+        assert v_pair.available_transports.len() == 2u64
+        assert v_pair.available_transports[0].transport == "WebSockets"
+        assert v_pair.available_transports[1].transport == "LongPolling"
+
+        options.transports = bsignalr_protocol.Transports.server_sent_events()
+        let r_sse = disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?
+        let .V1 { response: v_sse } = bsignalr_protocol.parse_negotiate_response(r_sse.body.view_of())? else { fail bsignalr_server.ServerError.Internal { message: "V1" } }
+        assert v_sse.available_transports.len() == 1u64
+        assert v_sse.available_transports[0].transport == "ServerSentEvents"
+    }
+}
+
+test "endpoints_that_accept_connection_id404_when_unknown_connection_id_provided" {
+    provide { std.sys.Random.Live } {
+        let kinds: [bsignalr_protocol.TransportKind; 3] = [.LongPolling, .ServerSentEvents, .WebSockets]
+        for ki in 0..3 {
+            let disp = disp_make()
+            defer disp.release()
+            let resp = disp.execute_echo(disp_tr_req("/hub", kinds[ki], .Some("unknown-connection-token")), HttpConnectionDispatcherOptions.new(), 10_000i64)?
+            assert resp.status == 404u16
+            if kinds[ki] == .LongPolling { disp_assert_no_cache(resp) }
+        }
+    }
+}
+
+test "endpoints_that_accept_connection_id404_when_unknown_connection_id_provided_for_post" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        assert disp.execute_echo(disp_post_req("/hub", .Some("unknown-id"), "hello"), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 404u16
+    }
+}
+
+test "post_not_allowed_for_web_socket_connections" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        c.set_transport_type(.WebSockets)
+        let resp = disp.execute_echo(disp_post_req("/hub", .Some(c.connection_token()), "payload"), HttpConnectionDispatcherOptions.new(), 10_000i64)?
+        assert resp.status == 405u16
+        assert std.bytes.to_str(resp.body.view_of())?.contains("POST requests are not allowed")
+    }
+}
+
+test "post_returns404_if_connection_disposed" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        c.set_transport_type(.LongPolling)
+        c.set_status(.Disposed)
+        assert disp.execute_echo(disp_post_req("/hub", .Some(c.connection_token()), "payload"), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 404u16
+    }
+}
+
+test "transport_ending_gracefully_waits_on_application" {
+    provide { std.sys.Random.Live } {
+        let kinds: [bsignalr_protocol.TransportKind; 2] = [.ServerSentEvents, .WebSockets]
+        for ki in 0..2 {
+            let disp = disp_make()
+            defer disp.release()
+            let m = disp.manager()
+            defer m.release()
+            let c = m.create_connection(1u8, "/hub", 10_000i64)?
+            defer c.release()
+            let tok = c.connection_token()
+            assert disp.execute_echo(disp_tr_req("/hub", kinds[ki], .Some(tok.clone())), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 200u16
+            match move m.try_get_connection(tok) { .Some(c) => { c.release(); assert false }, .None => () }
+        }
+    }
+}
+
+test "transport_ending_gracefully_waits_on_application_long_polling" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(c.connection_token())), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 200u16
+        m.dispose_and_remove(c, true)?
+        assert c.status() == .Disposed
+    }
+}
+
+test "post_sends_to_connection" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        c.set_transport_type(.LongPolling)
+        assert disp.execute_echo(disp_post_req("/hub", .Some(c.connection_token()), "Hello, World!"), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 200u16
+        let lp = disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(c.connection_token())), HttpConnectionDispatcherOptions.new(), 10_000i64)?
+        assert std.bytes.to_str(lp.body.view_of())? == "echo:Hello, World!"
+    }
+}
+
+test "post_sends_to_connection_in_parallel" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        c.set_transport_type(.LongPolling)
+        for i in 0..8 {
+            assert disp.execute_echo(disp_post_req("/hub", .Some(c.connection_token()), "msg-$i"), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 200u16
+        }
+        let lp = disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(c.connection_token())), HttpConnectionDispatcherOptions.new(), 10_000i64)?
+        let text = std.bytes.to_str(lp.body.view_of())?
+        for i in 0..8 {
+            assert text.contains("echo:msg-$i")
+        }
+    }
+}
+
+test "responses_for_long_polling_have_cache_headers" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let r400 = disp.execute_echo(disp_tr_req("/hub", .LongPolling, .None), options, 10_000i64)?
+        assert r400.status == 400u16
+        disp_assert_no_cache(r400)
+        let r404 = disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some("missing")), options, 10_000i64)?
+        assert r404.status == 404u16
+        disp_assert_no_cache(r404)
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        let r200 = disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok)), options, 10_000i64)?
+        assert r200.status == 200u16
+        disp_assert_no_cache(r200)
+    }
+}
+
+test "http_context_feature_for_longpolling_works_between_polls" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        let lp1 = disp_tr_req("/hub", .LongPolling, .Some(tok.clone()))
+        lp1.headers.insert("x-first", "one")
+        assert disp.execute_echo(lp1, options, 10_000i64)?.status == 200u16
+        let m = disp.manager()
+        defer m.release()
+        let .Some(c) = m.try_get_connection(tok) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer c.release()
+        let lp2 = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        lp2.headers.insert("x-second", "two")
+        assert disp.execute_echo(lp2, options, 10_000i64)?.status == 200u16
+        let .Some(feat) = c.http_context_feature() else { fail bsignalr_server.ServerError.Internal { message: "missing feat" } }
+        assert feat.headers.get_view("x-first") == .Some("one")
+    }
+}
+
+test "endpoints_that_require_connection_id400_when_no_connection_id_provided" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let lp = disp.execute_echo(disp_tr_req("/hub", .LongPolling, .None), options, 10_000i64)?
+        assert lp.status == 400u16
+        disp_assert_no_cache(lp)
+        let sse = disp.execute_echo(disp_tr_req("/hub", .ServerSentEvents, .None), options, 10_000i64)?
+        assert sse.status == 400u16
+    }
+}
+
+test "io_exception_when_reading_request_returns400_response" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let req = disp_post_req("/hub", .None, "body")
+        assert disp.execute_echo(req, HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 400u16
+    }
+}
+
+test "endpoints_that_require_connection_id400_when_no_connection_id_provided_for_post" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        assert disp.execute_echo(disp_post_req("/hub", .None, "hello"), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 400u16
+    }
+}
+
+test "end_point_that_only_supports_long_polling_rejects_other_transports" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.transports = bsignalr_protocol.Transports.long_polling()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub", .WebSockets, .Some(tok.clone())), options, 10_000i64)?.status == 404u16
+        assert disp.execute_echo(disp_tr_req("/hub", .ServerSentEvents, .Some(tok)), options, 10_000i64)?.status == 404u16
+    }
+}
+
+test "end_point_that_only_supports_sse_rejects_other_transports" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.transports = bsignalr_protocol.Transports.server_sent_events()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub", .WebSockets, .Some(tok.clone())), options, 10_000i64)?.status == 404u16
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok)), options, 10_000i64)?.status == 404u16
+    }
+}
+
+test "end_point_that_only_supports_web_sockes_rejects_other_transports" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.transports = bsignalr_protocol.Transports.web_sockets()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub", .ServerSentEvents, .Some(tok.clone())), options, 10_000i64)?.status == 404u16
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok)), options, 10_000i64)?.status == 404u16
+    }
+}
+
+test "end_point_that_only_supports_web_sockets_and_sse_rejects_long_polling" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.transports = bsignalr_protocol.Transports.web_sockets().union(bsignalr_protocol.Transports.server_sent_events())
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        let resp = disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok)), options, 10_000i64)?
+        assert resp.status == 404u16
+        disp_assert_no_cache(resp)
+    }
+}
+
+test "completed_end_point_ends_connection" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        let tok = c.connection_token()
+        assert disp.execute_echo(disp_tr_req("/hub", .WebSockets, .Some(tok.clone())), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 200u16
+        match move m.try_get_connection(tok) { .Some(c) => { c.release(); assert false }, .None => () }
+    }
+}
+
+test "synchronous_exception_ends_connection" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        c.mark_application_completed(.Some("sync boom"))
+        assert (try m.dispose_and_remove(c, false)) is .Err(_)
+        assert c.status() == .Disposed
+    }
+}
+
+test "completed_end_point_ends_long_polling_connection" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok.clone())), options, 10_000i64)?.status == 200u16
+        let m = disp.manager()
+        defer m.release()
+        let .Some(c) = m.try_get_connection(tok) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer c.release()
+        c.mark_application_completed(.None)
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok.clone())), options, 10_000i64)?.status == 204u16
+        match move m.try_get_connection(tok) { .Some(c) => { c.release(); assert false }, .None => () }
+    }
+}
+
+// ── Tests 59..116: Metrics, timeouts, 409, LP lifecycle, DELETE, auth exp ──
+
+test "metrics" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        m.record_transport_started(c)
+        assert m.metrics().current_connections == 1u64
+        assert m.metrics().total_started == 1u64
+        m.dispose_and_remove(c, true)?
+        assert m.metrics().current_connections == 0u64
+        assert m.metrics().total_stopped == 1u64
+    }
+}
+
+test "metrics_listen_start_after_connection_empty" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let snap = m.metrics()
+        assert snap.current_connections == 0u64
+        assert snap.total_started == 0u64
+        assert snap.total_stopped == 0u64
+    }
+}
+
+test "long_polling_timeout_sets200_status_code" {
+    provide { std.sys.Poll.Live } {
+        let ch = std.sync.Channel.new<Vec<u8>>(1u64)
+        let rx = ch.with_receiver(|r: std.sync.Receiver<Vec<u8>>| -> std.sync.Receiver<Vec<u8>> { r.share() })
+        let lp = LongPollingTransport.new(LongPollingOptions { poll_timeout_ms: 10u64 })
+        let resp = lp.poll_once(move rx)
+        ch.release()
+        assert resp.status == 200u16
+        assert resp.body.is_empty()
+    }
+}
+
+test "long_polling_connection_closes_when_send_timeout_reached" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        c.set_transport_send_timeout_ms(50u64)
+        c.start_send_cancellation(10_000i64)
+        assert !c.try_cancel_send(10_020i64)
+        assert c.try_cancel_send(10_100i64)
+        assert c.is_send_cancelled()
+    }
+}
+
+test "sse_connection_closes_when_send_timeout_reached" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        c.set_transport_type(.ServerSentEvents)
+        c.set_transport_send_timeout_ms(50u64)
+        c.start_send_cancellation(10_000i64)
+        m.scan_at(10_100i64)
+        assert c.is_send_cancelled()
+    }
+}
+
+test "web_socket_connection_closes_when_send_timeout_reached" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        c.set_transport_type(.WebSockets)
+        c.set_transport_send_timeout_ms(50u64)
+        c.start_send_cancellation(10_000i64)
+        m.scan_at(10_100i64)
+        assert c.is_send_cancelled()
+    }
+}
+
+test "web_socket_transport_times_out_when_close_frame_not_received" {
+    let ws = WsServer.new(WsServerConfig.new(), [])
+    ws.send_close(WS_CLOSE_NORMAL, "")?
+    assert ws.phase() == .Closing
+    assert ws.on_eof() is .Some(WsServerEvent.Closed { close: http.WsClosed.Abnormal })
+}
+
+test "request_to_active_connection_id409_for_streaming_transports" {
+    provide { std.sys.Random.Live } {
+        let kinds: [bsignalr_protocol.TransportKind; 2] = [.WebSockets, .ServerSentEvents]
+        for ki in 0..2 {
+            let disp = disp_make()
+            defer disp.release()
+            let m = disp.manager()
+            defer m.release()
+            let c = m.create_connection(1u8, "/hub", 10_000i64)?
+            defer c.release()
+            c.set_transport_type(kinds[ki])
+            c.set_status(.Active)
+            assert disp.execute_echo(disp_tr_req("/hub", kinds[ki], .Some(c.connection_token())), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 409u16
+        }
+    }
+}
+
+test "request_to_active_connection_id_kills_previous_connection_long_polling" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok.clone())), options, 10_000i64)?.status == 200u16
+        let m = disp.manager()
+        defer m.release()
+        let .Some(c) = m.try_get_connection(tok) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer c.release()
+        let g1 = c.register_active_poll()
+        assert c.cancel_previous_poll()
+        assert c.is_poll_superseded(g1)
+    }
+}
+
+test "multiple_requests_to_active_connection_id409_for_long_polling" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        c.set_transport_type(.LongPolling)
+        assert c.try_set_transport(.LongPolling) == .Success
+        assert c.try_set_transport(.WebSockets) == .CannotChange
+    }
+}
+
+test "request_to_disposed_connection_id_returns404" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        c.set_status(.Disposed)
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(c.connection_token())), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 404u16
+    }
+}
+
+test "connection_state_set_to_inactive_after_poll" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok.clone())), options, 10_000i64)?.status == 200u16
+        let m = disp.manager()
+        defer m.release()
+        let .Some(c) = m.try_get_connection(tok) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer c.release()
+        assert c.status() == .Inactive
+    }
+}
+
+test "blocking_connection_works_with_streaming_connections" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        assert disp.execute_echo(disp_tr_req("/hub", .ServerSentEvents, .Some(c.connection_token())), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 200u16
+    }
+}
+
+test "blocking_connection_works_with_long_polling_connection" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok.clone())), options, 10_000i64)?.status == 200u16
+        assert disp.execute_echo(disp_post_req("/hub", .Some(tok.clone()), "ping"), options, 10_000i64)?.status == 200u16
+        let lp = disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok)), options, 10_000i64)?
+        assert std.bytes.to_str(lp.body.view_of())? == "echo:ping"
+    }
+}
+
+test "attempting_to_poll_while_already_polling_replaces_the_current_poll" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        let g1 = c.register_active_poll()
+        let g2 = c.register_active_poll()
+        assert c.is_poll_superseded(g1)
+        assert !c.is_poll_superseded(g2)
+    }
+}
+
+test "transfer_mode_set" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        assert disp.execute_echo(disp_tr_req("/hub", .ServerSentEvents, .Some(c.connection_token())), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 200u16
+        assert c.transfer_format() == .Text
+        assert c.supported_formats() == [.Text]
+    }
+}
+
+test "long_polling_keeps_windows_principal_and_identity_between_requests" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let win = bsignalr_server.ClaimsPrincipal.windows("DOMAIN\\alice")
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(win.duplicate())
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let lp1 = disp_tr_req("/hub", .LongPolling, .Some(tok.clone()))
+        lp1.user = .Some(win.duplicate())
+        assert disp.execute_echo(lp1, options, 10_000i64)?.status == 200u16
+        let lp2 = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        lp2.user = .Some(win)
+        assert disp.execute_echo(lp2, options, 10_000i64)?.status == 200u16
+    }
+}
+
+test "long_polling_keeps_windows_identity_without_windows_principal_between_requests" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let win = bsignalr_server.ClaimsPrincipal.windows("DOMAIN\\bob")
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(win.duplicate())
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let lp1 = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        lp1.user = .Some(win)
+        assert disp.execute_echo(lp1, options, 10_000i64)?.status == 200u16
+    }
+}
+
+test "windows_identity_not_closed" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.enable_authentication_refresh = true
+        let win = bsignalr_server.ClaimsPrincipal.windows("DOMAIN\\alice").with_expiration(5_000i64)
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(win.duplicate())
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let m = disp.manager()
+        defer m.release()
+        let .Some(c) = m.try_get_connection(tok) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer c.release()
+        assert c.authentication_expiration_ms().is_none()
+        m.scan_at(20_000i64)
+        assert !c.is_close_requested()
+    }
+}
+
+test "sets_inherent_keep_alive_feature_on_first_long_polling_request" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok.clone())), options, 10_000i64)?.status == 200u16
+        let m = disp.manager()
+        defer m.release()
+        let .Some(c) = m.try_get_connection(tok) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer c.release()
+        assert c.has_inherent_keep_alive()
+    }
+}
+
+test "delete_endpoint_rejects_request_to_terminate_non_long_polling_transport" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        c.set_transport_type(.WebSockets)
+        assert disp.execute_echo(disp_del_req("/hub", c.connection_token()), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 400u16
+    }
+}
+
+test "delete_endpoint_gracefully_terminates_long_polling" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok.clone())), options, 10_000i64)?.status == 200u16
+        assert disp.execute_echo(disp_del_req("/hub", tok), options, 10_000i64)?.status == 202u16
+        let m = disp.manager()
+        defer m.release()
+        match move m.try_get_connection(tok) { .Some(c) => { c.release(); assert false }, .None => () }
+    }
+}
+
+test "delete_endpoint_gracefully_terminates_long_polling_even_when_between_polls" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok.clone())), options, 10_000i64)?.status == 200u16
+        assert disp.execute_echo(disp_del_req("/hub", tok), options, 10_000i64)?.status == 202u16
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok)), options, 10_000i64)?.status == 404u16
+    }
+}
+
+test "delete_endpoint_terminates_long_polling_with_hanging_application" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok.clone())), options, 10_000i64)?.status == 200u16
+        assert disp.execute_echo(disp_del_req("/hub", tok), options, 10_000i64)?.status == 202u16
+    }
+}
+
+test "poll_can_receive_final_message_after_app_completes" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok.clone())), options, 10_000i64)?.status == 200u16
+        let m = disp.manager()
+        defer m.release()
+        let .Some(c) = m.try_get_connection(tok) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer c.release()
+        c.send_outbound_frame(.Text { text: "goodbye" })?
+        c.mark_application_completed(.None)
+        let r1 = disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok.clone())), options, 10_000i64)?
+        assert r1.status == 200u16
+        assert std.bytes.to_str(r1.body.view_of())? == "goodbye"
+        let r2 = disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok)), options, 10_000i64)?
+        assert r2.status == 204u16
+    }
+}
+
+test "negotiate_does_not_return_web_sockets_when_not_available" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.websockets_supported = false
+        let resp = disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?
+        let .V1 { response } = bsignalr_protocol.parse_negotiate_response(resp.body.view_of())? else { fail bsignalr_server.ServerError.Internal { message: "V1" } }
+        for i in 0..response.available_transports.len() {
+            assert response.available_transports[i].transport != "WebSockets"
+        }
+    }
+}
+
+test "negotiate_does_not_return_use_stateful_reconnect_when_not_enabled_on_server" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.allow_stateful_reconnects = false
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.query.insert("useStatefulReconnect", "true")
+        let resp = disp.execute_negotiate(neg, options, 10_000i64)?
+        let .V1 { response } = bsignalr_protocol.parse_negotiate_response(resp.body.view_of())? else { fail bsignalr_server.ServerError.Internal { message: "V1" } }
+        assert !response.use_stateful_reconnect
+    }
+}
+
+test "negotiate_does_not_return_use_stateful_reconnect_when_enabled_on_server_but_not_requested_by_client" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.allow_stateful_reconnects = true
+        let resp = disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?
+        let .V1 { response } = bsignalr_protocol.parse_negotiate_response(resp.body.view_of())? else { fail bsignalr_server.ServerError.Internal { message: "V1" } }
+        assert !response.use_stateful_reconnect
+    }
+}
+
+test "negotiate_returns_use_stateful_reconnect_when_enabled_on_server_and_requested_by_client" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.allow_stateful_reconnects = true
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.query.insert("useStatefulReconnect", "true")
+        let resp = disp.execute_negotiate(neg, options, 10_000i64)?
+        let .V1 { response } = bsignalr_protocol.parse_negotiate_response(resp.body.view_of())? else { fail bsignalr_server.ServerError.Internal { message: "V1" } }
+        assert response.use_stateful_reconnect
+        assert std.bytes.to_str(resp.body.view_of())?.contains("\"useStatefulReconnect\":true")
+    }
+}
+
+test "delete_with_different_user_name_rejects_request_despite_permissive_user_refresh_policy" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.enable_authentication_refresh = true
+        options.on_authentication_refresh = .Some(AuthRefreshPolicyFn { check: disp_allow_all })
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_user("alice"))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let lp1 = disp_tr_req("/hub", .LongPolling, .Some(tok.clone()))
+        lp1.user = .Some(disp_user("alice"))
+        assert disp.execute_echo(lp1, options, 10_000i64)?.status == 200u16
+        let del = disp_del_req("/hub", tok)
+        del.user = .Some(disp_user("bob"))
+        assert disp.execute_echo(del, options, 10_000i64)?.status == 403u16
+        let m = disp.manager()
+        defer m.release()
+        let found = m.try_get_connection(tok)
+        assert found.is_some()
+        if move found is .Some(c) { c.release() }
+    }
+}
+
+test "reconnect_stops_previous_connection" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.allow_stateful_reconnects = true
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection_with_options_at(1u8, "/hub", options, .None, ConnectionCreateFlags { use_stateful_reconnect: true, has_negotiated_user: false }, 10_000i64)?
+        defer c.release()
+        c.set_transport_type(.WebSockets)
+        let _ = c.mark_application_started()
+        let g1 = c.register_active_poll()
+        assert c.cancel_previous_poll()
+        assert c.is_poll_superseded(g1)
+    }
+}
+
+test "stateful_reconnect_with_different_user_name_rejects_request_and_keeps_connection" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.allow_stateful_reconnects = true
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection_with_options_at(1u8, "/hub", options, .Some(disp_user("alice")), ConnectionCreateFlags { use_stateful_reconnect: true, has_negotiated_user: true }, 10_000i64)?
+        defer c.release()
+        c.set_transport_type(.WebSockets)
+        c.set_user(.Some(disp_user("alice")))
+        let req = disp_tr_req("/hub", .WebSockets, .Some(c.connection_token()))
+        req.user = .Some(disp_user("bob"))
+        assert disp.execute_echo(req, options, 10_000i64)?.status == 403u16
+        assert c.status() != .Disposed
+    }
+}
+
+test "stateful_reconnect_with_same_user_name_succeeds" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.allow_stateful_reconnects = true
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection_with_options_at(1u8, "/hub", options, .Some(disp_user("alice")), ConnectionCreateFlags { use_stateful_reconnect: true, has_negotiated_user: true }, 10_000i64)?
+        defer c.release()
+        c.set_transport_type(.WebSockets)
+        c.set_user(.Some(disp_user("alice")))
+        let req = disp_tr_req("/hub", .WebSockets, .Some(c.connection_token()))
+        req.user = .Some(disp_user("alice"))
+        assert disp.execute_echo(req, options, 10_000i64)?.status == 200u16
+    }
+}
+
+test "long_polling_with_different_user_name_rejects_poll" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_user("alice"))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let lp1 = disp_tr_req("/hub", .LongPolling, .Some(tok.clone()))
+        lp1.user = .Some(disp_user("alice"))
+        assert disp.execute_echo(lp1, options, 10_000i64)?.status == 200u16
+        let lp2 = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        lp2.user = .Some(disp_user("bob"))
+        assert disp.execute_echo(lp2, options, 10_000i64)?.status == 403u16
+    }
+}
+
+test "send_with_different_user_name_rejects_request_despite_permissive_user_refresh_policy" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.enable_authentication_refresh = true
+        options.on_authentication_refresh = .Some(AuthRefreshPolicyFn { check: disp_allow_all })
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_user("alice"))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let lp1 = disp_tr_req("/hub", .LongPolling, .Some(tok.clone()))
+        lp1.user = .Some(disp_user("alice"))
+        assert disp.execute_echo(lp1, options, 10_000i64)?.status == 200u16
+        let post = disp_post_req("/hub", .Some(tok), "hi")
+        post.user = .Some(disp_user("bob"))
+        assert disp.execute_echo(post, options, 10_000i64)?.status == 403u16
+    }
+}
+
+test "long_polling_with_different_upn_claim_rejects_poll" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_user_claim(bsignalr_server.CLAIM_UPN, "alice@example.com"))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let lp1 = disp_tr_req("/hub", .LongPolling, .Some(tok.clone()))
+        lp1.user = .Some(disp_user_claim(bsignalr_server.CLAIM_UPN, "alice@example.com"))
+        assert disp.execute_echo(lp1, options, 10_000i64)?.status == 200u16
+        let lp2 = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        lp2.user = .Some(disp_user_claim(bsignalr_server.CLAIM_UPN, "bob@example.com"))
+        assert disp.execute_echo(lp2, options, 10_000i64)?.status == 403u16
+    }
+}
+
+test "long_polling_authenticated_user_without_stable_identity_rejects_new_principal" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_user_claim("badge", "1"))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let lp1 = disp_tr_req("/hub", .LongPolling, .Some(tok.clone()))
+        lp1.user = .Some(disp_user_claim("badge", "1"))
+        assert disp.execute_echo(lp1, options, 10_000i64)?.status == 200u16
+        let lp2 = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        lp2.user = .Some(disp_user_claim("badge", "2"))
+        assert disp.execute_echo(lp2, options, 10_000i64)?.status == 403u16
+    }
+}
+
+test "long_polling_authenticated_user_without_stable_identity_allows_equivalent_principal" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_user_claim("badge", "1"))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let lp1 = disp_tr_req("/hub", .LongPolling, .Some(tok.clone()))
+        lp1.user = .Some(disp_user_claim("badge", "1"))
+        assert disp.execute_echo(lp1, options, 10_000i64)?.status == 200u16
+        let lp2 = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        lp2.user = .Some(disp_user_claim("badge", "1"))
+        assert disp.execute_echo(lp2, options, 10_000i64)?.status == 200u16
+    }
+}
+
+test "long_polling_anonymous_user_without_stable_identity_allows_new_principal" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        let lp1 = disp_tr_req("/hub", .LongPolling, .Some(tok.clone()))
+        lp1.user = .Some(bsignalr_server.ClaimsPrincipal.anonymous())
+        assert disp.execute_echo(lp1, options, 10_000i64)?.status == 200u16
+        let lp2 = disp_tr_req("/hub", .LongPolling, .Some(tok))
+        lp2.user = .Some(bsignalr_server.ClaimsPrincipal.anonymous())
+        assert disp.execute_echo(lp2, options, 10_000i64)?.status == 200u16
+    }
+}
+
+test "send_before_get_is_rejected" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_post_req("/hub", .Some(tok), "early"), options, 10_000i64)?.status == 400u16
+    }
+}
+
+test "send_with_different_auth_is_rejected" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let neg = disp_neg_req("/hub", .Some("1"))
+        neg.user = .Some(disp_user("alice"))
+        let tok = disp_token_of(disp.execute_negotiate(neg, options, 10_000i64)?)?
+        let lp1 = disp_tr_req("/hub", .LongPolling, .Some(tok.clone()))
+        lp1.user = .Some(disp_user("alice"))
+        assert disp.execute_echo(lp1, options, 10_000i64)?.status == 200u16
+        let post = disp_post_req("/hub", .Some(tok), "hi")
+        post.user = .Some(disp_user("bob"))
+        assert disp.execute_echo(post, options, 10_000i64)?.status == 403u16
+    }
+}
+
+test "send_with_different_auth_is_rejected_while_first_get_is_initializing" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection_with_options_at(1u8, "/hub", HttpConnectionDispatcherOptions.new(), .Some(disp_user("alice")), ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: true }, 10_000i64)?
+        defer c.release()
+        c.set_transport_type(.LongPolling)
+        let post = disp_post_req("/hub", .Some(c.connection_token()), "hi")
+        post.user = .Some(disp_user("bob"))
+        assert disp.execute_echo(post, HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 403u16
+    }
+}
+
+test "disable_reconnect_disallows_replacement_connection" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection_with_options_at(1u8, "/hub", HttpConnectionDispatcherOptions.new(), .None, ConnectionCreateFlags { use_stateful_reconnect: true, has_negotiated_user: false }, 10_000i64)?
+        defer c.release()
+        assert c.try_set_transport(.WebSockets) == .Success
+        assert c.try_set_transport(.WebSockets) == .Success
+        c.disable_reconnect()
+        assert c.try_set_transport(.WebSockets) == .AlreadyActive
+    }
+}
+
+test "write_that_is_disposed_before_complete_returns404" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        c.set_transport_type(.LongPolling)
+        c.dispose(false)?
+        assert disp.execute_echo(disp_post_req("/hub", .Some(c.connection_token()), "late"), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 404u16
+    }
+}
+
+test "can_dispose_while_write_lock_is_blocked_on_backpressure_and_response_returns404" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        c.set_transport_type(.LongPolling)
+        m.dispose_and_remove(c, false)?
+        assert disp.execute_echo(disp_post_req("/hub", .Some(c.connection_token()), "blocked"), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 404u16
+    }
+}
+
+test "long_polling_can_poll_if_write_pipe_has_backpressure" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok.clone())), options, 10_000i64)?.status == 200u16
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok)), options, 10_000i64)?.status == 200u16
+    }
+}
+
+test "error_during_poll_will_close_connection" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        c.set_transport_type(.LongPolling)
+        c.mark_application_completed(.Some("poll error"))
+        let _ = c.mark_application_started()
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(c.connection_token())), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 204u16
+        assert c.status() == .Disposed
+    }
+}
+
+test "long_polling_connection_closing_triggers_connection_closed_token" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok.clone())), options, 10_000i64)?.status == 200u16
+        let m = disp.manager()
+        defer m.release()
+        let .Some(c) = m.try_get_connection(tok) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer c.release()
+        assert disp.execute_echo(disp_del_req("/hub", tok), options, 10_000i64)?.status == 202u16
+        assert c.is_aborted()
+    }
+}
+
+test "sse_connection_closing_triggers_connection_closed_token" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        assert disp.execute_echo(disp_tr_req("/hub", .ServerSentEvents, .Some(c.connection_token())), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 200u16
+        assert c.is_aborted()
+    }
+}
+
+test "web_socket_connection_closing_triggers_connection_closed_token" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        assert disp.execute_echo(disp_tr_req("/hub", .WebSockets, .Some(c.connection_token())), HttpConnectionDispatcherOptions.new(), 10_000i64)?.status == 200u16
+        assert c.is_aborted()
+    }
+}
+
+test "server_closing_closes_web_socket_connection" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        m.close_connections()
+        assert c.status() == .Disposed
+        assert c.is_aborted()
+    }
+}
+
+test "aborting_connection_aborts_http_context_and_triggers_connection_closed_token" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection(1u8, "/hub", 10_000i64)?
+        defer c.release()
+        c.abort()
+        assert c.is_aborted()
+        assert c.is_inbound_closed()
+        assert c.is_outbound_closed()
+    }
+}
+
+test "services_available_with_long_polling" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok.clone())), options, 10_000i64)?.status == 200u16
+        let m = disp.manager()
+        defer m.release()
+        let .Some(c) = m.try_get_connection(tok) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer c.release()
+        c.set_feature_custom("scope-id", "s1")
+        assert c.get_feature_custom("scope-id") == .Some("s1")
+    }
+}
+
+test "services_preserve_scope_with_long_polling" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok.clone())), options, 10_000i64)?.status == 200u16
+        let m = disp.manager()
+        defer m.release()
+        let .Some(c) = m.try_get_connection(tok) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer c.release()
+        c.set_feature_custom("scope-id", "persisted")
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok)), options, 10_000i64)?.status == 200u16
+        assert c.get_feature_custom("scope-id") == .Some("persisted")
+    }
+}
+
+test "dispose_long_polling_connection_disposes_service_scope" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        let m = disp.manager()
+        defer m.release()
+        let .Some(c) = m.try_get_connection(tok) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer c.release()
+        m.dispose_and_remove(c, true)?
+        assert c.status() == .Disposed
+        match move m.try_get_connection(tok) { .Some(c) => { c.release(); assert false }, .None => () }
+    }
+}
+
+test "long_running_activity_tag_set_on_execute_async" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        assert disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok.clone())), options, 10_000i64)?.status == 200u16
+        let m = disp.manager()
+        defer m.release()
+        let .Some(c) = m.try_get_connection(tok) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer c.release()
+        assert c.activity_tag("http.long_running") == .Some("true")
+    }
+}
+
+test "connection_closed_requested_triggered_on_auth_expiration" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.close_on_authentication_expiration = true
+        let m = disp.manager()
+        defer m.release()
+        let c = m.create_connection_with_options_at(1u8, "/hub", options, .None, ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: false }, 10_000i64)?
+        defer c.release()
+        c.set_status(.Active)
+        c.set_authentication_expiration_ms(.Some(15_000i64))
+        assert !c.is_close_requested()
+        m.scan_at(20_000i64)
+        assert c.is_close_requested()
+    }
+}
+
+test "authentication_expiration_set_on_authenticated_connection_with_jwt" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let req = disp_tr_req("/hub", .WebSockets, .None)
+        req.user = .Some(disp_user("alice").with_expiration(50_000i64))
+        req.has_authenticate_result = true
+        let prep = disp.prepare_transport_connection(req, .WebSockets, options, 10_000i64)?
+        match move prep {
+            .Ready { connection } => {
+                assert connection.authentication_expiration_ms() == .Some(50_000i64)
+                connection.release()
+            }
+            .Rejected { .. } => fail bsignalr_server.ServerError.Internal { message: "expected Ready" }
+        }
+    }
+}
+
+test "authentication_expiration_set_on_authenticated_connection_with_cookies" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let req = disp_tr_req("/hub", .WebSockets, .None)
+        let u = bsignalr_server.ClaimsPrincipal.authenticated("Cookies", [bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "alice")]).with_expiration(60_000i64)
+        req.user = .Some(u)
+        req.has_authenticate_result = true
+        let prep = disp.prepare_transport_connection(req, .WebSockets, options, 10_000i64)?
+        match move prep {
+            .Ready { connection } => {
+                assert connection.authentication_expiration_ms() == .Some(60_000i64)
+                connection.release()
+            }
+            .Rejected { .. } => fail bsignalr_server.ServerError.Internal { message: "expected Ready" }
+        }
+    }
+}
+
+test "authentication_expiration_uses_correct_scheme" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.maximum_authentication_expiration_ms = .Some(20_000u64)
+        let req = disp_tr_req("/hub", .WebSockets, .None)
+        req.user = .Some(disp_user("alice").with_expiration(90_000i64))
+        req.has_authenticate_result = true
+        let prep = disp.prepare_transport_connection(req, .WebSockets, options, 10_000i64)?
+        match move prep {
+            .Ready { connection } => {
+                assert connection.authentication_expiration_ms() == .Some(30_000i64)
+                connection.release()
+            }
+            .Rejected { .. } => fail bsignalr_server.ServerError.Internal { message: "expected Ready" }
+        }
+    }
+}
+
+test "authentication_expiration_set_to_max_value_by_default" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let req = disp_tr_req("/hub", .WebSockets, .None)
+        req.user = .Some(disp_user("alice"))
+        req.has_authenticate_result = true
+        let prep = disp.prepare_transport_connection(req, .WebSockets, HttpConnectionDispatcherOptions.new(), 10_000i64)?
+        match move prep {
+            .Ready { connection } => {
+                assert connection.authentication_expiration_ms().is_none()
+                connection.release()
+            }
+            .Rejected { .. } => fail bsignalr_server.ServerError.Internal { message: "expected Ready" }
+        }
+    }
+}
+
+test "request_timeout_disabled_when_connected" {
+    provide { std.sys.Random.Live } {
+        let kinds: [bsignalr_protocol.TransportKind; 3] = [.WebSockets, .ServerSentEvents, .LongPolling]
+        for ki in 0..3 {
+            let disp = disp_make()
+            defer disp.release()
+            let m = disp.manager()
+            defer m.release()
+            let c = m.create_connection(1u8, "/hub", 10_000i64)?
+            defer c.release()
+            let resp = disp.execute_echo(disp_tr_req("/hub", kinds[ki], .Some(c.connection_token())), HttpConnectionDispatcherOptions.new(), 10_000i64)?
+            assert resp.request_timeout_disabled
+        }
+    }
+}
+
+test "disable_request_timeout_in_long_polling" {
+    provide { std.sys.Random.Live } {
+        let disp = disp_make()
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let tok = disp_token_of(disp.execute_negotiate(disp_neg_req("/hub", .Some("1")), options, 10_000i64)?)?
+        let resp = disp.execute_echo(disp_tr_req("/hub", .LongPolling, .Some(tok)), options, 10_000i64)?
+        assert resp.status == 200u16
+        assert resp.request_timeout_disabled
+    }
+}

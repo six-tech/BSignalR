@@ -1,0 +1,274 @@
+/// Configuration types and exact ASP.NET Core defaults for `bsignalr_server_http`.
+namespace bsignalr_server_http
+
+/// Exact ASP.NET Core default `ApplicationMaxBufferSize` (65,536 bytes = 64 KiB).
+pub const DEFAULT_APPLICATION_MAX_BUFFER_SIZE: u64 = 65_536u64
+
+/// Exact ASP.NET Core default `TransportMaxBufferSize` (65,536 bytes = 64 KiB).
+pub const DEFAULT_TRANSPORT_MAX_BUFFER_SIZE: u64 = 65_536u64
+
+/// Exact ASP.NET Core default `TransportSendTimeout` (10 seconds in milliseconds).
+pub const DEFAULT_TRANSPORT_SEND_TIMEOUT_MS: u64 = 10_000u64
+
+/// Exact ASP.NET Core default `LongPollingOptions.PollTimeout` (90 seconds in milliseconds).
+pub const DEFAULT_LONG_POLLING_POLL_TIMEOUT_MS: u64 = 90_000u64
+
+/// Exact ASP.NET Core default `WebSocketOptions.CloseTimeout` (5 seconds in milliseconds).
+pub const DEFAULT_WEBSOCKET_CLOSE_TIMEOUT_MS: u64 = 5_000u64
+
+/// Exact ASP.NET Core default `ConnectionOptions.DisconnectTimeout` (15 seconds in milliseconds).
+pub const DEFAULT_DISCONNECT_TIMEOUT_MS: u64 = 15_000u64
+
+/// Subprotocol selection callback wrapper for WebSocket upgrades (non-capturing function pointer).
+@derive(Copy)
+pub struct SubProtocolSelector {
+    pub select: fn([str]) -> Option<str>
+}
+
+/// Copies a `SubProtocolSelector`.
+pub fn SubProtocolSelector.duplicate(s: SubProtocolSelector) -> SubProtocolSelector {
+    SubProtocolSelector { select: s.select }
+}
+
+/// Additional endpoint authentication refresh policy callback wrapper.
+@derive(Copy)
+pub struct AuthRefreshPolicyFn {
+    pub check: fn(bsignalr_server.AuthenticationRefreshContext) -> Result<bool, bsignalr_server.ServerError>
+}
+
+/// Copies an `AuthRefreshPolicyFn`.
+pub fn AuthRefreshPolicyFn.duplicate(f: AuthRefreshPolicyFn) -> AuthRefreshPolicyFn {
+    AuthRefreshPolicyFn { check: f.check }
+}
+
+/// Long Polling transport configuration (ASP.NET Core `LongPollingOptions`).
+@derive(Copy, Eq, Show)
+pub struct LongPollingOptions {
+    /// Maximum time a Long Polling `GET` waits for data before returning `200 OK` (default 90s).
+    pub poll_timeout_ms: u64 = DEFAULT_LONG_POLLING_POLL_TIMEOUT_MS
+}
+
+/// Creates `LongPollingOptions` with exact ASP.NET Core defaults.
+pub fn LongPollingOptions.new() -> LongPollingOptions {
+    LongPollingOptions { poll_timeout_ms: DEFAULT_LONG_POLLING_POLL_TIMEOUT_MS }
+}
+
+/// WebSockets transport configuration (ASP.NET Core `WebSocketOptions`).
+@derive(Copy)
+pub struct WebSocketOptions {
+    /// Maximum time to wait for a peer WebSocket Close frame (default 5s).
+    pub close_timeout_ms: u64 = DEFAULT_WEBSOCKET_CLOSE_TIMEOUT_MS
+    /// Optional selector invoked with client-offered `Sec-WebSocket-Protocol` values.
+    pub sub_protocol_selector: Option<SubProtocolSelector> = .None
+    /// Maximum incoming payload length for a single RFC 6455 frame (default 1 MiB).
+    pub max_frame_bytes: u64 = 1_048_576u64
+    /// Maximum total incoming payload length for a reassembled message (default 4 MiB).
+    pub max_message_bytes: u64 = 4_194_304u64
+}
+
+/// Creates `WebSocketOptions` with exact ASP.NET Core defaults.
+pub fn WebSocketOptions.new() -> WebSocketOptions {
+    WebSocketOptions {
+        close_timeout_ms: DEFAULT_WEBSOCKET_CLOSE_TIMEOUT_MS
+        sub_protocol_selector: .None
+        max_frame_bytes: 1_048_576u64
+        max_message_bytes: 4_194_304u64
+    }
+}
+
+/// Duplicates `WebSocketOptions`.
+pub fn WebSocketOptions.duplicate(options: WebSocketOptions) -> WebSocketOptions {
+    let close_ms = options.close_timeout_ms
+    let max_frame = options.max_frame_bytes
+    let max_msg = options.max_message_bytes
+    let sel = options.sub_protocol_selector
+    WebSocketOptions {
+        close_timeout_ms: close_ms
+        sub_protocol_selector: sel
+        max_frame_bytes: max_frame
+        max_message_bytes: max_msg
+    }
+}
+
+/// Connection manager options (ASP.NET Core `ConnectionOptions`).
+@derive(Copy, Eq, Show)
+pub struct ConnectionOptions {
+    /// Time an inactive connection is kept alive before disposal (default 15s).
+    pub disconnect_timeout_ms: u64 = DEFAULT_DISCONNECT_TIMEOUT_MS
+}
+
+/// Boolean options controlling `HttpConnectionContext` creation.
+@derive(Copy, Eq, Show)
+pub struct ConnectionContextFlags {
+    /// Whether stateful reconnect is enabled on the connection.
+    pub use_stateful_reconnect: bool = false
+    /// Whether the connection should close when authentication expires.
+    pub close_on_auth_expiration: bool = false
+}
+
+/// Boolean options controlling `HttpConnectionManager.create_connection_with_options*`.
+@derive(Copy, Eq, Show)
+pub struct ConnectionCreateFlags {
+    /// Whether stateful reconnect is enabled on the connection.
+    pub use_stateful_reconnect: bool = false
+    /// Whether a negotiated user snapshot was explicitly recorded.
+    pub has_negotiated_user: bool = false
+}
+
+/// Boolean options controlling `handle_negotiate_with_auth_result`.
+@derive(Copy, Eq, Show)
+pub struct NegotiateRequestFlags {
+    /// Whether the client requested stateful reconnect.
+    pub use_stateful_reconnect: bool = false
+    /// Whether an authentication result feature was present on the request.
+    pub authenticate_result_present: bool = false
+}
+
+/// Boolean options controlling `build_negotiate_response`.
+@derive(Copy, Eq, Show)
+pub struct NegotiateResponseFlags {
+    /// Whether the authenticated principal is a Windows identity.
+    pub has_windows_user: bool = false
+    /// Whether the client requested stateful reconnect.
+    pub client_requested_stateful_reconnect: bool = false
+}
+
+/// Capability flags controlling `DefaultTransportFactory`.
+@derive(Copy, Eq, Show)
+pub struct TransportFactoryOptions {
+    /// Whether an HTTP client is available for SSE and Long Polling.
+    pub has_http_client: bool = true
+    /// Whether WebSockets are supported by the host runtime.
+    pub websockets_supported: bool = true
+}
+
+/// Creates `ConnectionOptions` with exact ASP.NET Core defaults.
+pub fn ConnectionOptions.new() -> ConnectionOptions {
+    ConnectionOptions { disconnect_timeout_ms: DEFAULT_DISCONNECT_TIMEOUT_MS }
+}
+
+/// Dispatcher options matching ASP.NET Core's `HttpConnectionDispatcherOptions`.
+pub struct HttpConnectionDispatcherOptions {
+    /// Enabled transports bitmask (default: all transports).
+    pub transports: bsignalr_protocol.Transports
+    /// Maximum buffer size between transport and application (default 64 KiB).
+    pub application_max_buffer_size: u64 = DEFAULT_APPLICATION_MAX_BUFFER_SIZE
+    /// Maximum buffer size between application and transport (default 64 KiB).
+    pub transport_max_buffer_size: u64 = DEFAULT_TRANSPORT_MAX_BUFFER_SIZE
+    /// Maximum time allowed for a transport write before aborting (default 10s).
+    pub transport_send_timeout_ms: u64 = DEFAULT_TRANSPORT_SEND_TIMEOUT_MS
+    /// Minimum negotiate protocol version accepted (default 0).
+    pub minimum_protocol_version: u8 = 0u8
+    /// Whether stateful reconnect is enabled (default false).
+    pub allow_stateful_reconnects: bool = false
+    /// Whether to close connections automatically when authentication expires (default false).
+    pub close_on_authentication_expiration: bool = false
+    /// Whether `POST /refresh` and auth-refresh callbacks are enabled (default false).
+    pub enable_authentication_refresh: bool = false
+    /// Whether Long Polling polls carrying a different identity fall back to legacy in-poll refresh.
+    pub use_legacy_long_polling_authentication_refresh: bool = false
+    /// Optional callback deciding whether a refreshed principal may replace the current principal.
+    pub on_authentication_refresh: Option<AuthRefreshPolicyFn> = .None
+    /// Optional upper bound on advertised/accepted authentication expiration in milliseconds.
+    pub maximum_authentication_expiration_ms: Option<u64> = .None
+    /// Long Polling specific options.
+    pub long_polling: LongPollingOptions
+    /// WebSockets specific options.
+    pub web_sockets: WebSocketOptions
+    /// Authorization metadata configured on the endpoint options.
+    pub authorization_data: Vec<bsignalr_server.AuthorizationMetadata>
+    /// Whether the underlying server supports WebSockets (default true).
+    pub websockets_supported: bool = true
+}
+
+/// Creates `HttpConnectionDispatcherOptions` with exact ASP.NET Core defaults.
+pub fn HttpConnectionDispatcherOptions.new() -> HttpConnectionDispatcherOptions {
+    HttpConnectionDispatcherOptions {
+        transports: bsignalr_protocol.Transports.all()
+        application_max_buffer_size: DEFAULT_APPLICATION_MAX_BUFFER_SIZE
+        transport_max_buffer_size: DEFAULT_TRANSPORT_MAX_BUFFER_SIZE
+        transport_send_timeout_ms: DEFAULT_TRANSPORT_SEND_TIMEOUT_MS
+        minimum_protocol_version: 0u8
+        allow_stateful_reconnects: false
+        close_on_authentication_expiration: false
+        enable_authentication_refresh: false
+        use_legacy_long_polling_authentication_refresh: false
+        on_authentication_refresh: .None
+        maximum_authentication_expiration_ms: .None
+        long_polling: LongPollingOptions.new()
+        web_sockets: WebSocketOptions.new()
+        authorization_data: []
+        websockets_supported: true
+    }
+}
+
+/// Duplicates `HttpConnectionDispatcherOptions`.
+pub fn HttpConnectionDispatcherOptions.duplicate(options: HttpConnectionDispatcherOptions) -> HttpConnectionDispatcherOptions {
+    let auth_cb: Option<AuthRefreshPolicyFn> = match options.on_authentication_refresh {
+        .Some(f) => .Some(f.duplicate())
+        .None => .None
+    }
+    HttpConnectionDispatcherOptions {
+        transports: options.transports
+        application_max_buffer_size: options.application_max_buffer_size
+        transport_max_buffer_size: options.transport_max_buffer_size
+        transport_send_timeout_ms: options.transport_send_timeout_ms
+        minimum_protocol_version: options.minimum_protocol_version
+        allow_stateful_reconnects: options.allow_stateful_reconnects
+        close_on_authentication_expiration: options.close_on_authentication_expiration
+        enable_authentication_refresh: options.enable_authentication_refresh
+        use_legacy_long_polling_authentication_refresh: options.use_legacy_long_polling_authentication_refresh
+        on_authentication_refresh: auth_cb
+        maximum_authentication_expiration_ms: options.maximum_authentication_expiration_ms
+        long_polling: options.long_polling
+        web_sockets: options.web_sockets.duplicate()
+        authorization_data: bsignalr_server.clone_auth_metadata(options.authorization_data.view_of())
+        websockets_supported: options.websockets_supported
+    }
+}
+
+/// Sets `application_max_buffer_size`, rejecting negative values.
+pub fn HttpConnectionDispatcherOptions.set_application_max_buffer_size(
+    mut options: HttpConnectionDispatcherOptions,
+    value: i64,
+) fails { bsignalr_server.ServerError } {
+    if value < 0i64 {
+        fail .ArgumentOutOfRange {
+            param: "application_max_buffer_size"
+            message: "ApplicationMaxBufferSize cannot be negative."
+        }
+    }
+    options.application_max_buffer_size = value.to_u64()
+}
+
+/// Sets `transport_max_buffer_size`, rejecting negative values.
+pub fn HttpConnectionDispatcherOptions.set_transport_max_buffer_size(
+    mut options: HttpConnectionDispatcherOptions,
+    value: i64,
+) fails { bsignalr_server.ServerError } {
+    if value < 0i64 {
+        fail .ArgumentOutOfRange {
+            param: "transport_max_buffer_size"
+            message: "TransportMaxBufferSize cannot be negative."
+        }
+    }
+    options.transport_max_buffer_size = value.to_u64()
+}
+
+/// Sets `maximum_authentication_expiration_ms`, rejecting non-positive durations (`<= 0`).
+pub fn HttpConnectionDispatcherOptions.set_maximum_authentication_expiration_ms(
+    mut options: HttpConnectionDispatcherOptions,
+    value: Option<i64>,
+) fails { bsignalr_server.ServerError } {
+    if value is .Some(ms) {
+        if ms <= 0i64 {
+            fail .ArgumentOutOfRange {
+                param: "maximum_authentication_expiration"
+                message: "MaximumAuthenticationExpiration must be positive."
+            }
+        }
+        options.maximum_authentication_expiration_ms = .Some(ms.to_u64())
+    } else {
+        options.maximum_authentication_expiration_ms = .None
+    }
+}

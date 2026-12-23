@@ -1,0 +1,124 @@
+/// `POST /<hub>/refresh` authentication refresh endpoint handler.
+namespace bsignalr_server_http
+
+/// HTTP header carrying the private SignalR connection token for `POST /refresh`.
+pub const HEADER_CONNECTION_TOKEN: str = "X-SignalR-Connection-Token"
+
+/// Result returned by `handle_refresh`.
+@derive(Eq, Show)
+pub struct RefreshHttpResponse {
+    /// HTTP status code (`200`, `400`, `403`, `404`, `405`).
+    pub status: u16
+    /// Optional JSON response body (e.g. `{"tokenLifetimeSeconds": 300}`).
+    pub body: Vec<u8>
+}
+
+priv fn refresh_json_error(status: u16, error: str) -> RefreshHttpResponse {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", error)
+    w.end_object()
+    let raw = w.finish_bytes()
+    RefreshHttpResponse {
+        status
+        body: std.bytes.Bytes.into_vec(move raw)
+    }
+}
+
+priv fn refresh_json_ok(token_lifetime_seconds: Option<u64>) -> RefreshHttpResponse {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    if token_lifetime_seconds is .Some(secs) {
+        w.field_u64("tokenLifetimeSeconds", secs)
+    }
+    w.end_object()
+    let raw = w.finish_bytes()
+    RefreshHttpResponse {
+        status: 200u16
+        body: std.bytes.Bytes.into_vec(move raw)
+    }
+}
+
+/// Executes a `POST /refresh` request (rejects non-POST with `405 Method Not Allowed`).
+/// Requires the private connection token strictly in `X-SignalR-Connection-Token` (never query string).
+pub fn handle_refresh(
+    manager: HttpConnectionManager,
+    endpoint_key: str,
+    options: HttpConnectionDispatcherOptions,
+    method: str,
+    header_connection_token: Option<str>,
+    _query_connection_token: Option<str>,
+    incoming_user: Option<bsignalr_server.ClaimsPrincipal>,
+    authenticate_result_present: bool,
+    now_ms: i64,
+) -> RefreshHttpResponse fails { bsignalr_server.ServerError } {
+    if !bsignalr_server.eq_ignore_ascii_case(method, "POST") {
+        return RefreshHttpResponse { status: 405u16, body: [] }
+    }
+
+    if !options.enable_authentication_refresh {
+        return refresh_json_error(404u16, "refresh_disabled")
+    }
+
+    let token: str = match header_connection_token {
+        .Some(t) if !t.is_empty() => t
+        _ => return refresh_json_error(400u16, "missing_connection_token")
+    }
+
+    let .Some(connection) = manager.try_get_connection_for_endpoint(token, endpoint_key) else {
+        return refresh_json_error(404u16, "connection_not_found")
+    }
+    defer connection.release()
+
+    if connection.status() == .Disposed {
+        return refresh_json_error(404u16, "connection_not_found")
+    }
+
+    // Negotiate v0 connections have no secret token (`connection_id == connection_token`).
+    if connection.connection_id() == connection.connection_token() {
+        return refresh_json_error(400u16, "unsupported_negotiate_version")
+    }
+
+    let new_principal: bsignalr_server.ClaimsPrincipal = match incoming_user {
+        .Some(u) => u.duplicate()
+        .None => bsignalr_server.ClaimsPrincipal.anonymous()
+    }
+    if connection.has_windows_identity_user() || new_principal.is_windows() {
+        return refresh_json_error(400u16, "windows_identity_not_supported")
+    }
+
+    // Before the first transport GET establishes `connection.user`, the negotiate principal
+    // is the connection identity and refresh policies must not bypass that initial binding.
+    if connection.user().is_none()
+        && connection.has_negotiated_user()
+        && !connection.is_user_associated_with_connection(.Some(new_principal.duplicate()))
+    {
+        return refresh_json_error(403u16, "user_changed")
+    }
+
+    let new_expiration_ms: Option<i64> = if !authenticate_result_present {
+        .None
+    } else {
+        apply_maximum_authentication_expiration(new_principal.expires_utc_ms, options, now_ms)
+    }
+
+    let update_result = connection.update_user_with_policy(
+        new_principal.duplicate(),
+        new_expiration_ms,
+        options.on_authentication_refresh,
+    )?
+
+    match update_result {
+        .Rejected => return refresh_json_error(403u16, "user_changed")
+        .AdditionalPolicyRejected => return refresh_json_error(403u16, "permission_change_rejected")
+        .Stale => {
+            if !connection.is_user_associated_with_connection(.Some(new_principal)) {
+                return refresh_json_error(403u16, "user_changed")
+            }
+        }
+        .Updated => ()
+    }
+
+    let token_lifetime_seconds = compute_token_lifetime_seconds(new_expiration_ms, now_ms)
+    refresh_json_ok(token_lifetime_seconds)
+}

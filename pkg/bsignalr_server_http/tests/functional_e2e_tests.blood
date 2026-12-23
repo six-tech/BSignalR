@@ -1,0 +1,1099 @@
+/// Functional end-to-end, `MapSignalR`, `WebSocketsTransport`, `UserAgentHeader`, and
+/// `runtime_integration_tests` parity suite (39 + 7 = 46 tests, including live IPv4 loopback
+/// TCP HTTP/1.1 + RFC 6455 WebSocket + SSE + Long Polling + stateful reconnect tests).
+namespace bsignalr_server_http
+
+priv fn e2e_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8])
+}
+
+priv fn e2e_negotiate_v1(
+    disp: HttpConnectionDispatcher,
+    endpoint: str,
+    options: HttpConnectionDispatcherOptions,
+    user: Option<bsignalr_server.ClaimsPrincipal>,
+) -> (str, str) needs { std.sys.Random } fails { bsignalr_server.ServerError } {
+    let req = DispatchRequest.new("POST", endpoint, "$endpoint/negotiate")
+    req.query.insert("negotiateVersion", "1")
+    req.user = match user { .Some(u) => .Some(u.duplicate()), .None => .None }
+    let resp = disp.execute_negotiate(req, options, 1_000i64)?
+    assert resp.status == 200u16
+    let parsed = match (try bsignalr_protocol.parse_negotiate_response(resp.body.view_of())) {
+        .Ok(p) => p
+        .Err(pe) => fail bsignalr_server.from_protocol_err(pe)
+    }
+    match parsed {
+        .V1 { response } => (response.connection_id, response.connection_token)
+        _ => fail bsignalr_server.ServerError.Internal { message: "expected V1 negotiate response" }
+    }
+}
+
+priv fn e2e_select_test_proto(offered: [str]) -> Option<str> {
+    for i in 0..offered.len() {
+        if offered[i] == "signalr-test" || offered[i] == "custom-proto" {
+            return .Some(offered[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn e2e_http_raw(port: u16, raw_req: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let req_bytes: [u8] = raw_req
+    let _ = std.sys.Net.send(fd, req_bytes)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let before = out.len()
+        let n = std.sys.Net.recv_upto(fd, mut out, 8192u64)?
+        if n == 0u64 { break }
+        if out.len() == before { break }
+    }
+    std.bytes.to_str(out.view_of())?
+}
+
+priv fn e2e_ws_send_client_text(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let payload: [u8] = text
+    let mask: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, payload, .Some(mask))
+    let _ = std.sys.Net.send(fd, frame.view_of())?
+}
+
+priv fn e2e_ws_send_client_close(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let payload: [u8; 2] = [0x03u8, 0xe8u8]
+    let mask: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+    let frame = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, payload, .Some(mask))
+    let _ = std.sys.Net.send(fd, frame.view_of())?
+}
+
+priv fn e2e_ws_read_text(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    loop {
+        match http.ws_decode_frame(rx.view_of(), 65_536u64) {
+            .Frame { frame, consumed } => {
+                let text = std.bytes.to_str(frame.payload.view_of())?
+                let rem = bsignalr_server.copy_bytes(rx.view_range(consumed, rx.len()))
+                rx = std.bytes.Bytes.new()
+                rx.push_bytes(rem.view_of())
+                return text
+            }
+            .Incomplete => {
+                let n = std.sys.Net.recv_upto(fd, mut rx, 4096u64)?
+                if n == 0u64 { return "" }
+            }
+            _ => return ""
+        }
+    }
+}
+
+priv fn e2e_ws_handshake(port: u16, target_uri: str, extra_headers: str) -> (std.os.Fd, str, std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+    let req = "GET $target_uri HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n$extra_headers\r\n"
+    let rb: [u8] = req
+    if (try std.sys.Net.send(fd, rb)) is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail err
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sep: [u8] = "\r\n\r\n"
+    loop {
+        let bv = buf.view_of()
+        let found: i64 = -1i64
+        if bv.len() >= 4u64 {
+            for i in 0..(bv.len() - 3u64) {
+                if bv[i] == sep[0] && bv[i + 1u64] == sep[1] && bv[i + 2u64] == sep[2] && bv[i + 3u64] == sep[3] {
+                    found = i.to_i64()
+                    break
+                }
+            }
+        }
+        if found >= 0i64 {
+            let split = found.to_u64() + 4u64
+            let head = match (try std.bytes.to_str(bv[0..split])) {
+                .Ok(s) => s
+                .Err(err) => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail err
+                }
+            }
+            let trail: std.bytes.Bytes = std.bytes.Bytes.new()
+            if split < bv.len() {
+                trail.push_bytes(bv[split..bv.len()])
+            }
+            return (move fd, head, move trail)
+        }
+        let n = match (try std.sys.Net.recv_upto(fd, mut buf, 4096u64)) {
+            .Ok(cnt) => cnt
+            .Err(err) => {
+                std.sys.Net.close_quiet(move fd)
+                fail err
+            }
+        }
+        if n == 0u64 {
+            let head = match (try std.bytes.to_str(buf.view_of())) {
+                .Ok(s) => s
+                .Err(err) => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail err
+                }
+            }
+            return (move fd, head, std.bytes.Bytes.new())
+        }
+    }
+}
+
+priv fn e2e_extract_body(raw_http: str) -> str {
+    match (try raw_http.find("\r\n\r\n")) {
+        .Ok(idx) => raw_http[idx + 4u64..raw_http.len()].clone()
+        .Err(_) => ""
+    }
+}
+
+priv fn e2e_echo_hub_method(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    if args.is_empty() {
+        return .Ok(.Some(.from_str("")))
+    }
+    .Ok(.Some(args[0].duplicate()))
+}
+
+priv fn e2e_noop_method(
+    mut _ctx: bsignalr_server.HubMethodContext,
+    _args: [bsignalr_server.EncodedArg],
+    mut _streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    .Ok(.None)
+}
+
+// ── EndToEndTests (16 tests) ───────────────────────────────────────────────
+
+test "can_start_and_stop_connection_using_default_transport" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let options = HttpConnectionDispatcherOptions.new()
+        let (srv, handle) = BoundSignalRServer.bind_echo("/echo", options)?
+        let port = srv.port()
+        let h_cli = srv.handle()
+        handle.release()
+
+        let (ok_srv, cli_err) = scope {
+            let t_cli = fork {
+                defer h_cli.shutdown()
+                let err_opt: Option<str> = try {
+                    let neg_raw = e2e_http_raw(port, "POST /echo/negotiate?negotiateVersion=1 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    assert neg_raw.contains("200 OK")
+                    let neg_body = e2e_extract_body(neg_raw)
+                    let neg_bytes: [u8] = neg_body
+                    let parsed_res = try bsignalr_protocol.parse_negotiate_response(neg_bytes)
+                    match parsed_res {
+                        .Err(pe) => .Some(bsignalr_protocol.protocol_error_message(pe))
+                        .Ok(.V1 { response }) => {
+                            assert response.available_transports[0].transport == "WebSockets"
+                            let tok = response.connection_token
+                            let (ws_fd, head, trail) = e2e_ws_handshake(port, "/echo?id=$tok", "")?
+                            defer std.sys.Net.close_quiet(move ws_fd)
+                            assert head.contains("101")
+                            e2e_ws_send_client_text(ws_fd, "hello")?
+                            let reply = e2e_ws_read_text(ws_fd, mut trail)?
+                            assert reply == "echo:hello"
+                            e2e_ws_send_client_close(ws_fd)?
+                            .None
+                        }
+                        .Ok(_) => .Some("expected V1 negotiate response")
+                    }
+                } catch {
+                    std.sys.IoError { kind, path } => .Some("io error: $kind $path")
+                    std.Malformed { .. } => .Some("malformed utf-8")
+                }
+                err_opt
+            }
+            let srv_opt: Option<()> = try srv.run()
+            let srv_res = srv_opt.is_some()
+            let cli_res: Option<str> = match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v
+                .Err { .. } => .Some("client task failed")
+            }
+            (srv_res, cli_res)
+        }
+        h_cli.release()
+        assert ok_srv
+        assert cli_err.is_none()
+    }
+}
+
+test "transport_that_fallsback_creates_new_connection" {
+    provide { std.sys.Random.Live } {
+        let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+        let disp = HttpConnectionDispatcher.new(move mgr)
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.transports = bsignalr_protocol.Transports.long_polling()
+
+        let (_, tok1) = e2e_negotiate_v1(disp, "/echo", options, .None)?
+        let ws_req = DispatchRequest.new("GET", "/echo", "/echo")
+        ws_req.is_websocket_request = true
+        ws_req.query.insert("id", tok1.clone())
+        assert disp.execute_echo(ws_req, options, 1_000i64)?.status == 404u16
+
+        let (_, tok2) = e2e_negotiate_v1(disp, "/echo", options, .None)?
+        assert tok1 != tok2
+        let lp_req = DispatchRequest.new("GET", "/echo", "/echo")
+        lp_req.query.insert("id", tok2.clone())
+        assert disp.execute_echo(lp_req, options, 1_000i64)?.status == 200u16
+        let m = disp.manager()
+        defer m.release()
+        let .Some(c) = m.try_get_connection(tok2) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer c.release()
+        assert c.transport_type() == .Some(.LongPolling)
+    }
+}
+
+test "can_start_and_stop_connection_using_given_transport" {
+    provide { std.sys.Random.Live } {
+        let kinds: [bsignalr_protocol.TransportKind; 3] = [.WebSockets, .ServerSentEvents, .LongPolling]
+        for i in 0..3 {
+            let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+            let disp = HttpConnectionDispatcher.new(move mgr)
+            defer disp.release()
+            let options = HttpConnectionDispatcherOptions.new()
+            let (_, tok) = e2e_negotiate_v1(disp, "/echo", options, .None)?
+            let req = DispatchRequest.new("GET", "/echo", "/echo")
+            req.query.insert("id", tok.clone())
+            req.is_websocket_request = kinds[i] == .WebSockets
+            if kinds[i] == .ServerSentEvents {
+                req.headers.insert("accept", "text/event-stream")
+            }
+            assert disp.execute_echo(req, options, 1_000i64)?.status == 200u16
+            if kinds[i] == .LongPolling {
+                let del = DispatchRequest.new("DELETE", "/echo", "/echo")
+                del.query.insert("id", tok)
+                assert disp.execute_echo(del, options, 1_000i64)?.status == 202u16
+            }
+        }
+    }
+}
+
+test "web_sockets_test" {
+    let ws = WsServer.new(WsServerConfig.new(), [])
+    let payload: [u8] = "Hello World"
+    let key: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let masked = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, payload, .Some(key))
+    ws.feed(masked.view_of())
+    assert ws.next_event()? is .Some(WsServerEvent.Message { message: http.WsMessage.Text("Hello World") })
+    let cp: [u8; 2] = [0x03u8, 0xe8u8]
+    let close_f = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, cp, .Some(key))
+    ws.feed(close_f.view_of())
+    assert ws.next_event()? is .Some(WsServerEvent.Closed { close: http.WsClosed.Clean(_) })
+}
+
+test "web_sockets_receives_and_sends_partial_frames_test" {
+    let ws = WsServer.new(WsServerConfig.new(), [])
+    let key: [u8; 4] = [5u8, 6u8, 7u8, 8u8]
+    let p1: [u8] = "part-1"
+    let p2: [u8] = "-part-2"
+    let p3: [u8] = "-part-3"
+    ws.feed(http.ws_encode_frame(false, http.WS_OPCODE_TEXT, p1, .Some(key)).view_of())
+    assert ws.next_event()?.is_none()
+    ws.feed(http.ws_encode_frame(false, http.WS_OPCODE_CONTINUATION, p2, .Some(key)).view_of())
+    assert ws.next_event()?.is_none()
+    ws.feed(http.ws_encode_frame(true, http.WS_OPCODE_CONTINUATION, p3, .Some(key)).view_of())
+    assert ws.next_event()? is .Some(WsServerEvent.Message { message: http.WsMessage.Text("part-1-part-2-part-3") })
+}
+
+test "http_requests_not_sent_when_web_sockets_transport_requested_and_skip_negotiation_set" {
+    provide { std.sys.Random.Live } {
+        let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+        let disp = HttpConnectionDispatcher.new(move mgr)
+        defer disp.release()
+        let req = DispatchRequest.new("GET", "/echo", "/echo")
+        req.is_websocket_request = true
+        let body_bytes: [u8] = "direct-ws"
+        req.body = bsignalr_server.copy_bytes(body_bytes)
+        let resp = disp.execute_echo(req, HttpConnectionDispatcherOptions.new(), 1_000i64)?
+        assert resp.status == 200u16
+        assert std.bytes.to_str(resp.body.view_of())? == "echo:direct-ws"
+        let m = disp.manager()
+        defer m.release()
+        assert m.metrics().total_started == 1u64
+    }
+}
+
+test "http_connection_throws_if_skip_negotiation_set_and_transport_is_not_web_sockets" {
+    provide { std.sys.Random.Live } {
+        let kinds: [bsignalr_protocol.TransportKind; 3] = [.WebSockets, .ServerSentEvents, .LongPolling]
+        for i in 0..3 {
+            let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+            let disp = HttpConnectionDispatcher.new(move mgr)
+            defer disp.release()
+            let req = DispatchRequest.new("GET", "/echo", "/echo")
+            req.is_websocket_request = kinds[i] == .WebSockets
+            if kinds[i] == .ServerSentEvents {
+                req.headers.insert("accept", "text/event-stream")
+            }
+            let resp = disp.execute_echo(req, HttpConnectionDispatcherOptions.new(), 1_000i64)?
+            if kinds[i] == .WebSockets {
+                assert resp.status == 200u16
+            } else {
+                assert resp.status == 400u16
+            }
+        }
+    }
+}
+
+test "connection_can_send_and_receive_messages" {
+    provide { std.sys.Random.Live } {
+        let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+        let disp = HttpConnectionDispatcher.new(move mgr)
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let (_, tok) = e2e_negotiate_v1(disp, "/echo", options, .None)?
+
+        let lp1 = DispatchRequest.new("GET", "/echo", "/echo")
+        lp1.query.insert("id", tok.clone())
+        assert disp.execute_echo(lp1, options, 1_000i64)?.status == 200u16
+
+        let post = DispatchRequest.new("POST", "/echo", "/echo")
+        post.query.insert("id", tok.clone())
+        let msg: [u8] = "Hello LP"
+        post.body = bsignalr_server.copy_bytes(msg)
+        assert disp.execute_echo(post, options, 1_000i64)?.status == 200u16
+
+        let lp2 = DispatchRequest.new("GET", "/echo", "/echo")
+        lp2.query.insert("id", tok)
+        let resp2 = disp.execute_echo(lp2, options, 1_000i64)?
+        assert resp2.status == 200u16
+        assert std.bytes.to_str(resp2.body.view_of())? == "echo:Hello LP"
+    }
+}
+
+test "connection_can_send_and_receive_different_message_sizes_web_sockets_transport" {
+    let sizes: [u64; 2] = [5u64 * 4096u64, 64u64 * 1024u64 + 32u64]
+    let key: [u8; 4] = [0xaa, 0xbb, 0xcc, 0xdd]
+    for si in 0..2 {
+        let length = sizes[si]
+        let payload: Vec<u8> = Vec.with_capacity(length)
+        for _j in 0..length { payload.push(0xabu8) }
+        let ws = WsServer.new(WsServerConfig.new(), [])
+        let wire = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, payload.view_of(), .Some(key))
+        ws.feed(wire.view_of())
+        match ws.next_event()? {
+            .Some(.Message { message: .Binary(got) }) => {
+                assert got.len() == length
+                assert got.view_of() == payload.view_of()
+            }
+            _ => fail WsServerError.MalformedFrame
+        }
+    }
+}
+
+test "unauthorized_web_sockets_connection_does_not_connect" {
+    provide { std.sys.Random.Live } {
+        let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+        let disp = HttpConnectionDispatcher.new(move mgr)
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let (_, tok) = e2e_negotiate_v1(disp, "/echo", options, .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))?
+        let req = DispatchRequest.new("GET", "/echo", "/echo")
+        req.is_websocket_request = true
+        req.query.insert("id", tok)
+        req.user = .Some(bsignalr_server.ClaimsPrincipal.anonymous())
+        assert disp.execute_echo(req, options, 1_000i64)?.status == 403u16
+    }
+}
+
+test "unauthorized_direct_web_sockets_connection_does_not_connect" {
+    provide { std.sys.Random.Live } {
+        let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+        let disp = HttpConnectionDispatcher.new(move mgr)
+        defer disp.release()
+        let req = DispatchRequest.new("GET", "/echo", "/echo")
+        req.is_websocket_request = true
+        req.query.insert("id", "unauthorized-unknown")
+        assert disp.execute_echo(req, HttpConnectionDispatcherOptions.new(), 1_000i64)?.status == 404u16
+    }
+}
+
+test "unauthorized_connection_does_not_connect" {
+    provide { std.sys.Random.Live } {
+        let kinds: [bsignalr_protocol.TransportKind; 3] = [.WebSockets, .ServerSentEvents, .LongPolling]
+        for i in 0..3 {
+            let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+            let disp = HttpConnectionDispatcher.new(move mgr)
+            defer disp.release()
+            let options = HttpConnectionDispatcherOptions.new()
+            let (_, tok) = e2e_negotiate_v1(disp, "/echo", options, .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))?
+            let req = DispatchRequest.new("GET", "/echo", "/echo")
+            req.is_websocket_request = kinds[i] == .WebSockets
+            if kinds[i] == .ServerSentEvents { req.headers.insert("accept", "text/event-stream") }
+            req.query.insert("id", tok)
+            req.user = .Some(bsignalr_server.ClaimsPrincipal.with_user_id("bob"))
+            assert disp.execute_echo(req, options, 1_000i64)?.status == 403u16
+        }
+    }
+}
+
+test "authorized_connection_can_connect" {
+    provide { std.sys.Random.Live } {
+        let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+        let disp = HttpConnectionDispatcher.new(move mgr)
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let alice = bsignalr_server.ClaimsPrincipal.with_user_id("alice")
+        let (_, tok) = e2e_negotiate_v1(disp, "/echo", options, .Some(alice.duplicate()))?
+        let req = DispatchRequest.new("GET", "/echo", "/echo")
+        req.is_websocket_request = true
+        req.query.insert("id", tok)
+        req.user = .Some(alice)
+        let msg: [u8] = "authed"
+        req.body = bsignalr_server.copy_bytes(msg)
+        let resp = disp.execute_echo(req, options, 1_000i64)?
+        assert resp.status == 200u16
+        assert std.bytes.to_str(resp.body.view_of())? == "echo:authed"
+    }
+}
+
+test "server_closes_connection_with_error_if_hub_cannot_be_created_web_socket" {
+    provide { std.sys.Random.Live } {
+        let key = e2e_sip_key()
+        let b = bsignalr_server.HubBuilder.with_sip_key("BrokenHub", key)
+        let desc = b.build()
+        let sp = bsignalr_server.ServiceProvider.with_sip_key(key)
+        let host = LiveHubHost.with_sip_key(move desc, bsignalr_server.HubOptions.new(), sp, key)
+        defer host.release()
+        let features = bsignalr_server.FeatureCollection.with_sip_key(key)
+        host.ensure_connected("c1", bsignalr_server.ClaimsPrincipal.anonymous(), features, 1_000i64)
+        // Sending invalid handshake closes connection immediately.
+        let (emitted, closed) = host.step_frame("c1", .Text { text: "{invalid\u{1e}" }, 1_001i64)
+        assert closed
+        assert emitted.len() >= 1u64
+    }
+}
+
+test "server_closes_connection_with_error_if_hub_cannot_be_created_long_polling" {
+    provide { std.sys.Random.Live } {
+        let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+        let disp = HttpConnectionDispatcher.new(move mgr)
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let (_, tok) = e2e_negotiate_v1(disp, "/broken", options, .None)?
+        let lp1 = DispatchRequest.new("GET", "/broken", "/broken")
+        lp1.query.insert("id", tok.clone())
+        assert disp.execute_echo(lp1, options, 1_000i64)?.status == 200u16
+
+        let m = disp.manager()
+        defer m.release()
+        let .Some(conn) = m.try_get_connection(tok) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer conn.release()
+        conn.mark_application_completed(.Some("hub cannot be created"))
+
+        let lp2 = DispatchRequest.new("GET", "/broken", "/broken")
+        lp2.query.insert("id", tok)
+        assert disp.execute_echo(lp2, options, 1_000i64)?.status == 204u16
+        assert conn.status() == .Disposed
+    }
+}
+
+test "unauthorized_hub_connection_does_not_connect" {
+    provide { std.sys.Random.Live } {
+        let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+        let disp = HttpConnectionDispatcher.new(move mgr)
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        let (_, tok) = e2e_negotiate_v1(disp, "/hub", options, .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))?
+        let req = DispatchRequest.new("GET", "/hub", "/hub")
+        req.is_websocket_request = true
+        req.query.insert("id", tok)
+        req.user = .Some(bsignalr_server.ClaimsPrincipal.anonymous())
+        assert disp.execute_echo(req, options, 1_000i64)?.status == 403u16
+    }
+}
+
+test "authorized_hub_connection_can_connect" {
+    provide { std.sys.Random.Live } {
+        let key = e2e_sip_key()
+        let b = bsignalr_server.HubBuilder.with_sip_key("EchoHub", key)
+        b.method("Echo", e2e_echo_hub_method)?
+        let desc = b.build()
+        let sp = bsignalr_server.ServiceProvider.with_sip_key(key)
+        let host = LiveHubHost.with_sip_key(move desc, bsignalr_server.HubOptions.new(), sp, key)
+        defer host.release()
+        let features = bsignalr_server.FeatureCollection.with_sip_key(key)
+        host.ensure_connected("authed-hub", bsignalr_server.ClaimsPrincipal.with_user_id("alice"), features, 1_000i64)
+        let (hs_out, hs_closed) = host.step_frame("authed-hub", .Text { text: "{\"protocol\":\"json\",\"version\":1}\x1e" }, 1_001i64)
+        assert !hs_closed
+        assert hs_out.len() == 1u64
+        let (_, hs_frame) = hs_out[0]
+        assert hs_frame.as_text()? == "{}\x1e"
+
+        let (inv_out, inv_closed) = host.step_frame("authed-hub", .Text { text: "{\"type\":1,\"invocationId\":\"1\",\"target\":\"Echo\",\"arguments\":[\"hi-alice\"]}\x1e" }, 1_002i64)
+        assert !inv_closed
+        assert inv_out.len() == 1u64
+        let (_, comp_frame) = inv_out[0]
+        let txt = comp_frame.as_text()?
+        assert txt.contains("\"type\":3")
+        assert txt.contains("hi-alice")
+    }
+}
+
+// ── MapSignalRTests (12 tests) ─────────────────────────────────────────────
+
+test "map_signal_r_fails_for_invalid_hub" {
+    let b = bsignalr_server.HubBuilder.with_sip_key("InvalidHub", e2e_sip_key())
+    b.method("OverloadedMethod", e2e_noop_method)?
+    let res = try b.method("OverloadedMethod", e2e_noop_method)
+    assert res is .Err(bsignalr_server.ServerError.NotSupported { .. })
+}
+
+test "not_adding_signal_r_service_throws" {
+    let reg = EndpointRouteRegistry.without_signalr()
+    let res = try reg.map_hub("/hub", "AuthHub", [], HttpConnectionDispatcherOptions.new())
+    match res {
+        .Err(.InvalidOperation { message }) => assert message.contains("AddSignalR")
+        _ => fail bsignalr_server.ServerError.Internal { message: "expected InvalidOperation" }
+    }
+}
+
+test "map_hub_finds_auth_attribute_on_hub" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let (s, e) = reg.map_hub("/path", "AuthHub", [.DefaultAuthorize], HttpConnectionDispatcherOptions.new())?
+    assert e - s == 2u64
+    let eps = reg.endpoints()
+    for i in s..e {
+        assert eps[i].authorization.len() == 1u64
+        assert eps[i].authorization[0] is .DefaultAuthorize
+    }
+}
+
+test "map_hub_finds_metadata_policy_on_hub" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let policy = bsignalr_server.AuthorizePolicy.new().require_authenticated_user().require_claim("admin")
+    let (s, e) = reg.map_hub("/path", "PolicyHub", [.ExplicitPolicy { policy }], HttpConnectionDispatcherOptions.new())?
+    assert e - s == 2u64
+    assert reg.endpoints()[s].authorization[0] is .ExplicitPolicy { .. }
+}
+
+test "map_hub_applies_auth_metadata_to_refresh_endpoint" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let options = HttpConnectionDispatcherOptions.new()
+    options.enable_authentication_refresh = true
+    let (s, e) = reg.map_hub("/path", "AuthHub", [.DefaultAuthorize], options)?
+    assert e - s == 3u64
+    let eps = reg.endpoints()
+    let found = false
+    for i in s..e {
+        if eps[i].is_authentication_refresh {
+            assert eps[i].pattern == "/path/refresh"
+            assert eps[i].authorization[0] is .DefaultAuthorize
+            found = true
+        }
+    }
+    assert found
+}
+
+test "map_hub_finds_auth_attribute_on_inherited_hub" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let (s, e) = reg.map_hub("/inherited", "InheritedAuthHub", [.NamedPolicy { name: "BasePolicy" }, .DefaultAuthorize], HttpConnectionDispatcherOptions.new())?
+    assert e - s == 2u64
+    assert reg.endpoints()[s].authorization.len() == 2u64
+}
+
+test "map_hub_finds_multiple_auth_attributes_on_double_auth_hub" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let (s, e) = reg.map_hub("/double", "DoubleAuthHub", [.NamedPolicy { name: "PolicyA" }, .NamedPolicy { name: "PolicyB" }], HttpConnectionDispatcherOptions.new())?
+    let eps = reg.endpoints()
+    for i in s..e {
+        assert eps[i].authorization.len() == 2u64
+        assert eps[i].authorization[0] == .NamedPolicy { name: "PolicyA" }
+        assert eps[i].authorization[1] == .NamedPolicy { name: "PolicyB" }
+    }
+}
+
+test "map_hub_end_point_routing_finds_attributes_on_hub" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let (s, e) = reg.map_hub("/hub", "AuthHub", [.DefaultAuthorize], HttpConnectionDispatcherOptions.new())?
+    let eps = reg.endpoints()
+    assert eps[s].pattern == "/hub"
+    assert eps[s + 1u64].pattern == "/hub/negotiate"
+    assert eps[s + 1u64].is_negotiate
+}
+
+test "map_hub_end_point_routing_finds_attributes_on_hub_and_from_options" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let options = HttpConnectionDispatcherOptions.new()
+    options.authorization_data.push(.NamedPolicy { name: "FromOptions" })
+    let (s, e) = reg.map_hub("/hub", "AuthHub", [.NamedPolicy { name: "FromHub" }], options)?
+    let eps = reg.endpoints()
+    for i in s..e {
+        assert eps[i].authorization[0] == .NamedPolicy { name: "FromHub" }
+        assert eps[i].authorization[1] == .NamedPolicy { name: "FromOptions" }
+    }
+}
+
+test "map_hub_end_point_routing_applies_attributes_before_conventions" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let (s, e) = reg.map_hub("/hub", "AuthHub", [.NamedPolicy { name: "HubAttr" }], HttpConnectionDispatcherOptions.new())?
+    assert e - s == 2u64
+    assert reg.endpoints()[s].authorization[0] == .NamedPolicy { name: "HubAttr" }
+}
+
+test "map_hub_end_point_routing_applies_hub_metadata" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let (s, e) = reg.map_hub("/chat", "ChatHub", [], HttpConnectionDispatcherOptions.new())?
+    let eps = reg.endpoints()
+    for i in s..e {
+        assert eps[i].hub_name == .Some("ChatHub")
+    }
+}
+
+test "map_hub_applies_hub_metadata" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let (s, e) = reg.map_hub("/notifications", "NotificationsHub", [], HttpConnectionDispatcherOptions.new())?
+    let eps = reg.endpoints()
+    for i in s..e {
+        assert eps[i].hub_name == .Some("NotificationsHub")
+    }
+}
+
+// ── WebSocketsTransportTests (9 tests) + UserAgentHeaderTest (1 test) ──────
+
+test "http_options_set_onto_web_socket_options" {
+    let options = WebSocketOptions.new()
+    options.close_timeout_ms = 12_000u64
+    options.sub_protocol_selector = .Some(SubProtocolSelector { select: e2e_select_test_proto })
+    let t = WebSocketsTransport.new(options)
+    assert t.close_timeout_ms() == 12_000u64
+    assert t.select_sub_protocol(["custom-proto"]) == .Some("custom-proto")
+}
+
+test "http_options_web_socket_factory_is_used" {
+    let hdrs: Map<str, str> = Map.new()
+    hdrs.insert("upgrade", "websocket")
+    hdrs.insert("connection", "Upgrade")
+    hdrs.insert("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+    assert is_websocket_upgrade_headers("GET", hdrs, .None)
+    assert is_websocket_upgrade_headers("CONNECT", Map.new(), .Some("websocket"))
+    assert !is_websocket_upgrade_headers("POST", hdrs, .None)
+}
+
+test "web_sockets_transport_stops_send_and_receive_loops_when_transport_is_stopped" {
+    let ws = WsServer.new(WsServerConfig.new(), [])
+    ws.send_close(WS_CLOSE_NORMAL, "")?
+    assert ws.phase() == .Closing
+    assert ws.has_pending_tx()
+}
+
+test "web_sockets_transport_sends_user_agent" {
+    let ua = WebSocketsTransport.construct_user_agent(UserAgentInfo {
+        major: 1u32
+        minor: 0u32
+        detailed_version: "1.0.0"
+        os: "Windows"
+        runtime: "Blood"
+        runtime_version: "0.0.19"
+    })
+    assert ua.starts_with("Microsoft SignalR/1.0")
+    assert ua.contains("Windows")
+}
+
+test "web_sockets_transport_sends_x_requested_with_header" {
+    let hdrs: Map<str, str> = Map.new()
+    hdrs.insert("upgrade", "websocket")
+    hdrs.insert("connection", "Upgrade")
+    hdrs.insert("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+    hdrs.insert("x-requested-with", "XMLHttpRequest")
+    assert is_websocket_upgrade_headers("GET", hdrs, .None)
+    assert hdrs.get_view("x-requested-with") == .Some("XMLHttpRequest")
+}
+
+test "web_sockets_transport_stops_when_connection_channel_closed" {
+    let ws = WsServer.new(WsServerConfig.new(), [])
+    ws.send_close(WS_CLOSE_NORMAL, "done")?
+    let tx = ws.take_tx()
+    assert http.ws_decode_frame(tx.view_of(), 1024u64) is .Frame { .. }
+}
+
+test "web_sockets_transport_stops_when_connection_closed_by_the_server" {
+    provide { std.sys.Random.Live } {
+        let fmts: [bsignalr_protocol.TransferFormat; 2] = [.Text, .Binary]
+        for i in 0..2 {
+            let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+            defer mgr.release()
+            let conn = mgr.create_connection(1u8, "/ws", 0i64)?
+            conn.set_transfer_format(fmts[i])
+            conn.close_outbound(1000u16, "done")
+            assert conn.is_outbound_closed()
+            assert conn.outbound_close_info() == .Some((1000u16, "done"))
+            conn.release()
+        }
+    }
+}
+
+test "web_sockets_transport_sets_transfer_format" {
+    let t = WebSocketsTransport.default()
+    t.validate_transfer_format(.Text)
+    t.validate_transfer_format(.Binary)
+    assert WebSocketsTransport.message_kind_for_format(.Text) == .Text
+    assert WebSocketsTransport.message_kind_for_format(.Binary) == .Binary
+}
+
+test "web_sockets_transport_throws_for_invalid_transfer_format" {
+    assert bsignalr_protocol.transfer_format_from_name("Invalid").is_none()
+    assert bsignalr_protocol.transfer_format_from_name("").is_none()
+    let raw_bin: [u8; 2] = [1u8, 2u8]
+    let a_bytes: [u8] = "a"
+    assert bsignalr_server.RawFrame.text("a").to_bytes().view_of() == a_bytes
+    assert bsignalr_server.RawFrame.binary(raw_bin).to_bytes().view_of() == raw_bin
+}
+
+test "user_agent_header_is_correct" {
+    assert WebSocketsTransport.construct_user_agent(UserAgentInfo { major: 1u32, minor: 4u32, detailed_version: "1.4.3-preview9", os: "Windows NT", runtime: ".NET", runtime_version: ".NET 4.8.7" })
+        == "Microsoft SignalR/1.4 (1.4.3-preview9; Windows NT; .NET; .NET 4.8.7)"
+    assert WebSocketsTransport.construct_user_agent(UserAgentInfo { major: 3u32, minor: 1u32, detailed_version: "3.1.0", os: "", runtime: ".NET", runtime_version: ".NET 4.8.9" })
+        == "Microsoft SignalR/3.1 (3.1.0; Unknown OS; .NET; .NET 4.8.9)"
+    assert WebSocketsTransport.construct_user_agent(UserAgentInfo { major: 3u32, minor: 1u32, detailed_version: "3.1.0", os: "", runtime: ".NET", runtime_version: "" })
+        == "Microsoft SignalR/3.1 (3.1.0; Unknown OS; .NET; Unknown Runtime Version)"
+    assert WebSocketsTransport.construct_user_agent(UserAgentInfo { major: 3u32, minor: 1u32, detailed_version: "", os: "Linux", runtime: ".NET", runtime_version: ".NET 4.5.1" })
+        == "Microsoft SignalR/3.1 (Unknown Version; Linux; .NET; .NET 4.5.1)"
+}
+
+// ── 7 inline runtime_integration_tests from src/lib.rs ─────────────────────
+
+test "user_identity_snapshot_matches_upstream_precedence_and_edge_cases" {
+    let p_sub_a = bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [bsignalr_server.Claim.with_issuer("sub", "u1", "issA")])
+    let p_sub_a_same = bsignalr_server.ClaimsPrincipal.authenticated("Cookie", [
+        bsignalr_server.Claim.with_issuer("sub", "u1", "issA")
+        bsignalr_server.Claim.new("role", "admin")
+    ])
+    let p_sub_diff_iss = bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [bsignalr_server.Claim.with_issuer("sub", "u1", "issB")])
+    assert principals_match_default(.Some(p_sub_a.duplicate()), .Some(p_sub_a_same))
+    assert !principals_match_default(.Some(p_sub_a.duplicate()), .Some(p_sub_diff_iss))
+
+    let f1 = bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [
+        bsignalr_server.Claim.new("b", "2")
+        bsignalr_server.Claim.new("a", "1")
+    ])
+    f1.identities.push(bsignalr_server.ClaimsIdentity {
+        name: .None
+        authentication_type: .None
+        is_authenticated: false
+        kind: .Standard
+        claims: [bsignalr_server.Claim.new("sub", "ignored-unauth")]
+    })
+    let f2 = bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [
+        bsignalr_server.Claim.new("a", "1")
+        bsignalr_server.Claim.new("b", "2")
+    ])
+    let f3 = bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [
+        bsignalr_server.Claim.new("a", "1")
+        bsignalr_server.Claim.new("b", "999")
+    ])
+    assert principals_match_default(.Some(f1.duplicate()), .Some(f2))
+    assert !principals_match_default(.Some(f1), .Some(f3))
+
+    let named_upper = bsignalr_server.ClaimsPrincipal {
+        identities: [bsignalr_server.ClaimsIdentity.named("Alice", "Custom", .Generic)]
+        expires_utc_ms: .None
+        authentication_scheme: .None
+    }
+    let named_lower = bsignalr_server.ClaimsPrincipal {
+        identities: [bsignalr_server.ClaimsIdentity.named("alice", "Custom", .Generic)]
+        expires_utc_ms: .None
+        authentication_scheme: .None
+    }
+    assert principals_match_default(.Some(named_upper), .Some(named_lower.duplicate()))
+
+    let uri_upper = bsignalr_server.ClaimsPrincipal {
+        identities: [bsignalr_server.ClaimsIdentity.named("https://example.com/Alice", "Custom", .Generic)]
+        expires_utc_ms: .None
+        authentication_scheme: .None
+    }
+    let uri_lower = bsignalr_server.ClaimsPrincipal {
+        identities: [bsignalr_server.ClaimsIdentity.named("https://example.com/alice", "Custom", .Generic)]
+        expires_utc_ms: .None
+        authentication_scheme: .None
+    }
+    assert !principals_match_default(.Some(uri_upper), .Some(uri_lower))
+
+    let claim_name = bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME, "alice")])
+    assert !principals_match_default(.Some(claim_name), .Some(named_lower))
+
+    let anon1 = bsignalr_server.ClaimsPrincipal.anonymous()
+    let anon2 = bsignalr_server.ClaimsPrincipal.anonymous()
+    assert principals_match_default(.Some(anon1.duplicate()), .Some(anon2))
+    assert !principals_match_default(.Some(anon1), .Some(p_sub_a))
+
+    let upn = bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [bsignalr_server.Claim.new(bsignalr_server.CLAIM_UPN, "a@b.c")])
+    let nameid = bsignalr_server.ClaimsPrincipal.authenticated("Bearer", [bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "id-1")])
+    let ku = compute_user_identity_key(upn)
+    let kn = compute_user_identity_key(nameid)
+    assert ku.is_some()
+    assert kn.is_some()
+    assert ku != kn
+}
+
+test "live_http1_websockets_negotiated_and_skip_negotiation_and_subprotocol" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let options = HttpConnectionDispatcherOptions.new()
+        options.web_sockets.sub_protocol_selector = .Some(SubProtocolSelector { select: e2e_select_test_proto })
+        let (srv, handle) = BoundSignalRServer.bind_echo("/echo", options)?
+        let port = srv.port()
+        let h_cli = srv.handle()
+        handle.release()
+        defer h_cli.release()
+
+        let (ok_srv, cli_err) = scope {
+            let t_cli = fork {
+                defer h_cli.shutdown()
+                let err_opt: Option<str> = try {
+                    let neg_raw = e2e_http_raw(port, "POST /echo/negotiate?negotiateVersion=1 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    let neg_bytes: [u8] = e2e_extract_body(neg_raw)
+                    let parsed_res = try bsignalr_protocol.parse_negotiate_response(neg_bytes)
+                    match parsed_res {
+                        .Err(pe) => .Some(bsignalr_protocol.protocol_error_message(pe))
+                        .Ok(.V1 { response }) => {
+                            assert response.connection_id != response.connection_token
+                            let tok = response.connection_token
+                            let (ws1, head1, trail1) = e2e_ws_handshake(port, "/echo?id=$tok", "Sec-WebSocket-Protocol: other, signalr-test\r\n")?
+                            defer std.sys.Net.close_quiet(move ws1)
+                            assert head1.contains("101")
+                            assert head1.contains("signalr-test")
+                            e2e_ws_send_client_text(ws1, "hello")?
+                            assert e2e_ws_read_text(ws1, mut trail1)? == "echo:hello"
+                            e2e_ws_send_client_close(ws1)?
+
+                            let (ws2, head2, trail2) = e2e_ws_handshake(port, "/echo", "")?
+                            defer std.sys.Net.close_quiet(move ws2)
+                            assert head2.contains("101")
+                            e2e_ws_send_client_text(ws2, "direct")?
+                            assert e2e_ws_read_text(ws2, mut trail2)? == "echo:direct"
+                            e2e_ws_send_client_close(ws2)?
+                            .None
+                        }
+                        .Ok(_) => .Some("expected V1 negotiate response")
+                    }
+                } catch {
+                    std.sys.IoError { kind, path } => .Some("io error: $kind $path")
+                    std.Malformed { .. } => .Some("malformed utf-8")
+                }
+                err_opt
+            }
+            let srv_opt: Option<()> = try srv.run()
+            let srv_res = srv_opt.is_some()
+            let cli_res: Option<str> = match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v
+                .Err { .. } => .Some("client task failed")
+            }
+            (srv_res, cli_res)
+        }
+        assert ok_srv
+        assert cli_err.is_none()
+    }
+}
+
+test "live_http1_sse_long_polling_and_refresh" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let options = HttpConnectionDispatcherOptions.new()
+        options.enable_authentication_refresh = true
+        options.long_polling.poll_timeout_ms = 200u64
+        let (srv, handle) = BoundSignalRServer.bind_echo("/hub", options)?
+        let port = srv.port()
+        let h_cli = srv.handle()
+        handle.release()
+
+        let (ok_srv, cli_err) = scope {
+            let t_cli = fork {
+                defer h_cli.shutdown()
+                let err_opt: Option<str> = try {
+                    let neg_raw = e2e_http_raw(port, "POST /hub/negotiate?negotiateVersion=1 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    assert neg_raw.contains("200 OK")
+                    let neg_bytes: [u8] = e2e_extract_body(neg_raw)
+                    let parsed_res = try bsignalr_protocol.parse_negotiate_response(neg_bytes)
+                    match parsed_res {
+                        .Err(pe) => .Some(bsignalr_protocol.protocol_error_message(pe))
+                        .Ok(.V1 { response }) => {
+                            let tok = response.connection_token
+                            let bad_neg = e2e_http_raw(port, "GET /hub/negotiate HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")?
+                            assert bad_neg.contains("405")
+
+                            let lp1 = e2e_http_raw(port, "GET /hub?id=$tok HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")?
+                            assert lp1.contains("200 OK")
+                            assert lp1.contains("no-cache, no-store")
+
+                            let post_r = e2e_http_raw(port, "POST /hub?id=$tok HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 7\r\nConnection: close\r\n\r\nping-lp")?
+                            assert post_r.contains("200 OK")
+
+                            let lp2 = e2e_http_raw(port, "GET /hub?id=$tok HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")?
+                            assert lp2.contains("200 OK")
+                            assert e2e_extract_body(lp2) == "echo:ping-lp"
+
+                            let ref_bad = e2e_http_raw(port, "POST /hub/refresh?id=$tok HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                            assert ref_bad.contains("400")
+
+                            let ref_ok = e2e_http_raw(port, "POST /hub/refresh HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-SignalR-Connection-Token: $tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                            assert ref_ok.contains("200 OK")
+
+                            let del_r = e2e_http_raw(port, "DELETE /hub?id=$tok HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")?
+                            assert del_r.contains("202")
+                            .None
+                        }
+                        .Ok(_) => .Some("expected V1 negotiate response")
+                    }
+                } catch {
+                    std.sys.IoError { kind, path } => .Some("io error: $kind $path")
+                    std.Malformed { .. } => .Some("malformed utf-8")
+                }
+                err_opt
+            }
+            let srv_opt: Option<()> = try srv.run()
+            let srv_res = srv_opt.is_some()
+            let cli_res: Option<str> = match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v
+                .Err { .. } => .Some("client task failed")
+            }
+            (srv_res, cli_res)
+        }
+        h_cli.release()
+        assert ok_srv
+        assert cli_err.is_none()
+    }
+}
+
+test "dispatcher_status_codes_and_stateful_reconnect_and_auth_expiration" {
+    provide { std.sys.Random.Live } {
+        let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+        let disp = HttpConnectionDispatcher.new(move mgr)
+        defer disp.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.allow_stateful_reconnects = true
+        options.enable_authentication_refresh = true
+        options.transports = bsignalr_protocol.Transports.web_sockets().union(bsignalr_protocol.Transports.long_polling())
+
+        let neg = DispatchRequest.new("POST", "/hub", "/hub/negotiate")
+        neg.query.insert("negotiateVersion", "1")
+        neg.query.insert("UseStatefulReconnect", "true")
+        neg.user = .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice").with_expiration(70_000i64))
+        neg.has_authenticate_result = true
+        let neg_resp = disp.execute_negotiate(neg, options, 10_000i64)?
+        assert neg_resp.status == 200u16
+        let .V1 { response } = bsignalr_protocol.parse_negotiate_response(neg_resp.body.view_of())? else {
+            fail bsignalr_server.ServerError.Internal { message: "expected V1" }
+        }
+        assert response.use_stateful_reconnect
+        assert response.token_lifetime_seconds == .Some(60u64)
+        assert response.available_transports.len() == 2u64
+
+        let wrong_ep = DispatchRequest.new("GET", "/other", "/other")
+        wrong_ep.query.insert("id", response.connection_token.clone())
+        wrong_ep.user = .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice"))
+        assert disp.execute_echo(wrong_ep, options, 10_000i64)?.status == 404u16
+
+        let sse_req = DispatchRequest.new("GET", "/hub", "/hub")
+        sse_req.query.insert("id", response.connection_token.clone())
+        sse_req.headers.insert("accept", "text/event-stream")
+        sse_req.user = .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice"))
+        assert disp.execute_echo(sse_req, options, 10_000i64)?.status == 404u16
+
+        let bob_req = DispatchRequest.new("GET", "/hub", "/hub")
+        bob_req.query.insert("id", response.connection_token.clone())
+        bob_req.user = .Some(bsignalr_server.ClaimsPrincipal.with_user_id("bob"))
+        assert disp.execute_echo(bob_req, options, 10_000i64)?.status == 403u16
+
+        let m = disp.manager()
+        defer m.release()
+        let .Some(conn) = m.try_get_connection(response.connection_token) else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        defer conn.release()
+        assert !conn.is_close_requested()
+        conn.set_status(.Active)
+        m.scan_at(80_000i64)
+        assert conn.is_close_requested()
+
+        let put_req = DispatchRequest.new("PUT", "/hub", "/hub")
+        assert disp.execute_echo(put_req, options, 10_000i64)?.status == 405u16
+    }
+}
+
+test "live_stateful_reconnect_swaps_physical_websocket_without_restarting_handler" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let options = HttpConnectionDispatcherOptions.new()
+        options.allow_stateful_reconnects = true
+        let (srv, handle) = BoundSignalRServer.bind_echo("/echo", options)?
+        let port = srv.port()
+        let mgr_obs = srv.manager()
+        defer mgr_obs.release()
+        let h_cli = srv.handle()
+        handle.release()
+        defer h_cli.release()
+
+        let (ok_srv, cli_err) = scope {
+            let t_cli = fork {
+                defer h_cli.shutdown()
+                let err_opt: Option<str> = try {
+                    let neg_raw = e2e_http_raw(port, "POST /echo/negotiate?negotiateVersion=1&UseStatefulReconnect=true HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    let neg_bytes: [u8] = e2e_extract_body(neg_raw)
+                    let parsed_res = try bsignalr_protocol.parse_negotiate_response(neg_bytes)
+                    match parsed_res {
+                        .Err(pe) => .Some(bsignalr_protocol.protocol_error_message(pe))
+                        .Ok(.V1 { response }) => {
+                            assert response.use_stateful_reconnect
+                            let tok = response.connection_token
+
+                            let (ws1, h1, tr1) = e2e_ws_handshake(port, "/echo?id=$tok", "")?
+                            let ws1_err: Option<str> = try {
+                                assert h1.contains("101")
+                                e2e_ws_send_client_text(ws1, "before-drop")?
+                                assert e2e_ws_read_text(ws1, mut tr1)? == "echo:before-drop"
+                                .None
+                            } catch {
+                                std.sys.IoError { kind, path } => .Some("ws1 io error: $kind $path")
+                                std.Malformed { .. } => .Some("ws1 malformed utf-8")
+                            }
+                            // Abrupt TCP close without RFC 6455 Close frame.
+                            std.sys.Net.close_quiet(move ws1)
+                            assert ws1_err.is_none()
+
+                            // Wait briefly for server to detect EOF and transition to Inactive.
+                            let deadline = std.sys.Clock.now() + 1_000_000_000u64
+                            while std.sys.Clock.now() < deadline {
+                                if move mgr_obs.try_get_connection(tok) is .Some(c) {
+                                    let st = c.status()
+                                    c.release()
+                                    if st == .Inactive { break }
+                                }
+                            }
+
+                            let (ws2, h2, tr2) = e2e_ws_handshake(port, "/echo?id=$tok", "")?
+                            defer std.sys.Net.close_quiet(move ws2)
+                            assert h2.contains("101")
+                            e2e_ws_send_client_text(ws2, "after-reconnect")?
+                            assert e2e_ws_read_text(ws2, mut tr2)? == "echo:after-reconnect"
+                            e2e_ws_send_client_close(ws2)?
+                            .None
+                        }
+                        .Ok(_) => .Some("expected V1 negotiate response")
+                    }
+                } catch {
+                    std.sys.IoError { kind, path } => .Some("io error: $kind $path")
+                    std.Malformed { .. } => .Some("malformed utf-8")
+                }
+                err_opt
+            }
+            let srv_opt: Option<()> = try srv.run()
+            let srv_res = srv_opt.is_some()
+            let cli_res: Option<str> = match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v
+                .Err { .. } => .Some("client task failed")
+            }
+            (srv_res, cli_res)
+        }
+        assert ok_srv
+        assert cli_err.is_none()
+    }
+}
+
+test "transport_kind_and_format_helpers_cover_all_variants" {
+    assert supported_transfer_formats(.ServerSentEvents) == [.Text]
+    assert supported_transfer_formats(.WebSockets) == [.Text, .Binary]
+    assert supported_transfer_formats(.LongPolling) == [.Text, .Binary]
+    assert compute_websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}

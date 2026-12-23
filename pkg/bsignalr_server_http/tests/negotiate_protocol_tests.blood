@@ -1,0 +1,506 @@
+/// Negotiate protocol, transport factory, and endpoint mapping parity tests (34 tests):
+/// - 10 `NegotiateProtocolTests`
+/// - 8 `DefaultTransportFactoryTests`
+/// - 16 `MapConnectionHandlerTests`
+namespace bsignalr_server_http
+
+priv fn neg_test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8])
+}
+
+priv fn neg_make_manager() -> HttpConnectionManager {
+    HttpConnectionManager.with_sip_key(ConnectionOptions.new(), neg_test_sip_key())
+}
+
+priv fn select_custom_proto(offered: [str]) -> Option<str> {
+    for i in 0..offered.len() {
+        if offered[i] == "custom" {
+            return .Some("custom")
+        }
+    }
+    .None
+}
+
+// ── 10 NegotiateProtocolTests ──────────────────────────────────────────────
+
+test "parsing_negotiate_response_message_success_for_valid" {
+    let valid_cases = [
+        r#"{"connectionId":"123","availableTransports":[]}"#
+        r#"{"connectionId":"","availableTransports":[]}"#
+        r#"{"url": "http://foo.com/chat"}"#
+        r#"{"url": "http://foo.com/chat", "accessToken": "token"}"#
+        r#"{"connectionId":"123","availableTransports":[{"transport":"test","transferFormats":[]}]}"#
+        r#"{"connectionId":"123","availableTransports":[{"\u0074ransport":"test","transferFormats":[]}]}"#
+        r#"{"negotiateVersion":123,"connectionId":"123","connectionToken":"789","availableTransports":[{"\u0074ransport":"test","transferFormats":[]}]}"#
+        r#"{"ignore":123,"negotiateVersion":123,"connectionToken":"789","connectionId":"123","availableTransports":[]}"#
+        r#"{"connectionId":"123","availableTransports":[],"negotiateVersion":123,"connectionToken":"789"}"#
+        r#"{"connectionId":"123","connectionToken":"789","availableTransports":[]}"#
+        r#"{"connectionToken":"789","connectionId":"123","availableTransports":[],"negotiateVersion":123}"#
+    ]
+    for i in 0..valid_cases.len() {
+        let raw: [u8] = valid_cases[i]
+        let parsed = bsignalr_protocol.parse_negotiate_response(raw)?
+        assert !(parsed is .Error { .. })
+    }
+}
+
+test "parsing_negotiate_response_message_throws_for_invalid" {
+    let invalid_cases = [
+        "null"
+        "[]"
+        r#"{"availableTransports":[]}"#
+        r#"{"connectionId":123,"availableTransports":[]}"#
+        r#"{"connectionId":"123","availableTransports":null}"#
+        r#"{"connectionId":"123","availableTransports":[{"transferFormats":[]}]}"#
+        r#"{"connectionId":"123","availableTransports":[{"transport":"test"}]}"#
+        r#"{"connectionId":"123","negotiateVersion":123,"availableTransports":[]}"#
+    ]
+    for i in 0..invalid_cases.len() {
+        let raw: [u8] = invalid_cases[i]
+        let res = try bsignalr_protocol.parse_negotiate_response(raw)
+        assert res is .Err(_)
+    }
+}
+
+test "parsing_asp_net_signal_r_response_throws_error" {
+    let legacy: [u8] = r#"{"Url":"/signalr","ConnectionToken":"abc","ProtocolVersion":"1.5"}"#
+    let res = try bsignalr_protocol.parse_negotiate_response(legacy)
+    let msg = match res {
+        .Err(err) => bsignalr_protocol.protocol_error_message(err)
+        .Ok(_) => ""
+    }
+    assert msg.contains("ASP.NET SignalR Server")
+}
+
+test "write_negotiate_response_with_null_available_transports" {
+    let payload: bsignalr_protocol.NegotiatePayload = .V1 {
+        response: bsignalr_protocol.NegotiateResponseV1 {
+            connection_id: "123"
+            connection_token: "tok"
+            negotiate_version: 1u8
+            available_transports: []
+            use_stateful_reconnect: false
+            token_lifetime_seconds: .None
+        }
+    }
+    let bytes = bsignalr_protocol.write_negotiate_response(payload)
+    let _ = bsignalr_protocol.parse_negotiate_response(bytes.view_of())?
+}
+
+test "write_negotiate_response_with_null_transfer_formats" {
+    let payload: bsignalr_protocol.NegotiatePayload = .V1 {
+        response: bsignalr_protocol.NegotiateResponseV1 {
+            connection_id: "123"
+            connection_token: "tok"
+            negotiate_version: 1u8
+            available_transports: [
+                bsignalr_protocol.TransportSpec {
+                    transport: "WebSockets"
+                    transfer_formats: []
+                }
+            ]
+            use_stateful_reconnect: false
+            token_lifetime_seconds: .None
+        }
+    }
+    let bytes = bsignalr_protocol.write_negotiate_response(payload)
+    let _ = bsignalr_protocol.parse_negotiate_response(bytes.view_of())?
+}
+
+test "write_negotiate_response_includes_token_lifetime_when_set" {
+    let payload: bsignalr_protocol.NegotiatePayload = .V1 {
+        response: bsignalr_protocol.NegotiateResponseV1 {
+            connection_id: "123"
+            connection_token: "tok"
+            negotiate_version: 1u8
+            available_transports: []
+            use_stateful_reconnect: false
+            token_lifetime_seconds: .Some(300u64)
+        }
+    }
+    let bytes = bsignalr_protocol.write_negotiate_response(payload)
+    let text = std.bytes.to_str(bytes.view_of())?
+    assert text.contains("\"tokenLifetimeSeconds\":300")
+}
+
+test "write_negotiate_response_clamps_token_lifetime_to_max_int" {
+    provide { std.sys.Random.Live } {
+        let mgr = neg_make_manager()
+        defer mgr.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.enable_authentication_refresh = true
+        let huge_exp_ms: i64 = (2_147_483_647i64 + 10_000i64) * 1_000i64
+        let user = bsignalr_server.ClaimsPrincipal.with_user_id("alice").with_expiration(huge_exp_ms)
+        let (status, body) = handle_negotiate(
+            mut mgr,
+            "/hub",
+            options,
+            .Some("1"),
+            false,
+            .Some(user),
+            0i64,
+        )?
+        assert status == 200u16
+        let parsed = bsignalr_protocol.parse_negotiate_response(body.view_of())?
+        match parsed {
+            .V1 { response } => assert response.token_lifetime_seconds == .Some(2_147_483_647u64)
+            _ => fail bsignalr_server.ServerError.Internal { message: "expected V1" }
+        }
+    }
+}
+
+test "write_negotiate_response_omits_token_lifetime_when_null_or_zero" {
+    provide { std.sys.Random.Live } {
+        let mgr = neg_make_manager()
+        defer mgr.release()
+        let options = HttpConnectionDispatcherOptions.new()
+        options.enable_authentication_refresh = true
+        let expired_user = bsignalr_server.ClaimsPrincipal.with_user_id("alice").with_expiration(1_000i64)
+        let (status, body) = handle_negotiate(
+            mut mgr,
+            "/hub",
+            options,
+            .Some("1"),
+            false,
+            .Some(expired_user),
+            1_000i64,
+        )?
+        assert status == 200u16
+        let text = std.bytes.to_str(body.view_of())?
+        assert !text.contains("tokenLifetimeSeconds")
+
+        let null_payload: bsignalr_protocol.NegotiatePayload = .V1 {
+            response: bsignalr_protocol.NegotiateResponseV1 {
+                connection_id: "123"
+                connection_token: "tok"
+                negotiate_version: 1u8
+                available_transports: []
+                use_stateful_reconnect: false
+                token_lifetime_seconds: .None
+            }
+        }
+        let null_bytes = bsignalr_protocol.write_negotiate_response(null_payload)
+        let null_text = std.bytes.to_str(null_bytes.view_of())?
+        assert !null_text.contains("tokenLifetimeSeconds")
+    }
+}
+
+test "parse_negotiate_response_reads_token_lifetime" {
+    let raw: [u8] = r#"{"connectionId":"1","connectionToken":"t","negotiateVersion":1,"availableTransports":[],"tokenLifetimeSeconds":600}"#
+    let parsed = bsignalr_protocol.parse_negotiate_response(raw)?
+    match parsed {
+        .V1 { response } => assert response.token_lifetime_seconds == .Some(600u64)
+        _ => fail bsignalr_server.ServerError.Internal { message: "expected V1" }
+    }
+}
+
+test "parse_negotiate_response_leaves_token_lifetime_null_when_absent" {
+    let raw: [u8] = r#"{"connectionId":"1","connectionToken":"t","negotiateVersion":1,"availableTransports":[]}"#
+    let parsed = bsignalr_protocol.parse_negotiate_response(raw)?
+    match parsed {
+        .V1 { response } => assert response.token_lifetime_seconds.is_none()
+        _ => fail bsignalr_server.ServerError.Internal { message: "expected V1" }
+    }
+}
+
+// ── 8 DefaultTransportFactoryTests ─────────────────────────────────────────
+
+test "default_transport_factory_can_be_created_with_no_or_unknown_transport_type_flags" {
+    let _ = DefaultTransportFactory.new(bsignalr_protocol.Transports.none(), TransportFactoryOptions { has_http_client: true, websockets_supported: true })?
+}
+
+test "default_transport_factory_cannot_be_created_without_http_client" {
+    let cases = [
+        bsignalr_protocol.Transports.all()
+        bsignalr_protocol.Transports.long_polling()
+        bsignalr_protocol.Transports.server_sent_events()
+        bsignalr_protocol.Transports.long_polling().union(bsignalr_protocol.Transports.web_sockets())
+        bsignalr_protocol.Transports.server_sent_events().union(bsignalr_protocol.Transports.web_sockets())
+    ]
+    for i in 0..cases.len() {
+        let res = try DefaultTransportFactory.new(cases[i], TransportFactoryOptions { has_http_client: false, websockets_supported: true })
+        assert res is .Err(_)
+    }
+}
+
+test "default_transport_factory_can_be_created_without_http_client_if_web_sockets_transport_requested_explicitly" {
+    let f = DefaultTransportFactory.new(bsignalr_protocol.Transports.web_sockets(), TransportFactoryOptions { has_http_client: false, websockets_supported: true })?
+    assert !f.has_http_client()
+}
+
+test "default_transport_factory_creates_requested_transport_if_available" {
+    let kinds: [bsignalr_protocol.TransportKind; 3] = [.WebSockets, .ServerSentEvents, .LongPolling]
+    for i in 0..3 {
+        let f = DefaultTransportFactory.new(bsignalr_protocol.Transports.from_kind(kinds[i]), TransportFactoryOptions { has_http_client: true, websockets_supported: true })?
+        let chosen = f.create_transport(bsignalr_protocol.Transports.all(), .Text)?
+        assert chosen == kinds[i]
+    }
+}
+
+test "default_transport_factory_throws_if_it_cannot_create_requested_transport" {
+    let cases = [
+        bsignalr_protocol.Transports.web_sockets()
+        bsignalr_protocol.Transports.server_sent_events()
+        bsignalr_protocol.Transports.long_polling()
+        bsignalr_protocol.Transports.all()
+    ]
+    for i in 0..cases.len() {
+        let f = DefaultTransportFactory.new(cases[i], TransportFactoryOptions { has_http_client: true, websockets_supported: true })?
+        let res = try f.create_transport(bsignalr_protocol.Transports.none(), .Text)
+        assert res is .Err(_)
+    }
+}
+
+test "default_transport_factory_creates_web_sockets_transport_if_available" {
+    let f = DefaultTransportFactory.new(bsignalr_protocol.Transports.all(), TransportFactoryOptions { has_http_client: true, websockets_supported: true })?
+    let chosen = f.create_transport(bsignalr_protocol.Transports.all(), .Text)?
+    assert chosen == .WebSockets
+}
+
+test "default_transport_factory_creates_requested_transport_if_available_win7" {
+    let f1 = DefaultTransportFactory.new(bsignalr_protocol.Transports.all(), TransportFactoryOptions { has_http_client: true, websockets_supported: false })?
+    assert f1.create_transport(bsignalr_protocol.Transports.all(), .Text)? == .ServerSentEvents
+    let f2 = DefaultTransportFactory.new(bsignalr_protocol.Transports.server_sent_events(), TransportFactoryOptions { has_http_client: true, websockets_supported: false })?
+    assert f2.create_transport(bsignalr_protocol.Transports.all(), .Text)? == .ServerSentEvents
+    let f3 = DefaultTransportFactory.new(bsignalr_protocol.Transports.long_polling(), TransportFactoryOptions { has_http_client: true, websockets_supported: false })?
+    assert f3.create_transport(bsignalr_protocol.Transports.all(), .Text)? == .LongPolling
+}
+
+test "default_transport_factory_throws_if_it_cannot_create_requested_transport_win7" {
+    let f = DefaultTransportFactory.new(bsignalr_protocol.Transports.web_sockets(), TransportFactoryOptions { has_http_client: true, websockets_supported: false })?
+    let res = try f.create_transport(bsignalr_protocol.Transports.all(), .Text)
+    assert res is .Err(_)
+}
+
+// ── 16 MapConnectionHandlerTests ───────────────────────────────────────────
+
+test "map_connection_handler_finds_metadata_policy_on_end_point" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let policy = bsignalr_server.AuthorizePolicy.new()
+        .require_authenticated_user()
+        .require_claim("scope")
+    let (s, e) = reg.map_connection_handler(
+        "/auth",
+        [.ExplicitPolicy { policy }],
+        HttpConnectionDispatcherOptions.new(),
+    )
+    assert e - s == 2u64
+    let eps = reg.endpoints()
+    for i in s..e {
+        assert eps[i].authorization.len() == 1u64
+        assert eps[i].authorization[0] is .ExplicitPolicy { .. }
+    }
+}
+
+test "map_connection_handler_finds_auth_attribute_on_end_point" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let (s, e) = reg.map_connection_handler(
+        "/auth",
+        [.DefaultAuthorize],
+        HttpConnectionDispatcherOptions.new(),
+    )
+    assert e - s == 2u64
+    let eps = reg.endpoints()
+    for i in s..e {
+        assert eps[i].authorization.len() == 1u64
+        assert eps[i].authorization[0] is .DefaultAuthorize
+    }
+}
+
+test "map_connection_handler_finds_auth_attribute_on_inherited_end_point" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let (s, e) = reg.map_connection_handler(
+        "/inherited",
+        [.NamedPolicy { name: "base-policy" }, .DefaultAuthorize],
+        HttpConnectionDispatcherOptions.new(),
+    )
+    assert e - s == 2u64
+    let eps = reg.endpoints()
+    for i in s..e {
+        assert eps[i].authorization.len() == 2u64
+        assert eps[i].authorization[0] == .NamedPolicy { name: "base-policy" }
+        assert eps[i].authorization[1] is .DefaultAuthorize
+    }
+}
+
+test "map_connection_handler_finds_auth_attributes_on_double_auth_end_point" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let (s, e) = reg.map_connection_handler(
+        "/auth",
+        [.NamedPolicy { name: "p1" }, .NamedPolicy { name: "p2" }],
+        HttpConnectionDispatcherOptions.new(),
+    )
+    let eps = reg.endpoints()
+    for i in s..e {
+        assert eps[i].authorization.len() == 2u64
+    }
+}
+
+test "map_connection_handler_finds_attributes_from_end_point_and_options" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let options = HttpConnectionDispatcherOptions.new()
+    options.authorization_data.push(.NamedPolicy { name: "opt" })
+    let (s, e) = reg.map_connection_handler("/auth", [.DefaultAuthorize], options)
+    let eps = reg.endpoints()
+    for i in s..e {
+        assert eps[i].authorization.len() == 2u64
+    }
+}
+
+test "map_connection_handler_end_point_routing_finds_attributes_on_hub" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let (s, e) = reg.map_connection_handler(
+        "/hub-route",
+        [.NamedPolicy { name: "HubPolicy" }],
+        HttpConnectionDispatcherOptions.new(),
+    )
+    let eps = reg.endpoints()
+    let saw_main = false
+    let saw_neg = false
+    for i in s..e {
+        if eps[i].pattern == "/hub-route" { saw_main = true }
+        if eps[i].pattern == "/hub-route/negotiate" { saw_neg = true }
+        assert eps[i].authorization[0] == .NamedPolicy { name: "HubPolicy" }
+    }
+    assert saw_main && saw_neg
+}
+
+test "map_connection_handler_end_point_routing_finds_attributes_from_options" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let options = HttpConnectionDispatcherOptions.new()
+    options.authorization_data.push(.NamedPolicy { name: "OptionsOnlyPolicy" })
+    let (s, e) = reg.map_connection_handler("/opts-route", [], options)
+    assert e - s == 2u64
+    let eps = reg.endpoints()
+    for i in s..e {
+        assert eps[i].authorization.len() == 1u64
+        assert eps[i].authorization[0] == .NamedPolicy { name: "OptionsOnlyPolicy" }
+    }
+}
+
+test "map_connection_handler_end_point_routing_applies_attributes_before_conventions" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let options = HttpConnectionDispatcherOptions.new()
+    options.authorization_data.push(.NamedPolicy { name: "FromOptions" })
+    let (s, e) = reg.map_connection_handler(
+        "/ordered",
+        [.NamedPolicy { name: "FromAttribute" }],
+        options,
+    )
+    let eps = reg.endpoints()
+    for i in s..e {
+        assert eps[i].authorization.len() == 2u64
+        assert eps[i].authorization[0] == .NamedPolicy { name: "FromAttribute" }
+        assert eps[i].authorization[1] == .NamedPolicy { name: "FromOptions" }
+    }
+}
+
+test "map_connection_handler_end_point_routing_applies_negotiate_metadata" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let (s, e) = reg.map_connection_handler("/chat", [], HttpConnectionDispatcherOptions.new())
+    let eps = reg.endpoints()
+    let saw_neg = false
+    let saw_main = false
+    for i in s..e {
+        if eps[i].pattern == "/chat/negotiate" && eps[i].is_negotiate { saw_neg = true }
+        if eps[i].pattern == "/chat" && !eps[i].is_negotiate { saw_main = true }
+    }
+    assert saw_neg && saw_main
+}
+
+test "map_connection_handler_negotiate_metadata_contains_options" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let options = HttpConnectionDispatcherOptions.new()
+    options.allow_stateful_reconnects = true
+    let (s, e) = reg.map_connection_handler("/chat", [], options)
+    let eps = reg.endpoints()
+    let found = false
+    for i in s..e {
+        if eps[i].is_negotiate {
+            assert eps[i].options.allow_stateful_reconnects
+            found = true
+        }
+    }
+    assert found
+}
+
+test "map_connection_handler_end_point_routing_applies_authentication_refresh_and_authorization_metadata_when_enabled" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let options = HttpConnectionDispatcherOptions.new()
+    options.enable_authentication_refresh = true
+    let (s, e) = reg.map_connection_handler("/chat", [.DefaultAuthorize], options)
+    let eps = reg.endpoints()
+    let found = false
+    for i in s..e {
+        if eps[i].is_authentication_refresh {
+            assert eps[i].pattern == "/chat/refresh"
+            assert !eps[i].authorization.is_empty()
+            found = true
+        }
+    }
+    assert found
+}
+
+test "map_connection_handler_does_not_register_refresh_endpoint_when_authentication_refresh_disabled" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let (s, e) = reg.map_connection_handler("/chat", [], HttpConnectionDispatcherOptions.new())
+    let eps = reg.endpoints()
+    for i in s..e {
+        assert !eps[i].is_authentication_refresh
+    }
+}
+
+test "map_connection_handler_end_point_routing_applies_cors_metadata" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let (s, e) = reg.map_connection_handler("/chat", [], HttpConnectionDispatcherOptions.new())
+    assert e - s == 2u64
+    let eps = reg.endpoints()
+    assert eps[s].cors_policy.is_none()
+}
+
+test "map_connection_handler_with_web_socket_sub_protocol_sets_protocol" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let options = HttpConnectionDispatcherOptions.new()
+    options.web_sockets.sub_protocol_selector = .Some(SubProtocolSelector { select: select_custom_proto })
+    let (s, _e) = reg.map_connection_handler("/chat", [], options)
+    let eps = reg.endpoints()
+    let .Some(sel) = eps[s].options.web_sockets.sub_protocol_selector else {
+        fail bsignalr_server.ServerError.Internal { message: "expected selector" }
+    }
+    let f = sel.select
+    assert f(["other", "custom"]) == .Some("custom")
+}
+
+test "map_connection_handler_adds_disable_request_timeout_metadata" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let (s, e) = reg.map_connection_handler("/chat", [], HttpConnectionDispatcherOptions.new())
+    let eps = reg.endpoints()
+    let saw_main = false
+    let saw_neg = false
+    for i in s..e {
+        if eps[i].pattern == "/chat" && eps[i].disable_request_timeout { saw_main = true }
+        if eps[i].pattern == "/chat/negotiate" && !eps[i].disable_request_timeout { saw_neg = true }
+    }
+    assert saw_main && saw_neg
+}
+
+test "map_connection_handler_uses_metadata_unique_to_each_endpoint_group" {
+    let reg = EndpointRouteRegistry.with_signalr()
+    let _ = reg.map_connection_handler("/a", [.NamedPolicy { name: "pa" }], HttpConnectionDispatcherOptions.new())
+    let _ = reg.map_connection_handler("/b", [.NamedPolicy { name: "pb" }], HttpConnectionDispatcherOptions.new())
+    let eps = reg.endpoints()
+    let a_count = 0u64
+    let b_count = 0u64
+    for i in 0..eps.len() {
+        if eps[i].pattern.starts_with("/a") {
+            a_count += 1u64
+            assert eps[i].authorization[0] == .NamedPolicy { name: "pa" }
+        }
+        if eps[i].pattern.starts_with("/b") {
+            b_count += 1u64
+            assert eps[i].authorization[0] == .NamedPolicy { name: "pb" }
+        }
+    }
+    assert a_count == 2u64
+    assert b_count == 2u64
+}

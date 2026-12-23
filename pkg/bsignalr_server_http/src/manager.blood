@@ -1,0 +1,1630 @@
+/// HTTP connection lifecycle manager (`HttpConnectionManager`) and transport-level
+/// `HttpConnectionContext`, backed by `std.SecureMap` seeded with `std.crypto.SipKey.random()`.
+namespace bsignalr_server_http
+
+/// Lifecycle state of a managed HTTP connection.
+@derive(Copy, Eq, Show)
+pub enum HttpConnectionStatus {
+    /// Currently attached to an active WebSocket, SSE, or Long Polling request.
+    Active
+    /// Between Long Polling requests or awaiting initial connect after `/negotiate`.
+    Inactive
+    /// Permanently disposed; subsequent requests return `404 Not Found`.
+    Disposed
+}
+
+/// Result of attempting to bind or transition a transport on an `HttpConnectionContext`.
+@derive(Copy, Eq, Show)
+pub enum SetTransportState {
+    /// Transport bound or reconnect permitted.
+    Success
+    /// Connection is already active on a non-reconnectable streaming transport.
+    AlreadyActive
+    /// Client attempted to switch transports mid-connection.
+    CannotChange
+}
+
+/// Result of a two-phase `update_user_with_policy` attempt.
+@derive(Copy, Eq, Show)
+pub enum UserUpdateResult {
+    /// Principal and expiration were updated and post-refresh callbacks invoked.
+    Updated
+    /// Candidate token was older than the currently applied token, or raced a concurrent update.
+    Stale
+    /// Rejected by the connection's `OnAuthenticationRefresh` policy or default identity match.
+    Rejected
+    /// Rejected by `HttpConnectionDispatcherOptions.on_authentication_refresh`.
+    AdditionalPolicyRejected
+}
+
+/// Metrics snapshot exposed by `HttpConnectionManager`.
+@derive(Copy, Eq, Show)
+pub struct ConnectionMetricsSnapshot {
+    /// Currently active connections.
+    pub current_connections: u64 = 0u64
+    /// Total connections started since creation.
+    pub total_started: u64 = 0u64
+    /// Total connections stopped since creation.
+    pub total_stopped: u64 = 0u64
+}
+
+/// Connection-level authentication refresh validator hook (non-capturing function pointer;
+/// use with direct `update_user_with_policy_and_hooks`).
+@derive(Copy)
+pub struct ConnRefreshValidatorFn {
+    pub check: fn(bsignalr_server.AuthenticationRefreshContext) -> Result<bool, bsignalr_server.ServerError>
+}
+
+/// Connection-level post-refresh observer hook (non-capturing function pointer;
+/// use with direct `update_user_with_policy_and_hooks`).
+@derive(Copy)
+pub struct ConnRefreshedCallbackFn {
+    pub notify: fn(bsignalr_server.ClaimsPrincipal) -> Result<(), bsignalr_server.ServerError>
+}
+
+/// Portable connection-level authentication refresh validator policy stored inside
+/// `HttpConnectionState` (defunctionalized because bare `fn` pointers are `!Portable` in Blood `0.0.19`).
+@derive(Copy, Eq, Show)
+pub enum RefreshValidatorMode {
+    /// Always accepts candidate principals.
+    AllowAll
+    /// Always rejects candidate principals.
+    DenyAll
+    /// Raises an internal error during validation (verifies fail-closed rejection).
+    Fail
+}
+
+/// Portable connection-level post-refresh observer policy stored inside `HttpConnectionState`.
+@derive(Copy, Eq, Show)
+pub enum RefreshedCallbackMode {
+    /// Succeeds silently after an accepted principal update.
+    NoOp
+    /// Raises an internal error after an accepted principal update (verifies error swallowing).
+    Fail
+}
+
+/// Activity/telemetry tags attached to long-running SignalR transport connections.
+@derive(Eq, Show)
+pub struct HttpActivityFeature {
+    /// Key-value telemetry tags recorded on the HTTP request activity.
+    pub tags: Map<str, str>
+}
+
+/// Creates an empty `HttpActivityFeature`.
+pub fn HttpActivityFeature.new() -> HttpActivityFeature {
+    HttpActivityFeature { tags: Map.new() }
+}
+
+priv struct HttpConnectionState {
+    priv connection_id: str
+    priv connection_token: str
+    priv endpoint_key: str
+    priv negotiate_version: u8
+    priv use_stateful_reconnect: bool
+    priv stateful_reconnect_active: bool
+    priv status: HttpConnectionStatus
+    priv transport_type: Option<bsignalr_protocol.TransportKind>
+    priv transfer_format: bsignalr_protocol.TransferFormat
+    priv supported_formats: Vec<bsignalr_protocol.TransferFormat>
+    priv user: Option<bsignalr_server.ClaimsPrincipal>
+    priv negotiated_user: Option<bsignalr_server.ClaimsPrincipal>
+    priv negotiated_user_identity: Option<UserIdentitySnapshot>
+    priv has_negotiated_user: bool
+    priv auth_expiration_ms: Option<i64>
+    priv user_version: u64
+    priv validator_version: u64
+    priv conn_refresh_validator: Option<RefreshValidatorMode>
+    priv conn_refreshed_callbacks: Vec<RefreshedCallbackMode>
+    priv last_seen_ms: i64
+    priv close_on_auth_expiration: bool
+    priv transport_send_timeout_ms: u64
+    priv send_active: bool
+    priv send_started_at_ms: i64
+    priv send_cancelled: bool
+    priv application_max_buffer_size: u64
+    priv transport_max_buffer_size: u64
+    priv features: bsignalr_server.FeatureCollection
+    priv auth_refresh_feature: bsignalr_server.ConnectionAuthenticationRefreshFeature
+    priv activity: Option<HttpActivityFeature>
+    priv aborted: bool
+    priv closed_requested: bool
+    priv inbound_queue: Vec<bsignalr_server.RawFrame>
+    priv inbound_head: u64
+    priv inbound_closed: bool
+    priv inbound_buffered_bytes: u64
+    priv outbound_queue: Vec<bsignalr_server.RawFrame>
+    priv outbound_head: u64
+    priv outbound_closed: bool
+    priv outbound_buffered_bytes: u64
+    priv outbound_close_info: Option<(u16, str)>
+    priv outbound_waiters: Vec<std.sync.Sink<()>>
+    priv ws_outbound_sink: Option<std.sync.Sink<WsOutboundCmd>>
+    priv ws_cancel_sink: Option<std.sync.Sink<()>>
+    priv application_started: bool
+    priv application_completed: bool
+    priv application_error: Option<str>
+    priv poll_gen: u64
+    priv poll_cancelled: bool
+    priv poll_cancel_sink: Option<std.sync.Sink<()>>
+    priv disposed_started: bool
+    priv disposed_completed: bool
+    priv dispose_error: Option<str>
+    priv metrics_started: bool
+    priv metrics_stopped: bool
+}
+
+priv fn drop_connection_state(move st: HttpConnectionState) {
+    let HttpConnectionState {
+        outbound_waiters,
+        ws_outbound_sink,
+        ws_cancel_sink,
+        poll_cancel_sink,
+        ..
+    } = move st
+    for w in move outbound_waiters {
+        w.close()
+        w.release()
+    }
+    if move ws_outbound_sink is .Some(s) {
+        s.close()
+        s.release()
+    }
+    if move ws_cancel_sink is .Some(s) {
+        s.close()
+        s.release()
+    }
+    if move poll_cancel_sink is .Some(s) {
+        s.close()
+        s.release()
+    }
+}
+
+priv fn notify_outbound_waiters(mut st: HttpConnectionState) {
+    let waiters: Vec<std.sync.Sink<()>> = std.mem.replace(mut st.outbound_waiters, Vec.new_linear<std.sync.Sink<()>>())
+    for w in move waiters {
+        let _ = w.try_send(())
+        w.close()
+        w.release()
+    }
+}
+
+priv fn push_ws_outbound_frame(mut st: HttpConnectionState, frame: bsignalr_server.RawFrame) {
+    if st.ws_outbound_sink is .Some(ws_tx) {
+        let cmd: WsOutboundCmd = match st.transfer_format {
+            .Text => match frame {
+                .Text { text } => .Text { text: text.clone() }
+                .Binary { bytes } => match (try std.bytes.to_str(bytes.view_of())) {
+                    .Ok(text) => .Text { text }
+                    .Err(_) => .Binary { data: bsignalr_server.copy_bytes(bytes.view_of()) }
+                }
+            }
+            .Binary => .Binary { data: frame.to_bytes() }
+        }
+        let _ = ws_tx.try_send(cmd)
+    }
+}
+
+priv fn is_expiration_stale(candidate: Option<i64>, current: Option<i64>) -> bool {
+    match candidate {
+        .Some(new_exp) => match current {
+            .Some(cur_exp) => new_exp < cur_exp
+            .None => false
+        }
+        .None => false
+    }
+}
+
+priv fn clone_opt_principal(p: Option<bsignalr_server.ClaimsPrincipal>) -> Option<bsignalr_server.ClaimsPrincipal> {
+    match p {
+        .Some(u) => .Some(u.duplicate())
+        .None => .None
+    }
+}
+
+priv fn clone_opt_str(s: Option<str>) -> Option<str> {
+    match s {
+        .Some(v) => .Some(v.clone())
+        .None => .None
+    }
+}
+
+/// Shareable handle to transport-level connection state owned by `HttpConnectionManager`.
+/// Structurally linear via `std.sync.Shared`: clone with `.share()` and release with `.release()`.
+pub linear struct HttpConnectionContext {
+    priv inner: std.sync.Shared<std.sync.Mutex<HttpConnectionState>>
+}
+
+/// Creates a new `HttpConnectionContext` with explicit `sip_key` and default buffer sizes.
+pub fn HttpConnectionContext.with_sip_key(
+    connection_id: str,
+    connection_token: str,
+    endpoint_key: str,
+    negotiate_version: u8,
+    now_ms: i64,
+    sip_key: std.crypto.SipKey,
+) -> HttpConnectionContext {
+    HttpConnectionContext.with_buffer_sizes(
+        connection_id,
+        connection_token,
+        endpoint_key,
+        negotiate_version,
+        now_ms,
+        DEFAULT_APPLICATION_MAX_BUFFER_SIZE,
+        DEFAULT_TRANSPORT_MAX_BUFFER_SIZE,
+        ConnectionContextFlags {
+            use_stateful_reconnect: false
+            close_on_auth_expiration: false
+        },
+        DEFAULT_TRANSPORT_SEND_TIMEOUT_MS,
+        sip_key,
+    )
+}
+
+/// Creates a new `HttpConnectionContext` configured from `HttpConnectionDispatcherOptions`.
+pub fn HttpConnectionContext.with_buffer_sizes(
+    connection_id: str,
+    connection_token: str,
+    endpoint_key: str,
+    negotiate_version: u8,
+    now_ms: i64,
+    application_max_buffer_size: u64,
+    transport_max_buffer_size: u64,
+    flags: ConnectionContextFlags,
+    transport_send_timeout_ms: u64,
+    sip_key: std.crypto.SipKey,
+) -> HttpConnectionContext {
+    let features = bsignalr_server.FeatureCollection.with_sip_key(sip_key)
+    let auth_refresh_feature = bsignalr_server.ConnectionAuthenticationRefreshFeature.new()
+    let st = HttpConnectionState {
+        connection_id: connection_id.clone()
+        connection_token: connection_token.clone()
+        endpoint_key: endpoint_key.clone()
+        negotiate_version
+        use_stateful_reconnect: flags.use_stateful_reconnect
+        stateful_reconnect_active: flags.use_stateful_reconnect
+        status: .Inactive
+        transport_type: .None
+        transfer_format: .Text
+        supported_formats: [.Text, .Binary]
+        user: .None
+        negotiated_user: .None
+        negotiated_user_identity: .None
+        has_negotiated_user: false
+        auth_expiration_ms: .None
+        user_version: 0u64
+        validator_version: 0u64
+        conn_refresh_validator: .None
+        conn_refreshed_callbacks: []
+        last_seen_ms: now_ms
+        close_on_auth_expiration: flags.close_on_auth_expiration
+        transport_send_timeout_ms
+        send_active: false
+        send_started_at_ms: now_ms
+        send_cancelled: false
+        application_max_buffer_size
+        transport_max_buffer_size
+        features
+        auth_refresh_feature
+        activity: .None
+        aborted: false
+        closed_requested: false
+        inbound_queue: []
+        inbound_head: 0u64
+        inbound_closed: false
+        inbound_buffered_bytes: 0u64
+        outbound_queue: []
+        outbound_head: 0u64
+        outbound_closed: false
+        outbound_buffered_bytes: 0u64
+        outbound_close_info: .None
+        outbound_waiters: Vec.new_linear<std.sync.Sink<()>>()
+        ws_outbound_sink: .None
+        ws_cancel_sink: .None
+        application_started: false
+        application_completed: false
+        application_error: .None
+        poll_gen: 0u64
+        poll_cancelled: false
+        poll_cancel_sink: .None
+        disposed_started: false
+        disposed_completed: false
+        dispose_error: .None
+        metrics_started: false
+        metrics_stopped: false
+    }
+    HttpConnectionContext {
+        inner: std.sync.Shared.new_mutex<HttpConnectionState>(move st)
+    }
+}
+
+/// Mints another owned reference to the same connection state.
+pub fn HttpConnectionContext.share(c: HttpConnectionContext) -> HttpConnectionContext {
+    HttpConnectionContext {
+        inner: std.sync.Shared.share<std.sync.Mutex<HttpConnectionState>>(c.inner)
+    }
+}
+
+/// Releases one reference to `c`, cleaning up any live channel sinks on the last drop.
+pub fn HttpConnectionContext.release(move c: HttpConnectionContext) {
+    let HttpConnectionContext { inner } = move c
+    std.sync.Shared.release_mutex_with<HttpConnectionState>(move inner, |move st: HttpConnectionState| {
+        drop_connection_state(move st)
+    })
+}
+
+pub fn HttpConnectionContext.connection_id(c: HttpConnectionContext) -> str {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> str { st.connection_id.clone() })
+}
+
+pub fn HttpConnectionContext.connection_token(c: HttpConnectionContext) -> str {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> str { st.connection_token.clone() })
+}
+
+pub fn HttpConnectionContext.endpoint_key(c: HttpConnectionContext) -> str {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> str { st.endpoint_key.clone() })
+}
+
+pub fn HttpConnectionContext.negotiate_version(c: HttpConnectionContext) -> u8 {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> u8 { st.negotiate_version })
+}
+
+pub fn HttpConnectionContext.use_stateful_reconnect(c: HttpConnectionContext) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool { st.use_stateful_reconnect })
+}
+
+pub fn HttpConnectionContext.application_max_buffer_size(c: HttpConnectionContext) -> u64 {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> u64 { st.application_max_buffer_size })
+}
+
+pub fn HttpConnectionContext.transport_max_buffer_size(c: HttpConnectionContext) -> u64 {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> u64 { st.transport_max_buffer_size })
+}
+
+pub fn HttpConnectionContext.status(c: HttpConnectionContext) -> HttpConnectionStatus {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> HttpConnectionStatus { st.status })
+}
+
+pub fn HttpConnectionContext.set_status(c: HttpConnectionContext, status: HttpConnectionStatus) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| { st.status = status })
+}
+
+/// Atomically transitions `Inactive` -> `Active`, returning `Err(current_status)` otherwise.
+pub fn HttpConnectionContext.try_activate(c: HttpConnectionContext) -> Result<(), HttpConnectionStatus> {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> Result<(), HttpConnectionStatus> {
+        match st.status {
+            .Inactive => {
+                st.status = .Active
+                .Ok(())
+            }
+            other => .Err(other)
+        }
+    })
+}
+
+/// Transitions an `Active` connection back to `Inactive` and updates `last_seen_ms`.
+pub fn HttpConnectionContext.mark_inactive(c: HttpConnectionContext, now_ms: i64) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| {
+        if st.status == .Active {
+            st.status = .Inactive
+            st.last_seen_ms = now_ms
+        }
+    })
+}
+
+pub fn HttpConnectionContext.transport_type(c: HttpConnectionContext) -> Option<bsignalr_protocol.TransportKind> {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> Option<bsignalr_protocol.TransportKind> { st.transport_type })
+}
+
+pub fn HttpConnectionContext.set_transport_type(c: HttpConnectionContext, kind: bsignalr_protocol.TransportKind) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| { st.transport_type = .Some(kind) })
+}
+
+/// Attempts to bind `kind` enforcing ASP.NET Core's transport rules.
+pub fn HttpConnectionContext.try_set_transport(
+    c: HttpConnectionContext,
+    kind: bsignalr_protocol.TransportKind,
+) -> SetTransportState {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> SetTransportState {
+        match st.transport_type {
+            .None => {
+                st.transport_type = .Some(kind)
+                .Success
+            }
+            .Some(existing) => {
+                if existing != kind {
+                    return .CannotChange
+                }
+                if st.stateful_reconnect_active || existing == .LongPolling {
+                    .Success
+                } else {
+                    .AlreadyActive
+                }
+            }
+        }
+    })
+}
+
+pub fn HttpConnectionContext.is_stateful_reconnect_enabled(c: HttpConnectionContext) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool { st.stateful_reconnect_active })
+}
+
+pub fn HttpConnectionContext.disable_reconnect(c: HttpConnectionContext) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| { st.stateful_reconnect_active = false })
+}
+
+pub fn HttpConnectionContext.client_reconnect_expected(c: HttpConnectionContext) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool {
+        st.stateful_reconnect_active || st.transport_type == .Some(.LongPolling)
+    })
+}
+
+pub fn HttpConnectionContext.transfer_format(c: HttpConnectionContext) -> bsignalr_protocol.TransferFormat {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bsignalr_protocol.TransferFormat { st.transfer_format })
+}
+
+pub fn HttpConnectionContext.set_transfer_format(c: HttpConnectionContext, format: bsignalr_protocol.TransferFormat) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| { st.transfer_format = format })
+}
+
+pub fn HttpConnectionContext.supported_formats(c: HttpConnectionContext) -> Vec<bsignalr_protocol.TransferFormat> {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> Vec<bsignalr_protocol.TransferFormat> {
+        let out: Vec<bsignalr_protocol.TransferFormat> = Vec.with_capacity(st.supported_formats.len())
+        for i in 0..st.supported_formats.len() {
+            out.push(st.supported_formats[i])
+        }
+        out
+    })
+}
+
+pub fn HttpConnectionContext.set_supported_formats(c: HttpConnectionContext, formats: [bsignalr_protocol.TransferFormat]) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| {
+        let next: Vec<bsignalr_protocol.TransferFormat> = Vec.with_capacity(formats.len())
+        for i in 0..formats.len() {
+            next.push(formats[i])
+        }
+        st.supported_formats = move next
+    })
+}
+
+pub fn HttpConnectionContext.set_negotiated_user(
+    c: HttpConnectionContext,
+    user: Option<bsignalr_server.ClaimsPrincipal>,
+) {
+    let snap = UserIdentitySnapshot.capture(user)
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| {
+        st.has_negotiated_user = true
+        st.negotiated_user = clone_opt_principal(user)
+        st.negotiated_user_identity = match snap {
+            .Some(s) => .Some(s.duplicate())
+            .None => .None
+        }
+    })
+}
+
+pub fn HttpConnectionContext.has_negotiated_user(c: HttpConnectionContext) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool { st.has_negotiated_user })
+}
+
+pub fn HttpConnectionContext.has_windows_identity_user(c: HttpConnectionContext) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool {
+        let u_win = match st.user {
+            .Some(u) => u.is_windows()
+            .None => false
+        }
+        let n_win = match st.negotiated_user {
+            .Some(u) => u.is_windows()
+            .None => false
+        }
+        u_win || n_win
+    })
+}
+
+pub fn HttpConnectionContext.is_user_associated_with_connection(
+    c: HttpConnectionContext,
+    incoming: Option<bsignalr_server.ClaimsPrincipal>,
+) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool {
+        if st.user is .Some(current_user) {
+            return principals_match_default(.Some(current_user.duplicate()), incoming)
+        }
+        if !st.has_negotiated_user {
+            return true
+        }
+        let inc_snap = UserIdentitySnapshot.capture(incoming)
+        UserIdentitySnapshot.matches(st.negotiated_user_identity, inc_snap)
+    })
+}
+
+pub fn HttpConnectionContext.set_user_and_release_negotiated_user(
+    c: HttpConnectionContext,
+    user: Option<bsignalr_server.ClaimsPrincipal>,
+) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| {
+        st.user = clone_opt_principal(user)
+        st.user_version += 1u64
+        st.has_negotiated_user = false
+        st.negotiated_user = .None
+        st.negotiated_user_identity = .None
+    })
+}
+
+pub fn HttpConnectionContext.user(c: HttpConnectionContext) -> Option<bsignalr_server.ClaimsPrincipal> {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> Option<bsignalr_server.ClaimsPrincipal> {
+        clone_opt_principal(st.user)
+    })
+}
+
+pub fn HttpConnectionContext.set_user(c: HttpConnectionContext, user: Option<bsignalr_server.ClaimsPrincipal>) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| {
+        st.user = clone_opt_principal(user)
+        st.user_version += 1u64
+    })
+}
+
+pub fn HttpConnectionContext.authentication_expiration_ms(c: HttpConnectionContext) -> Option<i64> {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> Option<i64> { st.auth_expiration_ms })
+}
+
+pub fn HttpConnectionContext.set_authentication_expiration_ms(c: HttpConnectionContext, expires_ms: Option<i64>) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| { st.auth_expiration_ms = expires_ms })
+}
+
+pub fn HttpConnectionContext.set_close_on_authentication_expiration(c: HttpConnectionContext, enabled: bool) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| { st.close_on_auth_expiration = enabled })
+}
+
+pub fn HttpConnectionContext.is_authentication_expiration_enabled(c: HttpConnectionContext) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool { st.close_on_auth_expiration })
+}
+
+pub fn HttpConnectionContext.set_transport_send_timeout_ms(c: HttpConnectionContext, timeout_ms: u64) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| { st.transport_send_timeout_ms = timeout_ms })
+}
+
+pub fn HttpConnectionContext.start_send_cancellation(c: HttpConnectionContext, now_ms: i64) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| {
+        st.send_started_at_ms = now_ms
+        st.send_active = true
+        st.send_cancelled = false
+    })
+}
+
+pub fn HttpConnectionContext.stop_send_cancellation(c: HttpConnectionContext) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| { st.send_active = false })
+}
+
+pub fn HttpConnectionContext.is_send_cancelled(c: HttpConnectionContext) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool { st.send_cancelled })
+}
+
+pub fn HttpConnectionContext.try_cancel_send(c: HttpConnectionContext, now_ms: i64) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool {
+        if st.transport_send_timeout_ms == 0u64 {
+            return false
+        }
+        let elapsed: i64 = now_ms - st.send_started_at_ms
+        if st.send_active && elapsed > st.transport_send_timeout_ms.to_i64() {
+            st.send_cancelled = true
+            st.send_active = false
+            return true
+        }
+        false
+    })
+}
+
+/// Registers a portable connection-level `OnAuthenticationRefresh` validator policy.
+pub fn HttpConnectionContext.set_refresh_validator(
+    c: HttpConnectionContext,
+    validator: Option<RefreshValidatorMode>,
+) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| {
+        st.conn_refresh_validator = validator
+        st.validator_version += 1u64
+        st.auth_refresh_feature.set_has_validator(validator.is_some())
+    })
+}
+
+/// Registers a portable post-refresh notification callback invoked after accepted user updates.
+pub fn HttpConnectionContext.add_refreshed_callback(
+    c: HttpConnectionContext,
+    callback: RefreshedCallbackMode,
+) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| {
+        st.conn_refreshed_callbacks.push(callback)
+        let _ = st.auth_refresh_feature.register_refreshed()
+    })
+}
+
+pub fn HttpConnectionContext.refreshed_callback_count(c: HttpConnectionContext) -> u64 {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> u64 {
+        st.auth_refresh_feature.refreshed_count()
+    })
+}
+
+priv fn eval_validator_mode(mode: RefreshValidatorMode, _ctx: bsignalr_server.AuthenticationRefreshContext) -> Result<bool, bsignalr_server.ServerError> {
+    match mode {
+        .AllowAll => .Ok(true)
+        .DenyAll => .Ok(false)
+        .Fail => .Err(.Internal { message: "validator failure" })
+    }
+}
+
+priv fn eval_callback_mode(mode: RefreshedCallbackMode, _user: bsignalr_server.ClaimsPrincipal) -> Result<(), bsignalr_server.ServerError> {
+    match mode {
+        .NoOp => .Ok(())
+        .Fail => .Err(.Internal { message: "callback failure" })
+    }
+}
+
+/// Updates the connection principal and expiration atomically (2-phase validate-then-publish).
+pub fn HttpConnectionContext.update_user(
+    c: HttpConnectionContext,
+    new_user: bsignalr_server.ClaimsPrincipal,
+    new_expiration_ms: Option<i64>,
+) -> bool fails { bsignalr_server.ServerError } {
+    let res = c.update_user_with_policy(new_user, new_expiration_ms, .None)?
+    res == .Updated
+}
+
+/// Full two-phase validate-then-publish principal update with an optional additional endpoint policy.
+pub fn HttpConnectionContext.update_user_with_policy(
+    c: HttpConnectionContext,
+    new_user: bsignalr_server.ClaimsPrincipal,
+    new_expiration_ms: Option<i64>,
+    additional_policy: Option<AuthRefreshPolicyFn>,
+) -> UserUpdateResult fails { bsignalr_server.ServerError } {
+    c.update_user_with_policy_and_hooks(new_user, new_expiration_ms, .None, [], additional_policy)?
+}
+
+/// Full two-phase validate-then-publish principal update accepting optional caller-supplied
+/// non-capturing `ConnRefreshValidatorFn` and `ConnRefreshedCallbackFn` hooks directly.
+pub fn HttpConnectionContext.update_user_with_policy_and_hooks(
+    c: HttpConnectionContext,
+    new_user: bsignalr_server.ClaimsPrincipal,
+    new_expiration_ms: Option<i64>,
+    validator_override: Option<ConnRefreshValidatorFn>,
+    extra_callbacks: [ConnRefreshedCallbackFn],
+    additional_policy: Option<AuthRefreshPolicyFn>,
+) -> UserUpdateResult fails { bsignalr_server.ServerError } {
+    let (is_stale_early, conn_id, prev_ver, prev_val_ver, prev_snap, validator) = std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> (bool, str, u64, u64, bsignalr_server.ClaimsPrincipal, Option<RefreshValidatorMode>) {
+        if is_expiration_stale(new_expiration_ms, st.auth_expiration_ms) {
+            return (true, "", 0u64, 0u64, bsignalr_server.ClaimsPrincipal.anonymous(), .None)
+        }
+        let snap = match st.user {
+            .Some(u) => u.duplicate()
+            .None => match st.negotiated_user {
+                .Some(nu) => nu.duplicate()
+                .None => bsignalr_server.ClaimsPrincipal.anonymous()
+            }
+        }
+        (false, st.connection_id.clone(), st.user_version, st.validator_version, snap, st.conn_refresh_validator)
+    })
+
+    if is_stale_early {
+        return .Stale
+    }
+
+    let refresh_ctx_conn = bsignalr_server.AuthenticationRefreshContext {
+        connection_id: conn_id.clone()
+        current_user: .Some(prev_snap.duplicate())
+        new_user: .Some(new_user.duplicate())
+        new_expiration_ms
+    }
+    let refresh_ctx = bsignalr_server.AuthenticationRefreshContext {
+        connection_id: conn_id
+        current_user: .Some(prev_snap.duplicate())
+        new_user: .Some(new_user.duplicate())
+        new_expiration_ms
+    }
+
+    // Phase 1: connection-level policy (or override / default identity match) outside the lock.
+    let conn_accepted: bool = match validator_override {
+        .Some(v) => {
+            let f = v.check
+            match f(refresh_ctx_conn) {
+                .Ok(ok) => ok
+                .Err(_) => false
+            }
+        }
+        .None => match validator {
+            .Some(mode) => match eval_validator_mode(mode, refresh_ctx_conn) {
+                .Ok(ok) => ok
+                .Err(_) => false
+            }
+            .None => principals_match_default(.Some(prev_snap), .Some(new_user.duplicate()))
+        }
+    }
+
+    if !conn_accepted {
+        let changed = std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool {
+            is_expiration_stale(new_expiration_ms, st.auth_expiration_ms)
+                || st.user_version != prev_ver
+                || st.validator_version != prev_val_ver
+        })
+        return if changed { .Stale } else { .Rejected }
+    }
+
+    // Additional endpoint policy propagates errors per ASP.NET Core semantics.
+    if additional_policy is .Some(policy) {
+        let f = policy.check
+        let allowed = match f(refresh_ctx) {
+            .Ok(ok) => ok
+            .Err(err) => fail err.clone()
+        }
+        if !allowed {
+            let changed = std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool {
+                is_expiration_stale(new_expiration_ms, st.auth_expiration_ms)
+                    || st.user_version != prev_ver
+                    || st.validator_version != prev_val_ver
+            })
+            return if changed { .Stale } else { .AdditionalPolicyRejected }
+        }
+    }
+
+    // Phase 2: re-validate and publish atomically under the lock.
+    let (published, callbacks) = std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> (bool, Vec<RefreshedCallbackMode>) {
+        if is_expiration_stale(new_expiration_ms, st.auth_expiration_ms)
+            || st.user_version != prev_ver
+            || st.validator_version != prev_val_ver
+        {
+            return (false, [])
+        }
+        st.user = .Some(new_user.duplicate())
+        st.auth_expiration_ms = new_expiration_ms
+        st.user_version += 1u64
+        let cbs: Vec<RefreshedCallbackMode> = Vec.with_capacity(st.conn_refreshed_callbacks.len())
+        for i in 0..st.conn_refreshed_callbacks.len() {
+            cbs.push(st.conn_refreshed_callbacks[i])
+        }
+        (true, cbs)
+    })
+
+    if !published {
+        return .Stale
+    }
+
+    // Notify post-refresh callbacks outside the lock, ignoring callback errors.
+    for i in 0..callbacks.len() {
+        let _ = eval_callback_mode(callbacks[i], new_user.duplicate())
+    }
+    for i in 0..extra_callbacks.len() {
+        let f = extra_callbacks[i].notify
+        let _ = f(new_user.duplicate())
+    }
+    .Updated
+}
+
+pub fn HttpConnectionContext.features(c: HttpConnectionContext) -> bsignalr_server.FeatureCollection {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bsignalr_server.FeatureCollection { st.features.duplicate() })
+}
+
+pub fn HttpConnectionContext.set_feature_custom(c: HttpConnectionContext, key: str, value: str) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| { st.features.set_custom(key, value) })
+}
+
+pub fn HttpConnectionContext.get_feature_custom(c: HttpConnectionContext, key: str) -> Option<str> {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> Option<str> { st.features.get_custom(key) })
+}
+
+pub fn HttpConnectionContext.set_http_context_feature(c: HttpConnectionContext, feature: bsignalr_server.HttpContextFeature) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| {
+        st.features.http_context = .Some(feature.duplicate())
+    })
+}
+
+pub fn HttpConnectionContext.http_context_feature(c: HttpConnectionContext) -> Option<bsignalr_server.HttpContextFeature> {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> Option<bsignalr_server.HttpContextFeature> {
+        match st.features.http_context {
+            .Some(f) => .Some(f.duplicate())
+            .None => .None
+        }
+    })
+}
+
+pub fn HttpConnectionContext.set_inherent_keep_alive(c: HttpConnectionContext, enabled: bool) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| {
+        st.features.inherent_keep_alive = .Some(bsignalr_server.InherentKeepAliveFeature {
+            has_inherent_keep_alive: enabled
+        })
+    })
+}
+
+pub fn HttpConnectionContext.has_inherent_keep_alive(c: HttpConnectionContext) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool {
+        match st.features.inherent_keep_alive {
+            .Some(f) => f.has_inherent_keep_alive
+            .None => false
+        }
+    })
+}
+
+pub fn HttpConnectionContext.set_activity_tag(c: HttpConnectionContext, key: str, value: str) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| {
+        let feat = match st.activity {
+            .Some(f) => HttpActivityFeature { tags: bsignalr_server.clone_str_map(f.tags) }
+            .None => HttpActivityFeature.new()
+        }
+        feat.tags.insert(key.clone(), value.clone())
+        st.activity = .Some(feat)
+    })
+}
+
+pub fn HttpConnectionContext.activity_tag(c: HttpConnectionContext, key: str) -> Option<str> {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> Option<str> {
+        match st.activity {
+            .Some(f) => match f.tags.get_view(key) {
+                .Some(v) => .Some(v.to_owned())
+                .None => .None
+            }
+            .None => .None
+        }
+    })
+}
+
+pub fn HttpConnectionContext.is_aborted(c: HttpConnectionContext) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool { st.aborted })
+}
+
+pub fn HttpConnectionContext.is_close_requested(c: HttpConnectionContext) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool { st.closed_requested })
+}
+
+pub fn HttpConnectionContext.abort(c: HttpConnectionContext) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| {
+        st.aborted = true
+        st.inbound_closed = true
+        st.outbound_closed = true
+        if st.ws_cancel_sink is .Some(cs) {
+            let _ = cs.try_send(())
+        }
+        if st.ws_outbound_sink is .Some(ws_tx) {
+            ws_tx.close()
+        }
+        if st.poll_cancel_sink is .Some(ps) {
+            let _ = ps.try_send(())
+        }
+        notify_outbound_waiters(mut st)
+    })
+}
+
+pub fn HttpConnectionContext.request_close(c: HttpConnectionContext) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| {
+        st.closed_requested = true
+    })
+}
+
+pub fn HttpConnectionContext.last_seen_ms(c: HttpConnectionContext) -> i64 {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> i64 { st.last_seen_ms })
+}
+
+pub fn HttpConnectionContext.touch(c: HttpConnectionContext, now_ms: i64) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| { st.last_seen_ms = now_ms })
+}
+
+priv fn attach_ws_channels_state(
+    mut st: HttpConnectionState,
+    mut out_slot: Option<std.sync.Sink<WsOutboundCmd>>,
+    mut cancel_slot: Option<std.sync.Sink<()>>,
+) {
+    if move std.mem.replace(mut out_slot, .None) is .Some(out_sink) {
+        let prev_out = std.mem.replace(mut st.ws_outbound_sink, .Some(move out_sink))
+        if move prev_out is .Some(s) {
+            s.close()
+            s.release()
+        }
+    }
+    if move std.mem.replace(mut cancel_slot, .None) is .Some(cancel_sink) {
+        let prev_cancel = std.mem.replace(mut st.ws_cancel_sink, .Some(move cancel_sink))
+        if move prev_cancel is .Some(s) {
+            s.close()
+            s.release()
+        }
+    }
+    // Flush any frames buffered prior to WebSocket attach (e.g. stateful reconnect replay).
+    while st.outbound_head < st.outbound_queue.len() {
+        let f = st.outbound_queue[st.outbound_head].duplicate()
+        st.outbound_head += 1u64
+        push_ws_outbound_frame(mut st, f)
+    }
+    st.outbound_queue = []
+    st.outbound_head = 0u64
+    st.outbound_buffered_bytes = 0u64
+}
+
+/// Attaches a live WebSocket outbound/cancel channel pair (replacing any previous pair).
+pub fn HttpConnectionContext.attach_ws_channels(
+    c: HttpConnectionContext,
+    move out_sink: std.sync.Sink<WsOutboundCmd>,
+    move cancel_sink: std.sync.Sink<()>,
+) {
+    let out_slot: Option<std.sync.Sink<WsOutboundCmd>> = .Some(move out_sink)
+    let cancel_slot: Option<std.sync.Sink<()>> = .Some(move cancel_sink)
+    std.sync.Shared.with_mutex<HttpConnectionState, ()>(c.inner, |mut st: HttpConnectionState| {
+        attach_ws_channels_state(mut st, mut out_slot, mut cancel_slot)
+    })
+    if move out_slot is .Some(s) { s.close(); s.release() }
+    if move cancel_slot is .Some(s) { s.close(); s.release() }
+}
+
+/// Detaches the active WebSocket outbound/cancel channel pair.
+pub fn HttpConnectionContext.detach_ws_channels(c: HttpConnectionContext) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| {
+        let prev_out = std.mem.replace(mut st.ws_outbound_sink, .None)
+        if move prev_out is .Some(s) {
+            s.close()
+            s.release()
+        }
+        let prev_cancel = std.mem.replace(mut st.ws_cancel_sink, .None)
+        if move prev_cancel is .Some(s) {
+            s.close()
+            s.release()
+        }
+    })
+}
+
+/// Pushes an outbound frame from the application to the transport (LP/SSE queue and/or live WS).
+pub fn HttpConnectionContext.send_outbound_frame(
+    c: HttpConnectionContext,
+    frame: bsignalr_server.RawFrame,
+) fails { bsignalr_server.ServerError } {
+    let pending: Option<bsignalr_server.RawFrame> = .Some(frame.duplicate())
+    let closed_id: Option<str> = std.sync.Shared.with_mutex<HttpConnectionState, Option<str>>(c.inner, |mut st: HttpConnectionState| -> Option<str> {
+        if st.outbound_closed || st.status == .Disposed {
+            .Some(st.connection_id.clone())
+        } else if move std.mem.replace(mut pending, .None) is .Some(f) {
+            if st.ws_outbound_sink is .Some(_) {
+                push_ws_outbound_frame(mut st, f)
+            } else {
+                st.outbound_buffered_bytes += f.len()
+                st.outbound_queue.push(f)
+                notify_outbound_waiters(mut st)
+            }
+            .None
+        } else {
+            .None
+        }
+    })
+    if closed_id is .Some(cid) {
+        fail .ConnectionClosed { connection_id: cid }
+    }
+}
+
+/// Records a close code/reason and closes the outbound pipe.
+pub fn HttpConnectionContext.close_outbound(c: HttpConnectionContext, code: u16, reason: str) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| {
+        if st.outbound_close_info.is_none() {
+            st.outbound_close_info = .Some((code, reason.clone()))
+        }
+        st.outbound_closed = true
+        if st.ws_outbound_sink is .Some(ws_tx) {
+            let _ = ws_tx.try_send(.Close { code, reason: reason.clone() })
+            ws_tx.close()
+        }
+        notify_outbound_waiters(mut st)
+    })
+}
+
+pub fn HttpConnectionContext.outbound_close_info(c: HttpConnectionContext) -> Option<(u16, str)> {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> Option<(u16, str)> {
+        match st.outbound_close_info {
+            .Some((code, r)) => .Some((code, r.clone()))
+            .None => .None
+        }
+    })
+}
+
+/// Drains all immediately available outbound frames:
+/// - `.None` if output is closed and empty (EOF / `204`),
+/// - `.Some(frames)` otherwise (may be empty if still open).
+pub fn HttpConnectionContext.drain_outbound(c: HttpConnectionContext) -> Option<Vec<bsignalr_server.RawFrame>> {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> Option<Vec<bsignalr_server.RawFrame>> {
+        if st.outbound_head >= st.outbound_queue.len() {
+            st.outbound_queue = []
+            st.outbound_head = 0u64
+            if st.outbound_closed {
+                return .None
+            }
+            return .Some([])
+        }
+        let avail = st.outbound_queue.len() - st.outbound_head
+        let out: Vec<bsignalr_server.RawFrame> = Vec.with_capacity(avail)
+        while st.outbound_head < st.outbound_queue.len() {
+            let f = st.outbound_queue[st.outbound_head].duplicate()
+            let flen = f.len()
+            st.outbound_buffered_bytes = if flen >= st.outbound_buffered_bytes {
+                0u64
+            } else {
+                st.outbound_buffered_bytes - flen
+            }
+            out.push(f)
+            st.outbound_head += 1u64
+        }
+        st.outbound_queue = []
+        st.outbound_head = 0u64
+        .Some(out)
+    })
+}
+
+priv fn add_outbound_waiter_state(mut st: HttpConnectionState, move sink: std.sync.Sink<()>) {
+    if st.outbound_head < st.outbound_queue.len() || st.outbound_closed {
+        let _ = sink.try_send(())
+        sink.close()
+        sink.release()
+        return
+    }
+    st.outbound_waiters.push(move sink)
+}
+
+priv fn add_outbound_waiter_slot(mut st: HttpConnectionState, mut slot: Option<std.sync.Sink<()>>) {
+    if move std.mem.replace(mut slot, .None) is .Some(sink) {
+        add_outbound_waiter_state(mut st, move sink)
+    }
+}
+
+/// Registers a waiter sink signaled when outbound data arrives or output closes.
+pub fn HttpConnectionContext.add_outbound_waiter(c: HttpConnectionContext, move sink: std.sync.Sink<()>) {
+    let pending: Option<std.sync.Sink<()>> = .Some(move sink)
+    std.sync.Shared.with_mutex<HttpConnectionState, ()>(c.inner, |mut st: HttpConnectionState| {
+        add_outbound_waiter_slot(mut st, mut pending)
+    })
+    if move pending is .Some(unused) {
+        unused.close()
+        unused.release()
+    }
+}
+
+/// Pushes an inbound frame from transport (`POST` body or WebSocket frame) to the application.
+pub fn HttpConnectionContext.write_inbound(
+    c: HttpConnectionContext,
+    frame: bsignalr_server.RawFrame,
+) fails { bsignalr_server.ServerError } {
+    let pending: Option<bsignalr_server.RawFrame> = .Some(frame.duplicate())
+    let missing_id: Option<str> = std.sync.Shared.with_mutex<HttpConnectionState, Option<str>>(c.inner, |mut st: HttpConnectionState| -> Option<str> {
+        if st.status == .Disposed || st.inbound_closed || st.aborted {
+            .Some(st.connection_id.clone())
+        } else {
+            if move std.mem.replace(mut pending, .None) is .Some(f) {
+                st.inbound_buffered_bytes += f.len()
+                st.inbound_queue.push(f)
+            }
+            .None
+        }
+    })
+    if missing_id is .Some(cid) {
+        fail .ConnectionNotFound { connection_id: cid }
+    }
+}
+
+/// Drains all immediately available inbound frames.
+pub fn HttpConnectionContext.drain_inbound(c: HttpConnectionContext) -> Vec<bsignalr_server.RawFrame> {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> Vec<bsignalr_server.RawFrame> {
+        if st.inbound_head >= st.inbound_queue.len() {
+            st.inbound_queue = []
+            st.inbound_head = 0u64
+            return []
+        }
+        let avail = st.inbound_queue.len() - st.inbound_head
+        let out: Vec<bsignalr_server.RawFrame> = Vec.with_capacity(avail)
+        while st.inbound_head < st.inbound_queue.len() {
+            let f = st.inbound_queue[st.inbound_head].duplicate()
+            let flen = f.len()
+            st.inbound_buffered_bytes = if flen >= st.inbound_buffered_bytes {
+                0u64
+            } else {
+                st.inbound_buffered_bytes - flen
+            }
+            out.push(f)
+            st.inbound_head += 1u64
+        }
+        st.inbound_queue = []
+        st.inbound_head = 0u64
+        out
+    })
+}
+
+pub fn HttpConnectionContext.complete_inbound(c: HttpConnectionContext) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| { st.inbound_closed = true })
+}
+
+pub fn HttpConnectionContext.is_inbound_closed(c: HttpConnectionContext) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool { st.inbound_closed })
+}
+
+pub fn HttpConnectionContext.is_outbound_closed(c: HttpConnectionContext) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool { st.outbound_closed })
+}
+
+pub fn HttpConnectionContext.is_application_started(c: HttpConnectionContext) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool { st.application_started })
+}
+
+pub fn HttpConnectionContext.mark_application_started(c: HttpConnectionContext) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool {
+        if st.application_started {
+            false
+        } else {
+            st.application_started = true
+            true
+        }
+    })
+}
+
+pub fn HttpConnectionContext.is_application_completed(c: HttpConnectionContext) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool { st.application_completed })
+}
+
+pub fn HttpConnectionContext.mark_application_completed(c: HttpConnectionContext, err: Option<str>) {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| {
+        st.application_completed = true
+        st.application_error = clone_opt_str(err)
+        st.outbound_closed = true
+        notify_outbound_waiters(mut st)
+    })
+}
+
+/// Cancels any currently active poll / WebSocket transport and swaps outbound state for stateful WS reconnect.
+/// Returns `false` if the connection is already disposed.
+pub fn HttpConnectionContext.cancel_previous_poll(c: HttpConnectionContext) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool {
+        if st.status == .Disposed {
+            return false
+        }
+        st.poll_cancelled = true
+        st.poll_gen += 1u64
+        let prev_poll = std.mem.replace(mut st.poll_cancel_sink, .None)
+        if move prev_poll is .Some(ps) {
+            let _ = ps.try_send(())
+            ps.close()
+            ps.release()
+        }
+        if st.ws_cancel_sink is .Some(cs) {
+            let _ = cs.try_send(())
+        }
+        notify_outbound_waiters(mut st)
+        if st.stateful_reconnect_active
+            && st.transport_type == .Some(.WebSockets)
+            && st.application_started
+        {
+            st.outbound_closed = false
+            st.outbound_buffered_bytes = 0u64
+            let prev_ws = std.mem.replace(mut st.ws_outbound_sink, .None)
+            if move prev_ws is .Some(s) {
+                s.close()
+                s.release()
+            }
+            let prev_cs = std.mem.replace(mut st.ws_cancel_sink, .None)
+            if move prev_cs is .Some(s) {
+                s.close()
+                s.release()
+            }
+        }
+        st.status != .Disposed
+    })
+}
+
+/// Registers a new active poll generation and optional cancel sink.
+pub fn HttpConnectionContext.register_active_poll(c: HttpConnectionContext) -> u64 {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> u64 {
+        st.poll_gen += 1u64
+        st.poll_cancelled = false
+        st.poll_gen
+    })
+}
+
+/// Checks whether `poll_gen` has been superseded by a newer poll or disposal.
+pub fn HttpConnectionContext.is_poll_superseded(c: HttpConnectionContext, gen: u64) -> bool {
+    std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> bool {
+        st.poll_gen != gen || st.poll_cancelled || st.status == .Disposed
+    })
+}
+
+/// Idempotently disposes this connection.
+pub fn HttpConnectionContext.dispose(c: HttpConnectionContext, close_gracefully: bool) fails { bsignalr_server.ServerError } {
+    let err_opt: Option<str> = std.sync.Shared.with_mutex(c.inner, |mut st: HttpConnectionState| -> Option<str> {
+        if st.disposed_completed {
+            return clone_opt_str(st.dispose_error)
+        }
+        st.disposed_started = true
+        st.status = .Disposed
+        st.poll_cancelled = true
+        st.poll_gen += 1u64
+        let prev_poll = std.mem.replace(mut st.poll_cancel_sink, .None)
+        if move prev_poll is .Some(ps) {
+            let _ = ps.try_send(())
+            ps.close()
+            ps.release()
+        }
+        st.inbound_closed = true
+        if !close_gracefully {
+            st.aborted = true
+            st.outbound_closed = true
+            if st.ws_cancel_sink is .Some(cs) {
+                let _ = cs.try_send(())
+            }
+            if st.ws_outbound_sink is .Some(ws_tx) {
+                ws_tx.close()
+            }
+        } else if st.ws_outbound_sink is .Some(ws_tx) {
+            let _ = ws_tx.try_send(.Close { code: WS_CLOSE_NORMAL, reason: "" })
+            ws_tx.close()
+        }
+        st.outbound_closed = true
+        st.aborted = true
+        notify_outbound_waiters(mut st)
+        st.disposed_completed = true
+        st.dispose_error = clone_opt_str(st.application_error)
+        clone_opt_str(st.dispose_error)
+    })
+    if err_opt is .Some(msg) {
+        fail .Internal { message: msg }
+    }
+}
+
+/// Generates a cryptographically random 128-bit base64url (unpadded) connection identifier/token.
+pub fn generate_connection_id() -> str needs { std.sys.Random } fails { bsignalr_server.ServerError } {
+    let bytes = match (try std.sys.Random.bytes(16u64)) {
+        .Ok(b) => b
+        .Err(err) => fail .Io { message: "random bytes failed: errno ${err.code}" }
+    }
+    std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+}
+
+priv struct HttpConnectionManagerState {
+    priv index: std.SecureMap<str, u64>
+    priv slots: Vec<Option<HttpConnectionContext>>
+    priv free_slots: Vec<u64>
+    priv sip_key: std.crypto.SipKey
+    priv options: ConnectionOptions
+    priv current_connections: u64
+    priv total_started: u64
+    priv total_stopped: u64
+}
+
+priv fn drop_manager_state(move st: HttpConnectionManagerState) {
+    let HttpConnectionManagerState { slots, .. } = move st
+    for slot in move slots {
+        if move slot is .Some(conn) {
+            conn.release()
+        }
+    }
+}
+
+/// Manages active and inactive HTTP connections, heartbeat scanning, disconnect timeouts,
+/// auth expiration, and graceful shutdown. Backed by `std.SecureMap` seeded with `SipKey`.
+pub struct HttpConnectionManager {
+    priv inner: std.sync.Shared<std.sync.Mutex<HttpConnectionManagerState>>
+}
+
+/// Creates a new `HttpConnectionManager` using a cryptographically random `SipKey`.
+pub fn HttpConnectionManager.new(options: ConnectionOptions) -> HttpConnectionManager needs { std.sys.Random } fails { bsignalr_server.ServerError } {
+    let key = match (try std.crypto.SipKey.random()) {
+        .Ok(k) => k
+        .Err(err) => fail .Io { message: "SipKey.random failed: errno ${err.code}" }
+    }
+    HttpConnectionManager.with_sip_key(options, key)
+}
+
+/// Creates a new `HttpConnectionManager` with an explicit `sip_key` (for deterministic tests).
+pub fn HttpConnectionManager.with_sip_key(options: ConnectionOptions, sip_key: std.crypto.SipKey) -> HttpConnectionManager {
+    let st = HttpConnectionManagerState {
+        index: std.SecureMap.with_key<str, u64>(sip_key)
+        slots: Vec.new_linear<Option<HttpConnectionContext>>()
+        free_slots: []
+        sip_key
+        options
+        current_connections: 0u64
+        total_started: 0u64
+        total_stopped: 0u64
+    }
+    HttpConnectionManager {
+        inner: std.sync.Shared.new_mutex<HttpConnectionManagerState>(move st)
+    }
+}
+
+/// Mints another owned handle to the same connection manager.
+pub fn HttpConnectionManager.share(m: HttpConnectionManager) -> HttpConnectionManager {
+    HttpConnectionManager {
+        inner: std.sync.Shared.share<std.sync.Mutex<HttpConnectionManagerState>>(m.inner)
+    }
+}
+
+/// Releases this handle, dropping remaining connection contexts on the last release.
+pub fn HttpConnectionManager.release(move m: HttpConnectionManager) {
+    let HttpConnectionManager { inner } = move m
+    std.sync.Shared.release_mutex_with<HttpConnectionManagerState>(move inner, |move st: HttpConnectionManagerState| {
+        drop_manager_state(move st)
+    })
+}
+
+pub fn HttpConnectionManager.options(m: HttpConnectionManager) -> ConnectionOptions {
+    std.sync.Shared.with_mutex(m.inner, |mut st: HttpConnectionManagerState| -> ConnectionOptions { st.options })
+}
+
+pub fn HttpConnectionManager.sip_key(m: HttpConnectionManager) -> std.crypto.SipKey {
+    std.sync.Shared.with_mutex(m.inner, |mut st: HttpConnectionManagerState| -> std.crypto.SipKey { st.sip_key })
+}
+
+/// Reserves and registers a new connection with default options.
+pub fn HttpConnectionManager.create_connection(
+    m: HttpConnectionManager,
+    negotiate_version: u8,
+    endpoint_key: str,
+    now_ms: i64,
+) -> HttpConnectionContext needs { std.sys.Random } fails { bsignalr_server.ServerError } {
+    m.create_connection_with_options_at(
+        negotiate_version,
+        endpoint_key,
+        HttpConnectionDispatcherOptions.new(),
+        .None,
+        ConnectionCreateFlags {
+            use_stateful_reconnect: false
+            has_negotiated_user: false
+        },
+        now_ms,
+    )?
+}
+
+/// Reserves and registers a new connection configured with full dispatcher options (uses `0` if no clock given; prefer `_at`).
+pub fn HttpConnectionManager.create_connection_with_options(
+    m: HttpConnectionManager,
+    negotiate_version: u8,
+    endpoint_key: str,
+    options: HttpConnectionDispatcherOptions,
+    negotiated_user: Option<bsignalr_server.ClaimsPrincipal>,
+    flags: ConnectionCreateFlags,
+) -> HttpConnectionContext needs { std.sys.Random } fails { bsignalr_server.ServerError } {
+    m.create_connection_with_options_at(
+        negotiate_version,
+        endpoint_key,
+        options,
+        negotiated_user,
+        flags,
+        0i64,
+    )?
+}
+
+/// Reserves and registers a new connection with an explicit timestamp `now_ms`.
+pub fn HttpConnectionManager.create_connection_with_options_at(
+    m: HttpConnectionManager,
+    negotiate_version: u8,
+    endpoint_key: str,
+    options: HttpConnectionDispatcherOptions,
+    negotiated_user: Option<bsignalr_server.ClaimsPrincipal>,
+    flags: ConnectionCreateFlags,
+    now_ms: i64,
+) -> HttpConnectionContext needs { std.sys.Random } fails { bsignalr_server.ServerError } {
+    let cid = generate_connection_id()?
+    let token = if negotiate_version > 0u8 {
+        generate_connection_id()?
+    } else {
+        cid.clone()
+    }
+    let key = m.sip_key()
+    let close_on_auth = options.close_on_authentication_expiration || options.enable_authentication_refresh
+    let conn = HttpConnectionContext.with_buffer_sizes(
+        cid,
+        token,
+        endpoint_key,
+        negotiate_version,
+        now_ms,
+        options.application_max_buffer_size,
+        options.transport_max_buffer_size,
+        ConnectionContextFlags {
+            use_stateful_reconnect: flags.use_stateful_reconnect
+            close_on_auth_expiration: close_on_auth
+        },
+        options.transport_send_timeout_ms,
+        key,
+    )
+    if flags.has_negotiated_user || negotiated_user.is_some() {
+        conn.set_negotiated_user(negotiated_user)
+    }
+    m.add_connection(conn.share())
+    conn
+}
+
+priv fn add_connection_slot(mut st: HttpConnectionManagerState, token: str, mut slot: Option<HttpConnectionContext>) {
+    let .Some(connection) = std.mem.replace(mut slot, .None) else {
+        return
+    }
+    if st.index.get_cloned_str(token) is .Some(existing_idx) {
+        let old = std.mem.replace(mut st.slots[existing_idx], .Some(move connection))
+        if move old is .Some(c) { c.release() }
+        return
+    }
+    let idx: u64 = if !st.free_slots.is_empty() {
+        let pop_res = try st.free_slots.pop()
+        match pop_res {
+            .Ok(i) => i
+            .Err(_) => st.slots.len()
+        }
+    } else {
+        st.slots.len()
+    }
+    if idx == st.slots.len() {
+        st.slots.push(.Some(move connection))
+    } else {
+        let old = std.mem.replace(mut st.slots[idx], .Some(move connection))
+        if move old is .Some(c) { c.release() }
+    }
+    let _ = st.index.put(token.clone(), idx)
+}
+
+/// Registers an explicitly constructed `HttpConnectionContext`.
+pub fn HttpConnectionManager.add_connection(m: HttpConnectionManager, move connection: HttpConnectionContext) {
+    let token = connection.connection_token()
+    let pending: Option<HttpConnectionContext> = .Some(move connection)
+    std.sync.Shared.with_mutex<HttpConnectionManagerState, ()>(m.inner, |mut st: HttpConnectionManagerState| {
+        add_connection_slot(mut st, token, mut pending)
+    })
+    if move pending is .Some(unused) {
+        unused.release()
+    }
+}
+
+/// Records that `connection`'s transport has started (for metrics parity; counted at most once).
+pub fn HttpConnectionManager.record_transport_started(m: HttpConnectionManager, connection: HttpConnectionContext) {
+    let first = std.sync.Shared.with_mutex(connection.inner, |mut st: HttpConnectionState| -> bool {
+        if st.metrics_started {
+            false
+        } else {
+            st.metrics_started = true
+            true
+        }
+    })
+    if first {
+        std.sync.Shared.with_mutex(m.inner, |mut st: HttpConnectionManagerState| {
+            st.current_connections += 1u64
+            st.total_started += 1u64
+        })
+    }
+}
+
+/// Looks up a connection by its transport token (`?id=`).
+pub fn HttpConnectionManager.try_get_connection(
+    m: HttpConnectionManager,
+    token: str,
+) -> Option<HttpConnectionContext> {
+    std.sync.Shared.with_mutex(m.inner, |mut st: HttpConnectionManagerState| -> Option<HttpConnectionContext> {
+        let .Some(idx) = st.index.get_cloned_str(token) else {
+            return .None
+        }
+        let slot = std.mem.replace(mut st.slots[idx], .None)
+        match move slot {
+            .Some(c) => {
+                let dup = c.share()
+                let prev = std.mem.replace(mut st.slots[idx], .Some(move c))
+                if move prev is .Some(old) { old.release() }
+                .Some(move dup)
+            }
+            .None => .None
+        }
+    })
+}
+
+/// Looks up a connection by token, verifying it belongs to `endpoint_key`.
+pub fn HttpConnectionManager.try_get_connection_for_endpoint(
+    m: HttpConnectionManager,
+    token: str,
+    endpoint_key: str,
+) -> Option<HttpConnectionContext> {
+    let .Some(conn) = m.try_get_connection(token) else {
+        return .None
+    }
+    if conn.endpoint_key() == endpoint_key {
+        .Some(move conn)
+    } else {
+        conn.release()
+        .None
+    }
+}
+
+/// Removes a connection by its transport token and updates metrics if started.
+pub fn HttpConnectionManager.remove_connection(
+    m: HttpConnectionManager,
+    token: str,
+) -> Option<HttpConnectionContext> {
+    let removed: Option<HttpConnectionContext> = std.sync.Shared.with_mutex(m.inner, |mut st: HttpConnectionManagerState| -> Option<HttpConnectionContext> {
+        let .Some(idx) = st.index.remove(token) else {
+            return .None
+        }
+        st.free_slots.push(idx)
+        std.mem.replace(mut st.slots[idx], .None)
+    })
+    if removed is .Some(ref_conn) {
+        let count_stop = std.sync.Shared.with_mutex(ref_conn.inner, |mut st: HttpConnectionState| -> bool {
+            if st.metrics_started && !st.metrics_stopped {
+                st.metrics_stopped = true
+                true
+            } else {
+                false
+            }
+        })
+        if count_stop {
+            std.sync.Shared.with_mutex(m.inner, |mut st: HttpConnectionManagerState| {
+                if st.current_connections > 0u64 {
+                    st.current_connections -= 1u64
+                }
+                st.total_stopped += 1u64
+            })
+        }
+    }
+    move removed
+}
+
+/// Disposes and removes a connection idempotently.
+pub fn HttpConnectionManager.dispose_and_remove(
+    m: HttpConnectionManager,
+    connection: HttpConnectionContext,
+    close_gracefully: bool,
+) fails { bsignalr_server.ServerError } {
+    let tok = connection.connection_token()
+    let disp_res = try connection.dispose(close_gracefully)
+    if move m.remove_connection(tok) is .Some(c) {
+        c.release()
+    }
+    match disp_res {
+        .Ok(()) => ()
+        .Err(err) => fail err
+    }
+}
+
+priv fn snapshot_all_connections(m: HttpConnectionManager) -> Vec<HttpConnectionContext> {
+    std.sync.Shared.with_mutex(m.inner, |mut st: HttpConnectionManagerState| -> Vec<HttpConnectionContext> {
+        let out: Vec<HttpConnectionContext> = Vec.new_linear<HttpConnectionContext>()
+        for slot_ref in mut st.slots {
+            let slot = std.mem.replace(mut slot_ref, .None)
+            if move slot is .Some(c) {
+                let dup = c.share()
+                let prev = std.mem.replace(mut slot_ref, .Some(move c))
+                if move prev is .Some(old) { old.release() }
+                out.push(move dup)
+            }
+        }
+        out
+    })
+}
+
+/// Closes and disposes all managed connections.
+pub fn HttpConnectionManager.close_connections(m: HttpConnectionManager) {
+    let snap = snapshot_all_connections(m)
+    for conn in move snap {
+        if (try m.dispose_and_remove(conn, false)) is .Err(_) { () }
+        conn.release()
+    }
+}
+
+/// Runs a single heartbeat scan pass at `now_ms`, disposing timed-out inactive connections,
+/// canceling stalled sends, and requesting close on expired auth sessions.
+pub fn HttpConnectionManager.scan_at(m: HttpConnectionManager, now_ms: i64) {
+    let timeout_ms: i64 = m.options().disconnect_timeout_ms.to_i64()
+    let snap = snapshot_all_connections(m)
+    for conn in move snap {
+        let elapsed: i64 = now_ms - conn.last_seen_ms()
+        if conn.status() == .Inactive && elapsed > timeout_ms {
+            if (try m.dispose_and_remove(conn, true)) is .Err(_) { () }
+            conn.release()
+            continue
+        }
+        let _ = conn.try_cancel_send(now_ms)
+        if conn.is_authentication_expiration_enabled() {
+            if conn.authentication_expiration_ms() is .Some(exp_ms) {
+                if exp_ms < now_ms && !conn.is_close_requested() {
+                    conn.request_close()
+                }
+            }
+        }
+        conn.release()
+    }
+}
+
+/// Returns current connection metrics.
+pub fn HttpConnectionManager.metrics(m: HttpConnectionManager) -> ConnectionMetricsSnapshot {
+    std.sync.Shared.with_mutex(m.inner, |mut st: HttpConnectionManagerState| -> ConnectionMetricsSnapshot {
+        ConnectionMetricsSnapshot {
+            current_connections: st.current_connections
+            total_started: st.total_started
+            total_stopped: st.total_stopped
+        }
+    })
+}

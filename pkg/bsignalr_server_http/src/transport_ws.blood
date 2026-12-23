@@ -1,0 +1,139 @@
+/// Server-side WebSockets transport driver (`WebSocketsTransport`) wrapping `WsServer`
+/// and `http.Duplex`.
+namespace bsignalr_server_http
+
+/// WebSocket wire frame type selected from `TransferFormat`.
+@derive(Copy, Eq, Show)
+pub enum WebSocketMessageKind {
+    /// UTF-8 text WebSocket frame.
+    Text
+    /// Binary WebSocket frame.
+    Binary
+}
+
+/// Converts a `bsignalr_server.RawFrame` to an `http.WsMessage` according to `kind`.
+pub fn frame_to_ws_message(frame: bsignalr_server.RawFrame, kind: WebSocketMessageKind) -> http.WsMessage {
+    match kind {
+        .Text => match frame {
+            .Text { text } => .Text(text.clone())
+            .Binary { bytes } => match (try std.bytes.to_str(bytes.view_of())) {
+                .Ok(text) => .Text(text)
+                .Err(_) => .Binary(bsignalr_server.copy_bytes(bytes.view_of()))
+            }
+        }
+        .Binary => .Binary(frame.to_bytes())
+    }
+}
+
+/// Converts an `http.WsMessage` back into a `bsignalr_server.RawFrame`.
+pub fn ws_message_to_frame(msg: http.WsMessage) -> bsignalr_server.RawFrame {
+    match msg {
+        .Text(text) => .Text { text: text.clone() }
+        .Binary(bytes) => .Binary { bytes: bsignalr_server.copy_bytes(bytes.view_of()) }
+    }
+}
+
+/// Server-side WebSockets transport driver.
+@derive(Copy)
+pub struct WebSocketsTransport {
+    priv options: WebSocketOptions
+}
+
+/// Creates a new `WebSocketsTransport` with `options`.
+pub fn WebSocketsTransport.new(options: WebSocketOptions) -> WebSocketsTransport {
+    WebSocketsTransport { options }
+}
+
+/// Creates a new `WebSocketsTransport` with default options.
+pub fn WebSocketsTransport.default() -> WebSocketsTransport {
+    WebSocketsTransport { options: WebSocketOptions.new() }
+}
+
+/// Returns the configured WebSocket close timeout in milliseconds.
+pub fn WebSocketsTransport.close_timeout_ms(t: WebSocketsTransport) -> u64 {
+    t.options.close_timeout_ms
+}
+
+/// Resolves the WebSocket frame type for a negotiated `TransferFormat`.
+pub fn WebSocketsTransport.message_kind_for_format(format: bsignalr_protocol.TransferFormat) -> WebSocketMessageKind {
+    match format {
+        .Text => .Text
+        .Binary => .Binary
+    }
+}
+
+/// Invokes the configured `sub_protocol_selector`, if any.
+pub fn WebSocketsTransport.select_sub_protocol(t: WebSocketsTransport, offered: [str]) -> Option<str> {
+    match t.options.sub_protocol_selector {
+        .Some(selector) => {
+            let f = selector.select
+            match f(offered) {
+                .Some(s) => .Some(s.clone())
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Validates that `format` is supported by WebSockets (`Text` or `Binary`).
+pub fn WebSocketsTransport.validate_transfer_format(
+    _t: WebSocketsTransport,
+    format: bsignalr_protocol.TransferFormat,
+) {
+    let _ = format
+}
+
+/// Components used to build the SignalR `User-Agent` header.
+@derive(Eq, Show)
+pub struct UserAgentInfo {
+    /// Major protocol/library version.
+    pub major: u32
+    /// Minor protocol/library version.
+    pub minor: u32
+    /// Detailed version string (defaults to `"Unknown Version"` when empty).
+    pub detailed_version: str
+    /// Operating system description (defaults to `"Unknown OS"` when empty).
+    pub os: str
+    /// Runtime family name (e.g. `"Blood"` or `".NET"`).
+    pub runtime: str
+    /// Runtime version string (defaults to `"Unknown Runtime Version"` when empty).
+    pub runtime_version: str
+}
+
+/// Formats the SignalR client `User-Agent` header matching ASP.NET Core's
+/// `Constants.ConstructUserAgent`.
+pub fn WebSocketsTransport.construct_user_agent(info: UserAgentInfo) -> str {
+    let detailed = if info.detailed_version.is_empty() { "Unknown Version" } else { info.detailed_version }
+    let os_str = if info.os.is_empty() { "Unknown OS" } else { info.os }
+    let rt_ver = if info.runtime_version.is_empty() { "Unknown Runtime Version" } else { info.runtime_version }
+    "Microsoft SignalR/${info.major}.${info.minor} ($detailed; $os_str; ${info.runtime}; $rt_ver)"
+}
+
+/// Builds `WsServerConfig` from this transport's options.
+pub fn WebSocketsTransport.ws_config(t: WebSocketsTransport) -> WsServerConfig {
+    WsServerConfig {
+        max_frame_bytes: t.options.max_frame_bytes
+        max_message_bytes: t.options.max_message_bytes
+        auto_pong: true
+    }
+}
+
+/// Drives an upgraded `http.Duplex` WebSocket stream bidirectionally using `run_ws_duplex`.
+/// Returns `true` if the peer completed a graceful RFC 6455 Close handshake.
+pub fn WebSocketsTransport.run_duplex(
+    t: WebSocketsTransport,
+    move duplex: http.Duplex,
+    move outbound_rx: std.sync.Receiver<WsOutboundCmd>,
+    move cancel_rx: std.sync.Receiver<()>,
+    on_message: (http.WsMessage) -> bool from { on_message },
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    run_ws_duplex(
+        move duplex,
+        t.ws_config(),
+        t.options.close_timeout_ms,
+        move outbound_rx,
+        move cancel_rx,
+        on_message,
+    )
+}

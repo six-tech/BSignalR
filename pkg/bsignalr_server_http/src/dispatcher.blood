@@ -1,0 +1,1366 @@
+/// Core HTTP connection dispatcher (`HttpConnectionDispatcher`) routing negotiate, refresh,
+/// WebSockets, Server-Sent Events, Long Polling (`GET`/`POST`/`DELETE`), and stateful reconnect,
+/// plus `LiveHubHost` for driving real `bsignalr_server.ConnectionMachine` sessions per connection.
+namespace bsignalr_server_http
+
+priv const HEADER_VALUE_NO_CACHE: str = "no-cache"
+priv const HEADER_VALUE_NO_CACHE_NO_STORE: str = "no-cache, no-store"
+priv const HEADER_VALUE_EPOCH_DATE: str = "Thu, 01 Jan 1970 00:00:00 GMT"
+
+/// Runtime-independent HTTP request representation consumed by `HttpConnectionDispatcher`.
+pub struct DispatchRequest {
+    /// HTTP method (`"GET"`, `"POST"`, `"DELETE"`, etc.).
+    pub method: str = "GET"
+    /// Endpoint key / route path (e.g. `"/hub"`).
+    pub endpoint_key: str = "/hub"
+    /// Request path (e.g. `"/hub"`, `"/hub/negotiate"`, `"/hub/refresh"`).
+    pub path: str = "/hub"
+    /// Parsed query string parameters.
+    pub query: Map<str, str>
+    /// Case-insensitive HTTP headers.
+    pub headers: Map<str, str>
+    /// Optional request body bytes.
+    pub body: Vec<u8>
+    /// Whether this request is a WebSocket upgrade request.
+    pub is_websocket_request: bool = false
+    /// Authenticated or anonymous principal for this request.
+    pub user: Option<bsignalr_server.ClaimsPrincipal> = .None
+    /// Whether an authentication result feature is present on the HTTP request.
+    pub has_authenticate_result: bool = false
+}
+
+/// Creates a default empty `DispatchRequest`.
+pub fn DispatchRequest.new(method: str, endpoint_key: str, path: str) -> DispatchRequest {
+    DispatchRequest {
+        method: method.clone()
+        endpoint_key: endpoint_key.clone()
+        path: path.clone()
+        query: Map.new()
+        headers: Map.new()
+        body: []
+        is_websocket_request: false
+        user: .None
+        has_authenticate_result: false
+    }
+}
+
+/// Duplicates a `DispatchRequest`.
+pub fn DispatchRequest.duplicate(req: DispatchRequest) -> DispatchRequest {
+    DispatchRequest {
+        method: req.method.clone()
+        endpoint_key: req.endpoint_key.clone()
+        path: req.path.clone()
+        query: bsignalr_server.clone_str_map(req.query)
+        headers: bsignalr_server.clone_str_map(req.headers)
+        body: bsignalr_server.copy_bytes(req.body.view_of())
+        is_websocket_request: req.is_websocket_request
+        user: match req.user { .Some(u) => .Some(u.duplicate()), .None => .None }
+        has_authenticate_result: req.has_authenticate_result
+    }
+}
+
+/// Looks up a query parameter case-insensitively.
+pub fn DispatchRequest.query_param(req: DispatchRequest, name: str) -> Option<str> {
+    if req.query.get_view(name) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    let keys = req.query.keys_view()
+    for i in 0..keys.len() {
+        if bsignalr_server.eq_ignore_ascii_case(keys[i], name) {
+            if req.query.get_view(keys[i]) is .Some(v) {
+                return .Some(v.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+/// Looks up an HTTP header value case-insensitively.
+pub fn DispatchRequest.header(req: DispatchRequest, name: str) -> Option<str> {
+    if req.headers.get_view(name) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    let keys = req.headers.keys_view()
+    for i in 0..keys.len() {
+        if bsignalr_server.eq_ignore_ascii_case(keys[i], name) {
+            if req.headers.get_view(keys[i]) is .Some(v) {
+                return .Some(v.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+/// Collects all header values matching `name` case-insensitively.
+pub fn DispatchRequest.headers_named(req: DispatchRequest, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let keys = req.headers.keys_view()
+    for i in 0..keys.len() {
+        if bsignalr_server.eq_ignore_ascii_case(keys[i], name) {
+            if req.headers.get_view(keys[i]) is .Some(v) {
+                out.push(v.to_owned())
+            }
+        }
+    }
+    out
+}
+
+/// HTTP response produced by `HttpConnectionDispatcher`.
+@derive(Eq, Show)
+pub struct DispatchResponse {
+    /// HTTP status code (`200`, `202`, `204`, `400`, `403`, `404`, `405`, `409`, `500`).
+    pub status: u16
+    /// Response headers.
+    pub headers: Map<str, str>
+    /// Response body bytes.
+    pub body: Vec<u8>
+    /// Whether response buffering was disabled (required for SSE).
+    pub buffering_disabled: bool = false
+    /// Whether request timeout was disabled for this long-running connection.
+    pub request_timeout_disabled: bool = false
+}
+
+/// Creates a plain-text `DispatchResponse`.
+pub fn DispatchResponse.plain(status: u16, body: str) -> DispatchResponse {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("content-type", "text/plain")
+    let raw: [u8] = body
+    DispatchResponse {
+        status
+        headers
+        body: bsignalr_server.copy_bytes(raw)
+        buffering_disabled: false
+        request_timeout_disabled: false
+    }
+}
+
+/// Creates a JSON `DispatchResponse`.
+pub fn DispatchResponse.json(status: u16, move body: Vec<u8>) -> DispatchResponse {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("content-type", "application/json")
+    headers.insert("content-length", "${body.len()}")
+    DispatchResponse {
+        status
+        headers
+        body
+        buffering_disabled: false
+        request_timeout_disabled: false
+    }
+}
+
+/// Adds ASP.NET Core `no-cache, no-store` headers onto `resp`.
+pub fn DispatchResponse.add_no_cache_headers(mut resp: DispatchResponse) {
+    resp.headers.insert("cache-control", HEADER_VALUE_NO_CACHE_NO_STORE.clone())
+    resp.headers.insert("pragma", HEADER_VALUE_NO_CACHE.clone())
+    resp.headers.insert("expires", HEADER_VALUE_EPOCH_DATE.clone())
+}
+
+/// Looks up a response header case-insensitively.
+pub fn DispatchResponse.header(resp: DispatchResponse, name: str) -> Option<str> {
+    if resp.headers.get_view(name) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    let keys = resp.headers.keys_view()
+    for i in 0..keys.len() {
+        if bsignalr_server.eq_ignore_ascii_case(keys[i], name) {
+            if resp.headers.get_view(keys[i]) is .Some(v) {
+                return .Some(v.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+/// Result of preparing a transport connection prior to live streaming.
+pub linear enum PreparedConnection {
+    /// Connection validated and ready for transport execution.
+    Ready { connection: HttpConnectionContext }
+    /// Request rejected with an immediate HTTP response (`400`/`403`/`404`/`409`).
+    Rejected { response: DispatchResponse }
+}
+
+/// Releases a `PreparedConnection` if unused.
+pub fn PreparedConnection.release(move p: PreparedConnection) {
+    match move p {
+        .Ready { connection } => connection.release()
+        .Rejected { .. } => ()
+    }
+}
+
+priv struct LiveHubSession {
+    priv conn_id: str
+    priv machine: bsignalr_server.ConnectionMachine
+    priv hub_conn: bsignalr_server.HubConnectionContext
+    priv lifetime_connected: bool
+    priv hub_connected: bool
+    priv closed: bool
+}
+
+priv struct LiveHubState {
+    priv lifetime_manager: bsignalr_server.DefaultHubLifetimeManager
+    priv services: bsignalr_server.ServiceProvider
+    priv options: bsignalr_server.HubOptions
+    priv sip_key: std.crypto.SipKey
+    priv index: std.SecureMap<str, u64>
+    priv sessions: Vec<Option<LiveHubSession>>
+    priv free_slots: Vec<u64>
+    priv connected_ids: Vec<str>
+}
+
+priv fn clone_hub_descriptor(
+    d: bsignalr_server.HubDescriptor,
+    sip_key: std.crypto.SipKey,
+) -> bsignalr_server.HubDescriptor {
+    let b = bsignalr_server.HubBuilder.with_sip_key(d.hub_name.clone(), sip_key)
+    let methods = d.methods()
+    for i in 0..methods.len() {
+        if (try b.descriptor(methods[i].duplicate())) is .Err(_) { () }
+    }
+    for i in 0..d.authorization_metadata.len() {
+        b.with_authorization(d.authorization_metadata[i].duplicate())
+    }
+    b.build()
+}
+
+priv fn build_temp_dispatcher(
+    descriptor: bsignalr_server.HubDescriptor,
+    options: bsignalr_server.HubOptions,
+    services: bsignalr_server.ServiceProvider,
+    sip_key: std.crypto.SipKey,
+    move lm: bsignalr_server.DefaultHubLifetimeManager,
+) -> bsignalr_server.DefaultHubDispatcher {
+    let disp = bsignalr_server.DefaultHubDispatcher.with_sip_key(
+        clone_hub_descriptor(descriptor, sip_key),
+        options,
+        services,
+        sip_key,
+    )
+    disp.lifetime_manager = move lm
+    disp
+}
+
+/// Shareable live hub session coordinator driving `bsignalr_server.ConnectionMachine`
+/// and `bsignalr_server.DefaultHubDispatcher` incrementally across all connected clients.
+/// Keeps `HubDescriptor` (`fn` pointers) outside `Shared<Mutex<...>>` so all mutable hub
+/// state remains strictly `Portable` in Blood `0.0.19`.
+pub linear struct LiveHubHost {
+    priv descriptor: bsignalr_server.HubDescriptor
+    priv sip_key: std.crypto.SipKey
+    priv inner: std.sync.Shared<std.sync.Mutex<LiveHubState>>
+}
+
+/// Creates a `LiveHubHost` with an explicit `sip_key`.
+pub fn LiveHubHost.with_sip_key(
+    move descriptor: bsignalr_server.HubDescriptor,
+    options: bsignalr_server.HubOptions,
+    services: bsignalr_server.ServiceProvider,
+    sip_key: std.crypto.SipKey,
+) -> LiveHubHost {
+    let st = LiveHubState {
+        lifetime_manager: bsignalr_server.DefaultHubLifetimeManager.with_sip_key(sip_key)
+        services: services.duplicate()
+        options: options.duplicate()
+        sip_key
+        index: std.SecureMap.with_key<str, u64>(sip_key)
+        sessions: []
+        free_slots: []
+        connected_ids: []
+    }
+    LiveHubHost {
+        descriptor
+        sip_key
+        inner: std.sync.Shared.new_mutex<LiveHubState>(move st)
+    }
+}
+
+/// Creates a `LiveHubHost` seeded with `std.crypto.SipKey.random()`.
+pub fn LiveHubHost.new(
+    move descriptor: bsignalr_server.HubDescriptor,
+    options: bsignalr_server.HubOptions,
+    services: bsignalr_server.ServiceProvider,
+) -> LiveHubHost needs { std.sys.Random } fails { bsignalr_server.ServerError } {
+    let key = match (try std.crypto.SipKey.random()) {
+        .Ok(k) => k
+        .Err(err) => fail .Io { message: "SipKey.random failed: errno ${err.code}" }
+    }
+    LiveHubHost.with_sip_key(move descriptor, options, services, key)
+}
+
+/// Mints another reference to the same `LiveHubHost`.
+pub fn LiveHubHost.share(h: LiveHubHost) -> LiveHubHost {
+    LiveHubHost {
+        descriptor: clone_hub_descriptor(h.descriptor, h.sip_key)
+        sip_key: h.sip_key
+        inner: std.sync.Shared.share<std.sync.Mutex<LiveHubState>>(h.inner)
+    }
+}
+
+/// Releases one reference to `h`.
+pub fn LiveHubHost.release(move h: LiveHubHost) {
+    let LiveHubHost { inner, .. } = move h
+    std.sync.Shared.release_mutex<LiveHubState>(move inner)
+}
+
+priv fn drain_all_lm_outbound(
+    mut lm: bsignalr_server.DefaultHubLifetimeManager,
+    ids: [str],
+) -> Vec<(str, bsignalr_server.RawFrame)> {
+    let out: Vec<(str, bsignalr_server.RawFrame)> = []
+    for i in 0..ids.len() {
+        let cid = ids[i].clone()
+        let frames = lm.drain_outbound(cid)
+        for j in 0..frames.len() {
+            out.push((cid.clone(), frames[j].duplicate()))
+        }
+    }
+    out
+}
+
+priv fn remove_connected_id(mut st: LiveHubState, cid: str) {
+    let next: Vec<str> = []
+    for i in 0..st.connected_ids.len() {
+        if st.connected_ids[i] != cid {
+            next.push(st.connected_ids[i].clone())
+        }
+    }
+    st.connected_ids = move next
+}
+
+/// Registers a hub connection session (idempotent on stateful reconnect).
+pub fn LiveHubHost.ensure_connected(
+    h: LiveHubHost,
+    conn_id: str,
+    user: bsignalr_server.ClaimsPrincipal,
+    features: bsignalr_server.FeatureCollection,
+    now_ms: i64,
+) {
+    std.sync.Shared.with_mutex(h.inner, |mut st: LiveHubState| {
+        if st.index.get_cloned_str(conn_id) is .Some(_) {
+            return
+        }
+        let hub_conn = bsignalr_server.HubConnectionContext.with_sip_key(
+            conn_id,
+            st.options.to_connection_options(),
+            st.sip_key,
+        )
+        hub_conn.set_features(features)
+        hub_conn.set_user(user.duplicate())
+        let uid = provide { bsignalr_server.UserIdProvider.Default } {
+            bsignalr_server.UserIdProvider.get_user_id(user)
+        }
+        hub_conn.set_user_identifier(uid)
+        let machine = bsignalr_server.ConnectionMachine.with_sip_key(
+            bsignalr_server.ConnectionSnapshot.new(conn_id, now_ms),
+            st.options.duplicate(),
+            st.sip_key,
+        )
+        let sess = LiveHubSession {
+            conn_id: conn_id.clone()
+            machine
+            hub_conn
+            lifetime_connected: false
+            hub_connected: false
+            closed: false
+        }
+        let idx: u64 = if !st.free_slots.is_empty() {
+            match (try st.free_slots.pop()) {
+                .Ok(i) => i
+                .Err(_) => st.sessions.len()
+            }
+        } else {
+            st.sessions.len()
+        }
+        if idx == st.sessions.len() {
+            st.sessions.push(.Some(sess))
+        } else {
+            let _ = std.mem.replace(mut st.sessions[idx], .Some(sess))
+        }
+        let _ = st.index.put(conn_id.clone(), idx)
+        st.connected_ids.push(conn_id.clone())
+    })
+}
+
+/// Steps a single inbound frame through `conn_id`'s `ConnectionMachine` and `DefaultHubDispatcher`.
+/// Returns `(target_conn_id, outbound_frame)` pairs across all connections (supporting broadcasts).
+pub fn LiveHubHost.step_frame(
+    h: LiveHubHost,
+    conn_id: str,
+    frame: bsignalr_server.RawFrame,
+    now_ms: i64,
+) -> (Vec<(str, bsignalr_server.RawFrame)>, bool) {
+    let extracted = std.sync.Shared.with_mutex<LiveHubState, Option<(LiveHubSession, u64, bsignalr_server.DefaultHubLifetimeManager, bsignalr_server.ServiceProvider, bsignalr_server.HubOptions, Vec<str>)>>(h.inner, |mut st: LiveHubState| -> Option<(LiveHubSession, u64, bsignalr_server.DefaultHubLifetimeManager, bsignalr_server.ServiceProvider, bsignalr_server.HubOptions, Vec<str>)> {
+        let .Some(idx) = st.index.get_cloned_str(conn_id) else {
+            return .None
+        }
+        let .Some(sess) = std.mem.replace(mut st.sessions[idx], .None) else {
+            return .None
+        }
+        if sess.closed {
+            let _ = std.mem.replace(mut st.sessions[idx], .Some(sess))
+            return .None
+        }
+        let lm = std.mem.replace(mut st.lifetime_manager, bsignalr_server.DefaultHubLifetimeManager.with_sip_key(st.sip_key))
+        let ids = bsignalr_server.clone_str_vec(st.connected_ids.view_of())
+        .Some((sess, idx, move lm, st.services.duplicate(), st.options.duplicate(), ids))
+    })
+    let .Some((sess, idx, lm, services, options, ids)) = move extracted else {
+        return ([], true)
+    }
+
+    let disp = build_temp_dispatcher(h.descriptor, options.duplicate(), services, h.sip_key, move lm)
+    let out: Vec<(str, bsignalr_server.RawFrame)> = []
+    let was_handshaked = sess.machine.snapshot().handshake_completed()
+    let actions = sess.machine.step_frame(frame, now_ms)
+    let snap = sess.machine.snapshot()
+    let closed_now = false
+
+    if !was_handshaked && snap.handshake_completed() {
+        if snap.protocol is .Some(kind) {
+            sess.hub_conn.set_protocol(kind)
+        }
+    }
+
+    provide {
+        bsignalr_server.AuthorizationPolicyProvider.Default
+        bsignalr_server.HubAuthorizationService.Default
+    } {
+        for j in 0..actions.len() {
+            let is_persist_after_hs = actions[j] is .PersistSnapshot
+                && !sess.lifetime_connected
+                && snap.handshake_completed()
+            match actions[j] {
+                .SendFrame { frame: out_frame } => {
+                    out.push((conn_id.clone(), out_frame.duplicate()))
+                }
+                .CloseConnection { error, send_close_frame, .. } => {
+                    if send_close_frame is .Some(cf) {
+                        out.push((conn_id.clone(), cf.duplicate()))
+                    }
+                    let _ = error
+                    sess.closed = true
+                    closed_now = true
+                    break
+                }
+                _ => {
+                    if (try disp.dispatch_action(sess.hub_conn.duplicate(), actions[j])) is .Err(_) { () }
+                    let emitted = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+                    for k in 0..emitted.len() {
+                        let (ecid, ef) = emitted[k]
+                        out.push((ecid.clone(), ef.duplicate()))
+                    }
+                }
+            }
+            if is_persist_after_hs {
+                sess.lifetime_connected = true
+                let conn_res = try disp.on_connected(sess.hub_conn.duplicate())
+                sess.hub_connected = true
+                let emitted_conn = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+                for k in 0..emitted_conn.len() {
+                    let (ecid, ef) = emitted_conn[k]
+                    out.push((ecid.clone(), ef.duplicate()))
+                }
+                if conn_res is .Err(err) {
+                    let kind = sess.hub_conn.protocol ?? .Json
+                    let close_res = try bsignalr_server.encode_server_hub_message(kind, .Close {
+                        error: .Some(err.wire_message(options.detailed_errors_enabled()))
+                        allow_reconnect: false
+                    })
+                    if close_res is .Ok(cbytes) {
+                        let tf = bsignalr_protocol.transfer_format_of(kind)
+                        if (try bsignalr_server.bytes_to_raw_frame(cbytes.view_of(), tf)) is .Ok(rf) {
+                            out.push((conn_id.clone(), rf))
+                        }
+                    }
+                    sess.hub_conn.abort()
+                    sess.closed = true
+                    closed_now = true
+                    break
+                }
+            }
+        }
+    }
+
+    if closed_now && sess.hub_connected {
+        if (try disp.on_disconnected(sess.hub_conn.duplicate(), .None)) is .Err(_) { () }
+        let emitted_disc = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+        for k in 0..emitted_disc.len() {
+            let (ecid, ef) = emitted_disc[k]
+            out.push((ecid.clone(), ef.duplicate()))
+        }
+        sess.hub_connected = false
+    }
+
+    let slot_sess: Option<LiveHubSession> = .Some(sess)
+    let slot_lm: Option<bsignalr_server.DefaultHubLifetimeManager> = .Some(disp.lifetime_manager)
+    std.sync.Shared.with_mutex<LiveHubState, ()>(h.inner, |mut st: LiveHubState| {
+        if move std.mem.replace(mut slot_lm, .None) is .Some(lm_back) {
+            st.lifetime_manager = move lm_back
+        }
+        if move std.mem.replace(mut slot_sess, .None) is .Some(s_back) {
+            let _ = std.mem.replace(mut st.sessions[idx], .Some(s_back))
+        }
+        if closed_now {
+            let _ = st.index.remove(conn_id)
+            st.free_slots.push(idx)
+            remove_connected_id(mut st, conn_id)
+        }
+    })
+    (out, closed_now)
+}
+
+/// Closes a hub session cleanly and emits any disconnect/broadcast frames.
+pub fn LiveHubHost.disconnect(
+    h: LiveHubHost,
+    conn_id: str,
+    now_ms: i64,
+) -> Vec<(str, bsignalr_server.RawFrame)> {
+    let extracted = std.sync.Shared.with_mutex(h.inner, |mut st: LiveHubState| -> Option<(LiveHubSession, u64, bsignalr_server.DefaultHubLifetimeManager, bsignalr_server.ServiceProvider, bsignalr_server.HubOptions, Vec<str>)> {
+        let .Some(idx) = st.index.remove(conn_id) else {
+            return .None
+        }
+        let .Some(sess) = std.mem.replace(mut st.sessions[idx], .None) else {
+            st.free_slots.push(idx)
+            remove_connected_id(mut st, conn_id)
+            return .None
+        }
+        let ids = bsignalr_server.clone_str_vec(st.connected_ids.view_of())
+        let lm = std.mem.replace(mut st.lifetime_manager, bsignalr_server.DefaultHubLifetimeManager.with_sip_key(st.sip_key))
+        .Some((sess, idx, move lm, st.services.duplicate(), st.options.duplicate(), ids))
+    })
+    let .Some((sess, idx, lm, services, options, ids)) = move extracted else {
+        return []
+    }
+
+    let out: Vec<(str, bsignalr_server.RawFrame)> = []
+    if !sess.closed {
+        let eof_actions = sess.machine.step_disconnect(now_ms)
+        for i in 0..eof_actions.len() {
+            if eof_actions[i] is .CloseConnection { send_close_frame, .. } {
+                if send_close_frame is .Some(cf) {
+                    out.push((conn_id.clone(), cf.duplicate()))
+                }
+            }
+        }
+    }
+    let disp = build_temp_dispatcher(h.descriptor, options, services, h.sip_key, move lm)
+    if sess.hub_connected {
+        if (try disp.on_disconnected(sess.hub_conn.duplicate(), .None)) is .Err(_) { () }
+        let emitted = drain_all_lm_outbound(mut disp.lifetime_manager, ids.view_of())
+        for k in 0..emitted.len() {
+            let (ecid, ef) = emitted[k]
+            out.push((ecid.clone(), ef.duplicate()))
+        }
+    } else if sess.lifetime_connected {
+        disp.lifetime_manager.on_disconnected(conn_id)
+    }
+
+    let slot_lm: Option<bsignalr_server.DefaultHubLifetimeManager> = .Some(disp.lifetime_manager)
+    std.sync.Shared.with_mutex<LiveHubState, ()>(h.inner, |mut st: LiveHubState| {
+        if move std.mem.replace(mut slot_lm, .None) is .Some(lm_back) {
+            st.lifetime_manager = move lm_back
+        }
+        st.free_slots.push(idx)
+        remove_connected_id(mut st, conn_id)
+    })
+    out
+}
+
+/// Advances keepalive/timeout timers across all active hub sessions.
+pub fn LiveHubHost.tick(h: LiveHubHost, now_ms: i64) -> Vec<(str, bsignalr_server.RawFrame)> {
+    std.sync.Shared.with_mutex(h.inner, |mut st: LiveHubState| -> Vec<(str, bsignalr_server.RawFrame)> {
+        let out: Vec<(str, bsignalr_server.RawFrame)> = []
+        let ids: Vec<str> = bsignalr_server.clone_str_vec(st.connected_ids.view_of())
+        for i in 0..ids.len() {
+            let cid = ids[i]
+            let .Some(idx) = st.index.get_cloned_str(cid) else { continue }
+            let .Some(sess) = std.mem.replace(mut st.sessions[idx], .None) else { continue }
+            if !sess.closed {
+                let actions = sess.machine.step_tick(now_ms)
+                for j in 0..actions.len() {
+                    match actions[j] {
+                        .SendFrame { frame } => out.push((cid.clone(), frame.duplicate()))
+                        .CloseConnection { send_close_frame, .. } => {
+                            if send_close_frame is .Some(cf) {
+                                out.push((cid.clone(), cf.duplicate()))
+                            }
+                            sess.closed = true
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            let _ = std.mem.replace(mut st.sessions[idx], .Some(sess))
+        }
+        out
+    })
+}
+
+/// Refreshes the principal bound to a connected hub session.
+pub fn LiveHubHost.refresh_user(
+    h: LiveHubHost,
+    conn_id: str,
+    new_user: bsignalr_server.ClaimsPrincipal,
+    generation: u64,
+) -> bool {
+    let extracted = std.sync.Shared.with_mutex(h.inner, |mut st: LiveHubState| -> Option<(LiveHubSession, u64, bsignalr_server.DefaultHubLifetimeManager, bsignalr_server.ServiceProvider, bsignalr_server.HubOptions)> {
+        let .Some(idx) = st.index.get_cloned_str(conn_id) else {
+            return .None
+        }
+        let .Some(sess) = std.mem.replace(mut st.sessions[idx], .None) else {
+            return .None
+        }
+        let lm = std.mem.replace(mut st.lifetime_manager, bsignalr_server.DefaultHubLifetimeManager.with_sip_key(st.sip_key))
+        .Some((sess, idx, move lm, st.services.duplicate(), st.options.duplicate()))
+    })
+    let .Some((sess, idx, lm, services, options)) = move extracted else {
+        return false
+    }
+    let updated = sess.hub_conn.try_update_user_with_generation(new_user, generation)
+    let disp = build_temp_dispatcher(h.descriptor, options, services, h.sip_key, move lm)
+    if updated {
+        if (try disp.on_authentication_refreshed(sess.hub_conn.duplicate())) is .Err(_) { () }
+    }
+    let slot_sess: Option<LiveHubSession> = .Some(sess)
+    let slot_lm: Option<bsignalr_server.DefaultHubLifetimeManager> = .Some(disp.lifetime_manager)
+    std.sync.Shared.with_mutex<LiveHubState, ()>(h.inner, |mut st: LiveHubState| {
+        if move std.mem.replace(mut slot_lm, .None) is .Some(lm_back) {
+            st.lifetime_manager = move lm_back
+        }
+        if move std.mem.replace(mut slot_sess, .None) is .Some(s_back) {
+            let _ = std.mem.replace(mut st.sessions[idx], .Some(s_back))
+        }
+    })
+    updated
+}
+
+/// Custom frame handler wrapper for raw `ConnectionHandler` / echo servers.
+@derive(Copy)
+pub struct CustomFrameHandlerFn {
+    pub handle: fn(bsignalr_server.RawFrame) -> Vec<bsignalr_server.RawFrame>
+}
+
+/// Frame handler bound to a live server or dispatcher execution.
+pub linear enum LiveFrameHandler {
+    /// Built-in echo handler (`"echo:<text>"` / `"bin:<bytes>"`).
+    Echo
+    /// Custom stateless frame handler callback.
+    Custom { handler: CustomFrameHandlerFn }
+    /// Live SignalR Hub session host driven by `bsignalr_server.ConnectionMachine`.
+    Hub { host: LiveHubHost }
+}
+
+/// Mints another owned handle to `h`.
+pub fn LiveFrameHandler.share(h: LiveFrameHandler) -> LiveFrameHandler {
+    match h {
+        .Echo => .Echo
+        .Custom { handler } => .Custom { handler: CustomFrameHandlerFn { handle: handler.handle } }
+        .Hub { host } => .Hub { host: host.share() }
+    }
+}
+
+/// Releases any `LiveHubHost` reference held by `h`.
+pub fn LiveFrameHandler.release(move h: LiveFrameHandler) {
+    match move h {
+        .Echo => ()
+        .Custom { .. } => ()
+        .Hub { host } => host.release()
+    }
+}
+
+/// Processes one inbound frame against `handler` and routes emitted frames to target connections.
+pub fn dispatch_live_frame(
+    handler: LiveFrameHandler,
+    manager: HttpConnectionManager,
+    connection: HttpConnectionContext,
+    frame: bsignalr_server.RawFrame,
+    now_ms: i64,
+) -> bool {
+    let cid = connection.connection_id()
+    match handler {
+        .Echo => {
+            let reply: bsignalr_server.RawFrame = match frame {
+                .Text { text } => .Text { text: "echo:$text" }
+                .Binary { bytes } => {
+                    let out: Vec<u8> = Vec.with_capacity(4u64 + bytes.len())
+                    let prefix: [u8] = "bin:"
+                    out.push_bytes(prefix)
+                    out.push_bytes(bytes.view_of())
+                    .Binary { bytes: out }
+                }
+            }
+            if (try connection.send_outbound_frame(reply)) is .Err(_) { () }
+            false
+        }
+        .Custom { handler: f } => {
+            let cb = f.handle
+            let replies = cb(frame)
+            for i in 0..replies.len() {
+                if (try connection.send_outbound_frame(replies[i].duplicate())) is .Err(_) { () }
+            }
+            false
+        }
+        .Hub { host } => {
+            let (emitted, closed_now) = host.step_frame(cid, frame, now_ms)
+            for i in 0..emitted.len() {
+                let (target_cid, out_frame) = emitted[i]
+                if target_cid == cid {
+                    if (try connection.send_outbound_frame(out_frame)) is .Err(_) { () }
+                } else {
+                    // Deliver broadcasts to other connections matching `connection_id`.
+                    let all_conns = snapshot_all_connections(manager)
+                    for c in move all_conns {
+                        if c.connection_id() == target_cid {
+                            if (try c.send_outbound_frame(out_frame.duplicate())) is .Err(_) { () }
+                        }
+                        c.release()
+                    }
+                }
+            }
+            closed_now
+        }
+    }
+}
+
+/// Ensures the application handler session exists for `connection`.
+pub fn ensure_live_app_started(
+    handler: LiveFrameHandler,
+    connection: HttpConnectionContext,
+    now_ms: i64,
+) {
+    if !connection.mark_application_started() {
+        return
+    }
+    if handler is .Hub { host } {
+        let user = match connection.user() {
+            .Some(u) => u
+            .None => bsignalr_server.ClaimsPrincipal.anonymous()
+        }
+        host.ensure_connected(connection.connection_id(), user, connection.features(), now_ms)
+    }
+}
+
+/// Routes SignalR HTTP transport requests to the appropriate transport and handler
+/// (ASP.NET Core `HttpConnectionDispatcher`).
+pub linear struct HttpConnectionDispatcher {
+    priv manager: HttpConnectionManager
+}
+
+/// Creates a new `HttpConnectionDispatcher` backed by `manager`.
+pub fn HttpConnectionDispatcher.new(move manager: HttpConnectionManager) -> HttpConnectionDispatcher {
+    HttpConnectionDispatcher { manager }
+}
+
+/// Mints a shared reference to the underlying `HttpConnectionManager`.
+pub fn HttpConnectionDispatcher.manager(d: HttpConnectionDispatcher) -> HttpConnectionManager {
+    d.manager.share()
+}
+
+/// Mints another reference to this dispatcher.
+pub fn HttpConnectionDispatcher.share(d: HttpConnectionDispatcher) -> HttpConnectionDispatcher {
+    HttpConnectionDispatcher { manager: d.manager.share() }
+}
+
+/// Releases the dispatcher's manager reference.
+pub fn HttpConnectionDispatcher.release(move d: HttpConnectionDispatcher) {
+    let HttpConnectionDispatcher { manager } = move d
+    manager.release()
+}
+
+/// Dispatches a `/negotiate` request.
+pub fn HttpConnectionDispatcher.execute_negotiate(
+    d: HttpConnectionDispatcher,
+    request: DispatchRequest,
+    options: HttpConnectionDispatcherOptions,
+    now_ms: i64,
+) -> DispatchResponse needs { std.sys.Random } fails { bsignalr_server.ServerError } {
+    if !bsignalr_server.eq_ignore_ascii_case(request.method, "POST") {
+        return DispatchResponse.plain(405u16, "")
+    }
+    let negotiate_version = request.query_param("negotiateVersion")
+    let use_stateful = match request.query_param("useStatefulReconnect") {
+        .Some(v) => bsignalr_server.eq_ignore_ascii_case(v, "true")
+        .None => false
+    }
+    let has_auth = request.has_authenticate_result || match request.user {
+        .Some(u) => u.expires_utc_ms.is_some()
+        .None => false
+    }
+    let mgr_ref = d.manager.share()
+    defer mgr_ref.release()
+    let (_, body) = handle_negotiate_with_auth_result(
+        mut mgr_ref,
+        request.endpoint_key,
+        options,
+        negotiate_version,
+        request.user,
+        NegotiateRequestFlags {
+            use_stateful_reconnect: use_stateful
+            authenticate_result_present: has_auth
+        },
+        now_ms,
+    )?
+    DispatchResponse.json(200u16, move body)
+}
+
+/// Dispatches a `/refresh` request.
+pub fn HttpConnectionDispatcher.execute_refresh(
+    d: HttpConnectionDispatcher,
+    request: DispatchRequest,
+    options: HttpConnectionDispatcherOptions,
+    now_ms: i64,
+) -> RefreshHttpResponse fails { bsignalr_server.ServerError } {
+    let header_token = request.header(HEADER_CONNECTION_TOKEN)
+    let query_token = request.query_param("id")
+    handle_refresh(
+        d.manager,
+        request.endpoint_key,
+        options,
+        request.method,
+        header_token,
+        query_token,
+        request.user,
+        request.has_authenticate_result,
+        now_ms,
+    )?
+}
+
+/// Validates and prepares a connection for live transport execution.
+pub fn HttpConnectionDispatcher.prepare_transport_connection(
+    d: HttpConnectionDispatcher,
+    request: DispatchRequest,
+    transport: bsignalr_protocol.TransportKind,
+    options: HttpConnectionDispatcherOptions,
+    now_ms: i64,
+) -> PreparedConnection needs { std.sys.Random } fails { bsignalr_server.ServerError } {
+    let conn_opt: Result<HttpConnectionContext, DispatchResponse> = match transport {
+        .WebSockets => get_or_create_websocket_connection(d.manager, request, options, now_ms)?
+        .ServerSentEvents => get_existing_connection(d.manager, request, false)
+        .LongPolling => get_existing_connection(d.manager, request, true)
+    }
+    let connection = match move conn_opt {
+        .Ok(c) => move c
+        .Err(resp) => return .Rejected { response: resp }
+    }
+    let ensured = match (try ensure_connection_state(d.manager, connection, request, transport, options, now_ms)) {
+        .Ok(v) => v
+        .Err(err) => {
+            connection.release()
+            fail err
+        }
+    }
+    match ensured {
+        .Some(rejection) => {
+            connection.release()
+            .Rejected { response: rejection }
+        }
+        .None => .Ready { connection: move connection }
+    }
+}
+
+/// Processes a `POST` client-to-server send request for SSE / Long Polling connections.
+pub fn HttpConnectionDispatcher.process_send(
+    d: HttpConnectionDispatcher,
+    request: DispatchRequest,
+    handler: LiveFrameHandler,
+    now_ms: i64,
+) -> DispatchResponse {
+    let connection = match get_existing_connection(d.manager, request, false) {
+        .Ok(c) => move c
+        .Err(resp) => return resp
+    }
+    defer connection.release()
+
+    let .Some(transport) = connection.transport_type() else {
+        return DispatchResponse.plain(400u16, "")
+    }
+    if transport == .WebSockets {
+        return DispatchResponse.plain(405u16, "POST requests are not allowed for WebSocket connections.")
+    }
+    if !connection.is_user_associated_with_connection(request.user) {
+        return DispatchResponse.plain(403u16, "The user associated with this connection changed.")
+    }
+    if connection.status() == .Disposed {
+        return DispatchResponse.plain(404u16, "")
+    }
+
+    let frame: bsignalr_server.RawFrame = match connection.transfer_format() {
+        .Text => match (try std.bytes.to_str(request.body.view_of())) {
+            .Ok(text) => .Text { text }
+            .Err(_) => .Binary { bytes: bsignalr_server.copy_bytes(request.body.view_of()) }
+        }
+        .Binary => .Binary { bytes: bsignalr_server.copy_bytes(request.body.view_of()) }
+    }
+
+    let write_res = try connection.write_inbound(frame.duplicate())
+    if write_res is .Err(err) {
+        return match err {
+            .ConnectionNotFound { .. } => DispatchResponse.plain(404u16, "")
+            .Io { .. } => DispatchResponse.plain(400u16, "")
+            _ => DispatchResponse.plain(500u16, bsignalr_server.server_error_message(err))
+        }
+    }
+
+    // Drive the live frame handler immediately so outbound responses wake active SSE/LP polls.
+    ensure_live_app_started(handler, connection, now_ms)
+    let pending_in = connection.drain_inbound()
+    for i in 0..pending_in.len() {
+        let closed = dispatch_live_frame(handler, d.manager, connection, pending_in[i].duplicate(), now_ms)
+        if closed {
+            if (try d.manager.dispose_and_remove(connection, true)) is .Err(_) { () }
+            break
+        }
+    }
+    DispatchResponse.plain(200u16, "")
+}
+
+/// Processes a `DELETE` request terminating a Long Polling connection (`202 Accepted`).
+pub fn HttpConnectionDispatcher.process_delete(
+    d: HttpConnectionDispatcher,
+    request: DispatchRequest,
+) -> DispatchResponse {
+    let connection = match get_existing_connection(d.manager, request, false) {
+        .Ok(c) => move c
+        .Err(resp) => return resp
+    }
+    defer connection.release()
+
+    if connection.transport_type() != .Some(.LongPolling) {
+        return DispatchResponse.plain(400u16, "Cannot terminate this connection using the DELETE endpoint.")
+    }
+    if !connection.is_user_associated_with_connection(request.user) {
+        return DispatchResponse.plain(403u16, "The user associated with this connection changed.")
+    }
+    if (try d.manager.dispose_and_remove(connection, false)) is .Err(_) { () }
+    DispatchResponse.plain(202u16, "")
+}
+
+/// Dispatches a full transport request (`GET`/`CONNECT`, `POST`, `DELETE`) in-process.
+/// Convenience wrapper dispatching a single request against the built-in echo handler.
+pub fn HttpConnectionDispatcher.execute_echo(
+    d: HttpConnectionDispatcher,
+    request: DispatchRequest,
+    options: HttpConnectionDispatcherOptions,
+    now_ms: i64,
+) -> DispatchResponse needs { std.sys.Random } fails { bsignalr_server.ServerError } {
+    let h: LiveFrameHandler = .Echo
+    defer h.release()
+    d.execute(request, options, h, now_ms)?
+}
+
+pub fn HttpConnectionDispatcher.execute(
+    d: HttpConnectionDispatcher,
+    request: DispatchRequest,
+    options: HttpConnectionDispatcherOptions,
+    handler: LiveFrameHandler,
+    now_ms: i64,
+) -> DispatchResponse needs { std.sys.Random } fails { bsignalr_server.ServerError } {
+    if bsignalr_server.eq_ignore_ascii_case(request.method, "POST") {
+        return d.process_send(request, handler, now_ms)
+    }
+    if bsignalr_server.eq_ignore_ascii_case(request.method, "DELETE") {
+        return d.process_delete(request)
+    }
+    if !bsignalr_server.eq_ignore_ascii_case(request.method, "GET")
+        && !bsignalr_server.eq_ignore_ascii_case(request.method, "CONNECT")
+    {
+        return DispatchResponse.plain(405u16, "")
+    }
+
+    let accepts = request.headers_named("accept")
+    let transport: bsignalr_protocol.TransportKind = if is_sse_request(accepts.view_of()) {
+        .ServerSentEvents
+    } else if request.is_websocket_request || bsignalr_server.eq_ignore_ascii_case(request.method, "CONNECT") {
+        .WebSockets
+    } else {
+        .LongPolling
+    }
+
+    let prepared = d.prepare_transport_connection(request, transport, options, now_ms)?
+    let connection = match move prepared {
+        .Ready { connection: c } => move c
+        .Rejected { response } => return response
+    }
+    defer connection.release()
+
+    match transport {
+        .ServerSentEvents => execute_sse_in_process(d.manager, connection, handler, now_ms)
+        .LongPolling => execute_lp_in_process(d.manager, connection, handler, now_ms)
+        .WebSockets => execute_ws_in_process(d.manager, connection, request, handler, now_ms)
+    }
+}
+
+priv fn get_existing_connection(
+    manager: HttpConnectionManager,
+    request: DispatchRequest,
+    add_no_cache: bool,
+) -> Result<HttpConnectionContext, DispatchResponse> {
+    let token: str = match request.query_param("id") {
+        .Some(t) if !t.is_empty() => t
+        _ => {
+            let resp = DispatchResponse.plain(400u16, "Connection ID required")
+            if add_no_cache { resp.add_no_cache_headers() }
+            return .Err(resp)
+        }
+    }
+    let .Some(conn) = manager.try_get_connection_for_endpoint(token, request.endpoint_key) else {
+        let resp = DispatchResponse.plain(404u16, "No Connection with that ID")
+        if add_no_cache { resp.add_no_cache_headers() }
+        return .Err(resp)
+    }
+    if conn.status() == .Disposed {
+        conn.release()
+        let resp = DispatchResponse.plain(404u16, "No Connection with that ID")
+        if add_no_cache { resp.add_no_cache_headers() }
+        return .Err(resp)
+    }
+    .Ok(move conn)
+}
+
+priv fn get_or_create_websocket_connection(
+    manager: HttpConnectionManager,
+    request: DispatchRequest,
+    options: HttpConnectionDispatcherOptions,
+    now_ms: i64,
+) -> Result<HttpConnectionContext, DispatchResponse> needs { std.sys.Random } fails { bsignalr_server.ServerError } {
+    let token_opt = request.query_param("id")
+    match token_opt {
+        .Some(tok) if !tok.is_empty() => {
+            let .Some(conn) = manager.try_get_connection_for_endpoint(tok, request.endpoint_key) else {
+                return .Err(DispatchResponse.plain(404u16, "No Connection with that ID"))
+            }
+            if conn.status() == .Disposed {
+                conn.release()
+                return .Err(DispatchResponse.plain(404u16, "No Connection with that ID"))
+            }
+            .Ok(move conn)
+        }
+        _ => .Ok(manager.create_connection_with_options_at(
+            0u8,
+            request.endpoint_key,
+            options,
+            .None,
+            ConnectionCreateFlags {
+                use_stateful_reconnect: false
+                has_negotiated_user: false
+            },
+            now_ms,
+        )?)
+    }
+}
+
+priv fn ensure_connection_state(
+    manager: HttpConnectionManager,
+    connection: HttpConnectionContext,
+    request: DispatchRequest,
+    transport: bsignalr_protocol.TransportKind,
+    options: HttpConnectionDispatcherOptions,
+    now_ms: i64,
+) -> Option<DispatchResponse> fails { bsignalr_server.ServerError } {
+    let is_lp = transport == .LongPolling
+    let supported = options.transports.contains(transport)
+        && (transport != .WebSockets || options.websockets_supported)
+    if !supported {
+        let tname = bsignalr_protocol.transport_name(transport)
+        let resp = DispatchResponse.plain(404u16, "$tname transport not supported by this end point type")
+        if is_lp { resp.add_no_cache_headers() }
+        return .Some(resp)
+    }
+
+    if connection.has_negotiated_user()
+        && (connection.user().is_none() || connection.transport_type().is_none())
+        && !connection.is_user_associated_with_connection(request.user)
+    {
+        let resp = DispatchResponse.plain(403u16, "The user associated with this connection changed.")
+        if is_lp { resp.add_no_cache_headers() }
+        return .Some(resp)
+    }
+
+    match connection.try_set_transport(transport) {
+        .Success => manager.record_transport_started(connection)
+        .AlreadyActive => {
+            let resp = DispatchResponse.plain(409u16, "")
+            if is_lp { resp.add_no_cache_headers() }
+            return .Some(resp)
+        }
+        .CannotChange => {
+            let resp = DispatchResponse.plain(400u16, "Cannot change transports mid-connection")
+            if is_lp { resp.add_no_cache_headers() }
+            return .Some(resp)
+        }
+    }
+
+    let is_stateful_reconnect = transport == .WebSockets
+        && connection.is_stateful_reconnect_enabled()
+        && connection.is_application_started()
+    let user_refresh_handled = false
+
+    if connection.user() is .Some(current_user) {
+        if connection.client_reconnect_expected() {
+            let incoming = match request.user {
+                .Some(u) => u.duplicate()
+                .None => bsignalr_server.ClaimsPrincipal.anonymous()
+            }
+            let can_refresh = options.enable_authentication_refresh
+                && (transport == .LongPolling || is_stateful_reconnect)
+                && !incoming.is_windows()
+                && !current_user.is_windows()
+            if !can_refresh {
+                if !connection.is_user_associated_with_connection(.Some(incoming)) {
+                    let resp = DispatchResponse.plain(403u16, "The user associated with this connection changed.")
+                    if is_lp { resp.add_no_cache_headers() }
+                    return .Some(resp)
+                }
+            } else {
+                let new_exp = if request.has_authenticate_result {
+                    apply_maximum_authentication_expiration(incoming.expires_utc_ms, options, now_ms)
+                } else {
+                    connection.authentication_expiration_ms()
+                }
+                let cur_exp = connection.authentication_expiration_ms()
+                let principal_changed = !claims_principal_content_equals(current_user, incoming) || new_exp != cur_exp
+                let stale = is_expiration_stale(new_exp, cur_exp)
+                user_refresh_handled = true
+                let user_refresh_applied = false
+
+                if principal_changed && !stale {
+                    if transport == .LongPolling
+                        && !options.use_legacy_long_polling_authentication_refresh
+                        && !connection.is_user_associated_with_connection(.Some(incoming.duplicate()))
+                    {
+                        let raw: [u8] = "{\"error\":\"authentication_refresh_required\"}"
+                        let resp = DispatchResponse.json(409u16, bsignalr_server.copy_bytes(raw))
+                        resp.add_no_cache_headers()
+                        return .Some(resp)
+                    }
+                    let update_res = connection.update_user_with_policy(
+                        incoming.duplicate(),
+                        new_exp,
+                        options.on_authentication_refresh,
+                    )?
+                    match update_res {
+                        .Rejected => {
+                            let resp = DispatchResponse.plain(403u16, "The user associated with this connection changed.")
+                            if is_lp { resp.add_no_cache_headers() }
+                            return .Some(resp)
+                        }
+                        .AdditionalPolicyRejected => {
+                            let raw: [u8] = "{\"error\":\"permission_change_rejected\"}"
+                            let resp = DispatchResponse.json(403u16, bsignalr_server.copy_bytes(raw))
+                            if is_lp { resp.add_no_cache_headers() }
+                            if (try manager.dispose_and_remove(connection, false)) is .Err(_) { () }
+                            return .Some(resp)
+                        }
+                        .Updated => user_refresh_applied = true
+                        .Stale => ()
+                    }
+                }
+                if !user_refresh_applied && !connection.is_user_associated_with_connection(.Some(incoming)) {
+                    let resp = DispatchResponse.plain(403u16, "The user associated with this connection changed.")
+                    if is_lp { resp.add_no_cache_headers() }
+                    return .Some(resp)
+                }
+            }
+        }
+    }
+
+    connection.set_activity_tag("http.long_running", "true")
+    let http_feat = bsignalr_server.HttpContextFeature {
+        path: request.path.clone()
+        query: bsignalr_server.clone_str_map(request.query)
+        headers: bsignalr_server.clone_str_map(request.headers)
+        remote_addr: .None
+        scheme: .Some("http")
+    }
+    if transport == .LongPolling {
+        connection.set_inherent_keep_alive(true)
+        if connection.http_context_feature().is_none() {
+            connection.set_http_context_feature(http_feat)
+        }
+    } else {
+        connection.set_http_context_feature(http_feat)
+    }
+
+    if transport == .ServerSentEvents {
+        connection.set_supported_formats([.Text])
+        connection.set_transfer_format(.Text)
+    }
+
+    if !user_refresh_handled {
+        connection.set_user_and_release_negotiated_user(request.user)
+        if request.has_authenticate_result {
+            let effective_exp: Option<i64> = match request.user {
+                .Some(u) => if u.is_windows() {
+                    .None
+                } else {
+                    apply_maximum_authentication_expiration(u.expires_utc_ms, options, now_ms)
+                }
+                .None => .None
+            }
+            connection.set_authentication_expiration_ms(effective_exp)
+        }
+    }
+
+    .None
+}
+
+priv fn execute_sse_in_process(
+    manager: HttpConnectionManager,
+    connection: HttpConnectionContext,
+    handler: LiveFrameHandler,
+    now_ms: i64,
+) -> DispatchResponse {
+    match connection.try_activate() {
+        .Ok(()) => ()
+        .Err(.Active) => return DispatchResponse.plain(409u16, "")
+        .Err(.Disposed) => return DispatchResponse.plain(404u16, "")
+        .Err(.Inactive) => ()
+    }
+    ensure_live_app_started(handler, connection, now_ms)
+    let pending_in = connection.drain_inbound()
+    for i in 0..pending_in.len() {
+        let _ = dispatch_live_frame(handler, manager, connection, pending_in[i].duplicate(), now_ms)
+    }
+    let messages: Vec<Vec<u8>> = []
+    if connection.drain_outbound() is .Some(frames) {
+        for i in 0..frames.len() {
+            messages.push(frames[i].to_bytes())
+        }
+    }
+    let body = ServerSentEventsTransport.new().encode_stream(messages.view_of())
+    if (try manager.dispose_and_remove(connection, true)) is .Err(_) { () }
+    let headers: Map<str, str> = Map.new()
+    headers.insert("content-type", SSE_CONTENT_TYPE.clone())
+    headers.insert("cache-control", "no-cache,no-store")
+    headers.insert("pragma", HEADER_VALUE_NO_CACHE.clone())
+    headers.insert("content-encoding", "identity")
+    DispatchResponse {
+        status: 200u16
+        headers
+        body
+        buffering_disabled: true
+        request_timeout_disabled: true
+    }
+}
+
+priv fn execute_lp_in_process(
+    manager: HttpConnectionManager,
+    connection: HttpConnectionContext,
+    handler: LiveFrameHandler,
+    now_ms: i64,
+) -> DispatchResponse {
+    if !connection.cancel_previous_poll() {
+        let resp = DispatchResponse.plain(204u16, "")
+        resp.add_no_cache_headers()
+        return resp
+    }
+    match connection.try_activate() {
+        .Ok(()) => ()
+        .Err(.Active) => {
+            let resp = DispatchResponse.plain(409u16, "")
+            resp.add_no_cache_headers()
+            return resp
+        }
+        .Err(.Disposed) => {
+            let resp = DispatchResponse.plain(404u16, "")
+            resp.add_no_cache_headers()
+            return resp
+        }
+        .Err(.Inactive) => ()
+    }
+    let _gen = connection.register_active_poll()
+    if !connection.is_application_started() {
+        ensure_live_app_started(handler, connection, now_ms)
+        connection.mark_inactive(now_ms)
+        let headers: Map<str, str> = Map.new()
+        headers.insert("content-type", "application/octet-stream")
+        headers.insert("content-length", "0")
+        let resp = DispatchResponse {
+            status: 200u16
+            headers
+            body: []
+            buffering_disabled: false
+            request_timeout_disabled: true
+        }
+        resp.add_no_cache_headers()
+        return resp
+    }
+    let drained = connection.drain_outbound()
+    match drained {
+        .None => {
+            if (try manager.dispose_and_remove(connection, false)) is .Err(_) { () }
+            let resp = DispatchResponse.plain(204u16, "")
+            resp.add_no_cache_headers()
+            resp.request_timeout_disabled = true
+            resp
+        }
+        .Some(frames) => {
+            let body: Vec<u8> = []
+            for i in 0..frames.len() {
+                let fb = frames[i].to_bytes()
+                body.push_bytes(fb.view_of())
+            }
+            connection.mark_inactive(now_ms)
+            let headers: Map<str, str> = Map.new()
+            headers.insert("content-type", if body.is_empty() { "text/plain" } else { "application/octet-stream" })
+            headers.insert("content-length", "${body.len()}")
+            let resp = DispatchResponse {
+                status: 200u16
+                headers
+                body
+                buffering_disabled: false
+                request_timeout_disabled: true
+            }
+            resp.add_no_cache_headers()
+            resp
+        }
+    }
+}
+
+priv fn execute_ws_in_process(
+    manager: HttpConnectionManager,
+    connection: HttpConnectionContext,
+    request: DispatchRequest,
+    handler: LiveFrameHandler,
+    now_ms: i64,
+) -> DispatchResponse {
+    if connection.is_stateful_reconnect_enabled() && !connection.cancel_previous_poll() {
+        return DispatchResponse.plain(204u16, "")
+    }
+    match connection.try_activate() {
+        .Ok(()) => ()
+        .Err(.Active) => return DispatchResponse.plain(409u16, "")
+        .Err(.Disposed) => return DispatchResponse.plain(404u16, "")
+        .Err(.Inactive) => ()
+    }
+    let _gen = connection.register_active_poll()
+    ensure_live_app_started(handler, connection, now_ms)
+    if !request.body.is_empty() {
+        let frame: bsignalr_server.RawFrame = match connection.transfer_format() {
+            .Text => match (try std.bytes.to_str(request.body.view_of())) {
+                .Ok(s) => .Text { text: s }
+                .Err(_) => .Binary { bytes: bsignalr_server.copy_bytes(request.body.view_of()) }
+            }
+            .Binary => .Binary { bytes: bsignalr_server.copy_bytes(request.body.view_of()) }
+        }
+        let _ = dispatch_live_frame(handler, manager, connection, frame, now_ms)
+    }
+    let out_body: Vec<u8> = []
+    if connection.drain_outbound() is .Some(frames) {
+        for i in 0..frames.len() {
+            let fb = frames[i].to_bytes()
+            out_body.push_bytes(fb.view_of())
+        }
+    }
+    if !connection.is_stateful_reconnect_enabled() || connection.is_application_completed() {
+        if (try manager.dispose_and_remove(connection, true)) is .Err(_) { () }
+    } else {
+        connection.mark_inactive(now_ms)
+    }
+    DispatchResponse {
+        status: 200u16
+        headers: Map.new()
+        body: out_body
+        buffering_disabled: false
+        request_timeout_disabled: true
+    }
+}

@@ -1,8 +1,0 @@
-namespace bsignalr_server_http
-
-test "smoke: server http supports all transports" {
-    assert supports_transport(.WebSockets)
-    assert supports_transport(.ServerSentEvents)
-    assert supports_transport(.LongPolling)
-    assert bsignalr_server.supports_protocol(.MessagePack)
-}

@@ -1,4 +1,13 @@
+/// BSignalR native HTTP/1.1 SignalR server host over Blood `pkg/http`.
+/// Provides RFC 6455 `WsServer` over `Outcome.Upgrade` -> `http.Duplex`, Server-Sent Events,
+/// Long Polling, `/negotiate` v0/v1, `/refresh`, `HttpConnectionManager`, and
+/// `HttpConnectionDispatcher`.
 namespace bsignalr_server_http
+
+/// Returns the BSignalR HTTP server package version (`"1.2.0"`).
+pub fn bsignalr_server_http_version() -> str {
+    "1.2.0"
+}
 
 /// Returns whether the HTTP host exposes a given SignalR transport.
 pub fn supports_transport(transport: bsignalr_protocol.TransportKind) -> bool {

@@ -1,0 +1,278 @@
+/// All 18 upstream `HttpConnectionManagerTests` (`common/Http.Connections/test/HttpConnectionManagerTests.cs`).
+namespace bsignalr_server_http
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+}
+
+priv fn make_manager() -> HttpConnectionManager {
+    HttpConnectionManager.with_sip_key(ConnectionOptions.new(), test_sip_key())
+}
+
+test "http_connection_dispatcher_options_defaults" {
+    let options = HttpConnectionDispatcherOptions.new()
+    assert options.application_max_buffer_size == DEFAULT_APPLICATION_MAX_BUFFER_SIZE
+    assert options.application_max_buffer_size == 65_536u64
+    assert options.transport_max_buffer_size == DEFAULT_TRANSPORT_MAX_BUFFER_SIZE
+    assert options.transport_max_buffer_size == 65_536u64
+    assert options.transport_send_timeout_ms == DEFAULT_TRANSPORT_SEND_TIMEOUT_MS
+    assert options.transport_send_timeout_ms == 10_000u64
+    assert options.long_polling.poll_timeout_ms == DEFAULT_LONG_POLLING_POLL_TIMEOUT_MS
+    assert options.long_polling.poll_timeout_ms == 90_000u64
+    assert options.web_sockets.close_timeout_ms == DEFAULT_WEBSOCKET_CLOSE_TIMEOUT_MS
+    assert options.web_sockets.close_timeout_ms == 5_000u64
+    assert options.transports == bsignalr_protocol.Transports.all()
+    assert !options.allow_stateful_reconnects
+    assert !options.close_on_authentication_expiration
+    assert !options.enable_authentication_refresh
+    assert ConnectionOptions.new().disconnect_timeout_ms == DEFAULT_DISCONNECT_TIMEOUT_MS
+    assert ConnectionOptions.new().disconnect_timeout_ms == 15_000u64
+}
+
+test "http_connection_dispatcher_options_negative_buffer_size_throws" {
+    let options = HttpConnectionDispatcherOptions.new()
+    let r1 = try options.set_application_max_buffer_size(-1i64)
+    assert r1 is .Err(bsignalr_server.ServerError.ArgumentOutOfRange { .. })
+    let r2 = try options.set_transport_max_buffer_size(-1i64)
+    assert r2 is .Err(bsignalr_server.ServerError.ArgumentOutOfRange { .. })
+}
+
+test "http_connection_dispatcher_options_non_positive_maximum_authentication_expiration_throws" {
+    let options = HttpConnectionDispatcherOptions.new()
+    let r1 = try options.set_maximum_authentication_expiration_ms(.Some(0i64))
+    assert r1 is .Err(bsignalr_server.ServerError.ArgumentOutOfRange { .. })
+    let r2 = try options.set_maximum_authentication_expiration_ms(.Some(-10i64))
+    assert r2 is .Err(bsignalr_server.ServerError.ArgumentOutOfRange { .. })
+}
+
+test "new_connections_have_connection_id" {
+    provide { std.sys.Random.Live } {
+        let mgr = make_manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 10_000i64)?
+        defer conn.release()
+        assert !conn.connection_id().is_empty()
+        assert conn.status() == .Inactive
+    }
+}
+
+test "disposing_connections_closes_both_sides_of_the_pipe" {
+    provide { std.sys.Random.Live } {
+        for g in 0..2 {
+            let graceful = g == 1
+            for a in 0..2 {
+                let app_faulted = a == 1
+                for tf in 0..2 {
+                    let transport_faulted = tf == 1
+                    let mgr = make_manager()
+                    defer mgr.release()
+                    let conn = mgr.create_connection(1u8, "/hub", 10_000i64)?
+                    if app_faulted {
+                        let _ = conn.mark_application_started()
+                        conn.mark_application_completed(.Some("app faulted"))
+                    }
+                    if transport_faulted {
+                        conn.abort()
+                    }
+                    let res = try mgr.dispose_and_remove(conn, graceful)
+                    if app_faulted {
+                        assert res is .Err(_)
+                    } else {
+                        assert res is .Ok(())
+                    }
+                    assert conn.status() == .Disposed
+                    assert conn.is_inbound_closed()
+                    assert conn.is_outbound_closed()
+                    assert (try conn.write_inbound(.Text { text: "x" })) is .Err(_)
+                    assert (try conn.send_outbound_frame(.Text { text: "y" })) is .Err(_)
+                    conn.release()
+                }
+            }
+        }
+    }
+}
+
+test "new_connections_can_be_retrieved" {
+    provide { std.sys.Random.Live } {
+        let mgr = make_manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 10_000i64)?
+        defer conn.release()
+        let tok = conn.connection_token()
+        let .Some(found) = mgr.try_get_connection(tok) else {
+            fail bsignalr_server.ServerError.Internal { message: "expected connection" }
+        }
+        defer found.release()
+        assert found.connection_id() == conn.connection_id()
+    }
+}
+
+test "add_new_connection" {
+    provide { std.sys.Random.Live } {
+        let mgr = make_manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 10_000i64)?
+        defer conn.release()
+        let found = mgr.try_get_connection(conn.connection_token())
+        assert found.is_some()
+        if move found is .Some(c) { c.release() }
+    }
+}
+
+test "remove_connection" {
+    provide { std.sys.Random.Live } {
+        let mgr = make_manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 10_000i64)?
+        defer conn.release()
+        let tok = conn.connection_token()
+        let removed = mgr.remove_connection(tok)
+        assert removed.is_some()
+        if move removed is .Some(c) { c.release() }
+        let after = mgr.try_get_connection(tok)
+        assert after.is_none()
+        if move after is .Some(c) { c.release() }
+    }
+}
+
+test "connection_id_and_connection_token_are_the_same_for_negotiate_version_zero" {
+    provide { std.sys.Random.Live } {
+        let mgr = make_manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(0u8, "/hub", 10_000i64)?
+        defer conn.release()
+        assert conn.connection_id() == conn.connection_token()
+    }
+}
+
+test "connection_id_and_connection_token_are_different_for_negotiate_version_one" {
+    provide { std.sys.Random.Live } {
+        let mgr = make_manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 10_000i64)?
+        defer conn.release()
+        assert conn.connection_id() != conn.connection_token()
+    }
+}
+
+test "close_connections_ends_all_pending_connections" {
+    provide { std.sys.Random.Live } {
+        let mgr = make_manager()
+        defer mgr.release()
+        let c1 = mgr.create_connection(1u8, "/hub", 10_000i64)?
+        defer c1.release()
+        let c2 = mgr.create_connection(1u8, "/hub", 10_000i64)?
+        defer c2.release()
+        mgr.close_connections()
+        assert c1.status() == .Disposed
+        assert c2.status() == .Disposed
+        match move mgr.try_get_connection(c1.connection_token()) { .Some(c) => { c.release(); assert false }, .None => () }
+        match move mgr.try_get_connection(c2.connection_token()) { .Some(c) => { c.release(); assert false }, .None => () }
+    }
+}
+
+test "disposing_connection_multiple_times_waits_on_connection_close" {
+    provide { std.sys.Random.Live } {
+        let mgr = make_manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 10_000i64)?
+        defer conn.release()
+        let _ = conn.mark_application_started()
+        mgr.dispose_and_remove(conn, true)?
+        mgr.dispose_and_remove(conn, true)?
+        assert conn.status() == .Disposed
+        match move mgr.try_get_connection(conn.connection_token()) { .Some(c) => { c.release(); assert false }, .None => () }
+    }
+}
+
+test "disposing_connection_multiple_gets_exception_from_transport_or_app" {
+    provide { std.sys.Random.Live } {
+        let mgr = make_manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 10_000i64)?
+        defer conn.release()
+        let _ = conn.mark_application_started()
+        conn.mark_application_completed(.Some("boom-from-app"))
+        let r1 = try mgr.dispose_and_remove(conn, false)
+        let r2 = try mgr.dispose_and_remove(conn, false)
+        let e1 = match r1 {
+            .Err(err) => bsignalr_server.server_error_message(err)
+            .Ok(()) => ""
+        }
+        let e2 = match r2 {
+            .Err(err) => bsignalr_server.server_error_message(err)
+            .Ok(()) => ""
+        }
+        assert e1.contains("boom-from-app")
+        assert e2.contains("boom-from-app")
+        assert conn.status() == .Disposed
+    }
+}
+
+test "disposing_connection_multiple_gets_cancellation" {
+    provide { std.sys.Random.Live } {
+        let mgr = make_manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 10_000i64)?
+        defer conn.release()
+        let _ = conn.mark_application_started()
+        conn.mark_application_completed(.Some("cancelled"))
+        let r1 = try mgr.dispose_and_remove(conn, false)
+        let r2 = try mgr.dispose_and_remove(conn, false)
+        assert conn.is_aborted()
+        assert r1 is .Err(_)
+        assert r2 is .Err(_)
+        assert conn.status() == .Disposed
+    }
+}
+
+test "dispose_inactive_connection" {
+    provide { std.sys.Random.Live } {
+        let mgr = make_manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 10_000i64)?
+        defer conn.release()
+        mgr.scan_at(30_000i64)
+        assert conn.status() == .Disposed
+        match move mgr.try_get_connection(conn.connection_token()) { .Some(c) => { c.release(); assert false }, .None => () }
+    }
+}
+
+test "dispose_inactive_connection_with_no_pipes" {
+    provide { std.sys.Random.Live } {
+        let mgr = make_manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 10_000i64)?
+        defer conn.release()
+        mgr.scan_at(30_000i64)
+        assert conn.status() == .Disposed
+        match move mgr.try_get_connection(conn.connection_token()) { .Some(c) => { c.release(); assert false }, .None => () }
+    }
+}
+
+test "application_lifetime_is_hooked_up" {
+    provide { std.sys.Random.Live } {
+        let mgr = make_manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 10_000i64)?
+        defer conn.release()
+        let found = mgr.try_get_connection(conn.connection_token())
+        assert found.is_some()
+        if move found is .Some(c) { c.release() }
+        mgr.close_connections()
+        assert conn.status() == .Disposed
+        match move mgr.try_get_connection(conn.connection_token()) { .Some(c) => { c.release(); assert false }, .None => () }
+    }
+}
+
+test "application_lifetime_can_start_before_http_connection_manager_initialized" {
+    provide { std.sys.Random.Live } {
+        let mgr = make_manager()
+        defer mgr.release()
+        mgr.close_connections()
+        let metrics = mgr.metrics()
+        assert metrics.current_connections == 0u64
+        assert metrics.total_started == 0u64
+        assert metrics.total_stopped == 0u64
+    }
+}

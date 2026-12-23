@@ -1,0 +1,364 @@
+/// Transport-level user binding and authentication refresh identity validation helpers,
+/// matching ASP.NET Core's `UserIdentitySnapshot` and principal comparison rules.
+namespace bsignalr_server_http
+
+/// Canonical identity key binding a negotiated connection token to its original principal.
+@derive(Eq, Show, Hash)
+pub struct UserIdentityKey {
+    /// Authentication scheme / type of the matched authenticated identity.
+    pub authentication_type: str
+    /// Stable claim or name key (issuer + claim type + normalized value).
+    pub key: str
+}
+
+/// Canonical `(claim_type, value, issuer)` triple stored inside `AllAuthenticatedClaims`.
+@derive(Eq, Show)
+pub struct ClaimTriple {
+    pub claim_type: str
+    pub value: str
+    pub issuer: str
+}
+
+/// Duplicates a `ClaimTriple`.
+pub fn ClaimTriple.duplicate(t: ClaimTriple) -> ClaimTriple {
+    ClaimTriple {
+        claim_type: t.claim_type.clone()
+        value: t.value.clone()
+        issuer: t.issuer.clone()
+    }
+}
+
+/// Immutable snapshot of a principal's identity captured eagerly at negotiate or bind time,
+/// mirroring ASP.NET Core's internal `UserIdentitySnapshot`.
+@derive(Eq, Show)
+pub enum UserIdentitySnapshot {
+    /// Matched one of the preferred identity claims (`sub`, `NameIdentifier`, `Upn`).
+    PreferredClaim {
+        claim_type: str
+        value: str
+        issuer: str
+    }
+    /// No preferred claim was present; all authenticated claims sorted canonically by
+    /// `(claim_type, value, issuer)`.
+    AllAuthenticatedClaims {
+        claims: Vec<ClaimTriple>
+    }
+    /// No authenticated claims were present; fell back to the first authenticated identity's
+    /// non-empty `name`.
+    Name {
+        value: str
+    }
+}
+
+/// Duplicates a `UserIdentitySnapshot`.
+pub fn UserIdentitySnapshot.duplicate(snap: UserIdentitySnapshot) -> UserIdentitySnapshot {
+    match snap {
+        .PreferredClaim { claim_type, value, issuer } => .PreferredClaim {
+            claim_type: claim_type.clone()
+            value: value.clone()
+            issuer: issuer.clone()
+        }
+        .AllAuthenticatedClaims { claims } => {
+            let out: Vec<ClaimTriple> = Vec.with_capacity(claims.len())
+            for i in 0..claims.len() {
+                out.push(claims[i].duplicate())
+            }
+            .AllAuthenticatedClaims { claims: move out }
+        }
+        .Name { value } => .Name { value: value.clone() }
+    }
+}
+
+priv fn preferred_claim_types() -> [str; 3] {
+    ["sub", bsignalr_server.CLAIM_NAME_IDENTIFIER, bsignalr_server.CLAIM_UPN]
+}
+
+priv fn compare_str(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn compare_claim_triple(a: ClaimTriple, b: ClaimTriple) -> Ordering {
+    let c1 = compare_str(a.claim_type, b.claim_type)
+    if c1 != .Equal { return c1 }
+    let c2 = compare_str(a.value, b.value)
+    if c2 != .Equal { return c2 }
+    compare_str(a.issuer, b.issuer)
+}
+
+priv fn find_preferred_claim(user: bsignalr_server.ClaimsPrincipal) -> Option<(str, str, str, str)> {
+    let prefs = preferred_claim_types()
+    for i in 0..user.identities.len() {
+        let id = user.identities[i]
+        if !id.is_authenticated {
+            continue
+        }
+        for p in 0..3 {
+            let target_type = prefs[p]
+            for c in 0..id.claims.len() {
+                let claim = id.claims[c]
+                if claim.claim_type == target_type && !claim.value.is_empty() {
+                    let auth_type = match id.authentication_type {
+                        .Some(s) => s.clone()
+                        .None => ""
+                    }
+                    return .Some((
+                        claim.claim_type.clone(),
+                        claim.value.clone(),
+                        claim.issuer.clone(),
+                        auth_type,
+                    ))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_http_uri(value: str) -> bool {
+    if value.len() >= 7 && bsignalr_server.eq_ignore_ascii_case(value[0..7], "http://") {
+        return true
+    }
+    if value.len() >= 8 && bsignalr_server.eq_ignore_ascii_case(value[0..8], "https://") {
+        return true
+    }
+    false
+}
+
+/// Captures `principal`'s identity, or `.None` when the principal has no authenticated claims
+/// or non-empty authenticated identity name.
+pub fn UserIdentitySnapshot.capture(principal: Option<bsignalr_server.ClaimsPrincipal>) -> Option<UserIdentitySnapshot> {
+    let .Some(user) = principal else {
+        return .None
+    }
+
+    if find_preferred_claim(user) is .Some((claim_type, value, issuer, _)) {
+        return .Some(.PreferredClaim { claim_type, value, issuer })
+    }
+
+    let first_auth_name: Option<str> = .None
+    let saw_first_auth = false
+    let claims: Vec<ClaimTriple> = []
+
+    for i in 0..user.identities.len() {
+        let id = user.identities[i]
+        if !id.is_authenticated {
+            continue
+        }
+        if !saw_first_auth {
+            saw_first_auth = true
+            first_auth_name = match id.name {
+                .Some(n) => .Some(n.clone())
+                .None => .None
+            }
+        }
+        for c in 0..id.claims.len() {
+            let claim = id.claims[c]
+            claims.push(ClaimTriple {
+                claim_type: claim.claim_type.clone()
+                value: claim.value.clone()
+                issuer: claim.issuer.clone()
+            })
+        }
+    }
+
+    if claims.is_empty() {
+        let .Some(name) = first_auth_name else {
+            return .None
+        }
+        if name.is_empty() {
+            return .None
+        }
+        return .Some(.Name { value: name })
+    }
+
+    claims.sort_by { a, b => compare_claim_triple(a, b) }
+    .Some(.AllAuthenticatedClaims { claims: move claims })
+}
+
+/// Determines whether two captured identity snapshots refer to the same user.
+pub fn UserIdentitySnapshot.matches(
+    current: Option<UserIdentitySnapshot>,
+    incoming: Option<UserIdentitySnapshot>,
+) -> bool {
+    match current {
+        .None => incoming is .None
+        .Some(a) => match incoming {
+            .None => false
+            .Some(b) => match a {
+                .PreferredClaim { claim_type: t1, value: v1, issuer: i1 } => match b {
+                    .PreferredClaim { claim_type: t2, value: v2, issuer: i2 } => {
+                        t1 == t2 && v1 == v2 && i1 == i2
+                    }
+                    _ => false
+                }
+                .AllAuthenticatedClaims { claims: c1 } => match b {
+                    .AllAuthenticatedClaims { claims: c2 } => {
+                        if c1.len() != c2.len() {
+                            return false
+                        }
+                        for i in 0..c1.len() {
+                            if c1[i] != c2[i] {
+                                return false
+                            }
+                        }
+                        true
+                    }
+                    _ => false
+                }
+                .Name { value: n1 } => match b {
+                    .Name { value: n2 } => {
+                        if is_http_uri(n2) {
+                            n1 == n2
+                        } else {
+                            bsignalr_server.eq_ignore_ascii_case(n1, n2)
+                        }
+                    }
+                    _ => false
+                }
+            }
+        }
+    }
+}
+
+/// Computes the canonical `UserIdentityKey` for `principal`, if it has a stable authenticated
+/// identity.
+pub fn compute_user_identity_key(principal: bsignalr_server.ClaimsPrincipal) -> Option<UserIdentityKey> {
+    let first_auth_type: Option<str> = .None
+    for i in 0..principal.identities.len() {
+        let id = principal.identities[i]
+        if id.is_authenticated {
+            first_auth_type = .Some(match id.authentication_type {
+                .Some(s) => s.clone()
+                .None => ""
+            })
+            break
+        }
+    }
+    let .Some(auth_type) = first_auth_type else {
+        return .None
+    }
+
+    if find_preferred_claim(principal) is .Some((claim_type, value, issuer, matched_auth_type)) {
+        let key_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        key_buf.push_str("preferred:")
+        key_buf.push_str(issuer)
+        key_buf.push_byte(0u8)
+        key_buf.push_str(claim_type)
+        key_buf.push_byte(0u8)
+        key_buf.push_str(value)
+        let key = (try key_buf.to_str()).ok() ?? ""
+        return .Some(UserIdentityKey {
+            authentication_type: matched_auth_type
+            key
+        })
+    }
+
+    let .Some(snapshot) = UserIdentitySnapshot.capture(.Some(principal.duplicate())) else {
+        return .None
+    }
+
+    let key = match snapshot {
+        .PreferredClaim { claim_type, value, issuer } => {
+            let key_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            key_buf.push_str("preferred:")
+            key_buf.push_str(issuer)
+            key_buf.push_byte(0u8)
+            key_buf.push_str(claim_type)
+            key_buf.push_byte(0u8)
+            key_buf.push_str(value)
+            (try key_buf.to_str()).ok() ?? ""
+        }
+        .AllAuthenticatedClaims { claims } => {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            buf.push_str("claims:")
+            for i in 0..claims.len() {
+                buf.push_str(claims[i].issuer)
+                buf.push_byte(0u8)
+                buf.push_str(claims[i].claim_type)
+                buf.push_byte(0u8)
+                buf.push_str(claims[i].value)
+                buf.push_byte(0x1fu8)
+            }
+            (try buf.to_str()).ok() ?? ""
+        }
+        .Name { value } => {
+            if is_http_uri(value) {
+                "name:$value"
+            } else {
+                let lower = bsignalr_server.to_ascii_lower(value)
+                "name:$lower"
+            }
+        }
+    }
+
+    .Some(UserIdentityKey {
+        authentication_type: auth_type
+        key
+    })
+}
+
+/// Evaluates whether `incoming` matches the connection's `bound` principal under ASP.NET Core's
+/// default connection-binding rules.
+pub fn principals_match_default(
+    bound: Option<bsignalr_server.ClaimsPrincipal>,
+    incoming: Option<bsignalr_server.ClaimsPrincipal>,
+) -> bool {
+    let cur = UserIdentitySnapshot.capture(bound)
+    let inc = UserIdentitySnapshot.capture(incoming)
+    UserIdentitySnapshot.matches(cur, inc)
+}
+
+priv fn claim_content_equals(current: bsignalr_server.Claim, incoming: bsignalr_server.Claim) -> bool {
+    current.claim_type == incoming.claim_type
+        && current.value == incoming.value
+        && current.issuer == incoming.issuer
+}
+
+priv fn claims_identity_content_equals(
+    current: bsignalr_server.ClaimsIdentity,
+    incoming: bsignalr_server.ClaimsIdentity,
+) -> bool {
+    if current.authentication_type != incoming.authentication_type
+        || current.is_authenticated != incoming.is_authenticated
+        || current.kind != incoming.kind
+        || current.name != incoming.name
+        || current.claims.len() != incoming.claims.len()
+    {
+        return false
+    }
+    for i in 0..current.claims.len() {
+        if !claim_content_equals(current.claims[i], incoming.claims[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Compares two `ClaimsPrincipal` values for full identity and claim content equality.
+pub fn claims_principal_content_equals(
+    current: bsignalr_server.ClaimsPrincipal,
+    incoming: bsignalr_server.ClaimsPrincipal,
+) -> bool {
+    if current.identities.len() != incoming.identities.len() {
+        return false
+    }
+    for i in 0..current.identities.len() {
+        if !claims_identity_content_equals(current.identities[i], incoming.identities[i]) {
+            return false
+        }
+    }
+    true
+}

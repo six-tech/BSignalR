@@ -1,0 +1,287 @@
+/// `/negotiate` endpoint handler (`NegotiateHandler`) supporting v0/v1 JSON responses,
+/// `useStatefulReconnect`, `tokenLifetimeSeconds`, transport filtering, and redirect responses.
+namespace bsignalr_server_http
+
+/// Highest negotiate protocol version supported by this server (`1`).
+pub const MAX_NEGOTIATE_PROTOCOL_VERSION: u8 = 1u8
+
+/// Maximum `i32` value matching ASP.NET Core `tokenLifetimeSeconds` clamping.
+priv const I32_MAX_I64: i64 = 2_147_483_647i64
+
+/// Applies `options.maximum_authentication_expiration_ms` without overflowing `i64`.
+/// `.None` represents no expiration.
+pub fn apply_maximum_authentication_expiration(
+    expiration_ms: Option<i64>,
+    options: HttpConnectionDispatcherOptions,
+    now_ms: i64,
+) -> Option<i64> {
+    let .Some(max_ms_u64) = options.maximum_authentication_expiration_ms else {
+        return expiration_ms
+    }
+    let max_i64_max: u64 = 9_223_372_036_854_775_807u64
+    let headroom: u64 = if now_ms >= 0i64 {
+        max_i64_max - now_ms.to_u64()
+    } else {
+        max_i64_max
+    }
+    let capped: Option<i64> = if max_ms_u64 >= headroom {
+        .None
+    } else {
+        .Some(now_ms + max_ms_u64.to_i64())
+    }
+    match expiration_ms {
+        .Some(exp) => match capped {
+            .Some(cap) => .Some(if exp < cap { exp } else { cap })
+            .None => .Some(exp)
+        }
+        .None => capped
+    }
+}
+
+/// Computes `tokenLifetimeSeconds` clamped to `i32::MAX`, returning `.None` when absent or `<= 0`.
+pub fn compute_token_lifetime_seconds(expiration_ms: Option<i64>, now_ms: i64) -> Option<u64> {
+    let .Some(exp_ms) = expiration_ms else {
+        return .None
+    }
+    if exp_ms <= now_ms {
+        return .None
+    }
+    let diff_ms: i64 = exp_ms - now_ms
+    let secs_i64: i64 = diff_ms / 1000i64
+    let clamped: i64 = if secs_i64 > I32_MAX_I64 { I32_MAX_I64 } else { secs_i64 }
+    if clamped <= 0i64 {
+        .None
+    } else {
+        .Some(clamped.to_u64())
+    }
+}
+
+/// Returns the supported `TransferFormat` list for `transport`.
+pub fn supported_transfer_formats(transport: bsignalr_protocol.TransportKind) -> Vec<bsignalr_protocol.TransferFormat> {
+    match transport {
+        .WebSockets => [.Text, .Binary]
+        .LongPolling => [.Text, .Binary]
+        .ServerSentEvents => [.Text]
+    }
+}
+
+priv fn format_names_for(transport: bsignalr_protocol.TransportKind) -> Vec<str> {
+    let fmts = supported_transfer_formats(transport)
+    let out: Vec<str> = Vec.with_capacity(fmts.len())
+    for i in 0..fmts.len() {
+        out.push(bsignalr_protocol.transfer_format_name(fmts[i]))
+    }
+    out
+}
+
+priv fn parse_negotiate_version_i64(raw: str) -> Result<i64, ()> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err(())
+    }
+    let parsed_opt: Option<i64> = try std.num.parse_i64(trimmed)
+    match parsed_opt {
+        .Some(v) => {
+            if v < -2_147_483_648i64 || v > I32_MAX_I64 {
+                .Err(())
+            } else {
+                .Ok(v)
+            }
+        }
+        .None => .Err(())
+    }
+}
+
+/// Builds a `NegotiatePayload` for a newly reserved connection.
+pub fn build_negotiate_response(
+    connection_id: str,
+    connection_token: str,
+    auth_expiration_ms: Option<i64>,
+    options: HttpConnectionDispatcherOptions,
+    requested_version: u8,
+    flags: NegotiateResponseFlags,
+    now_ms: i64,
+) -> bsignalr_protocol.NegotiatePayload {
+    let available: Vec<bsignalr_protocol.TransportSpec> = []
+    if options.transports.contains(.WebSockets) && options.websockets_supported {
+        available.push(bsignalr_protocol.TransportSpec {
+            transport: bsignalr_protocol.transport_name(.WebSockets)
+            transfer_formats: format_names_for(.WebSockets)
+        })
+    }
+    if options.transports.contains(.ServerSentEvents) {
+        available.push(bsignalr_protocol.TransportSpec {
+            transport: bsignalr_protocol.transport_name(.ServerSentEvents)
+            transfer_formats: format_names_for(.ServerSentEvents)
+        })
+    }
+    if options.transports.contains(.LongPolling) {
+        available.push(bsignalr_protocol.TransportSpec {
+            transport: bsignalr_protocol.transport_name(.LongPolling)
+            transfer_formats: format_names_for(.LongPolling)
+        })
+    }
+
+    let use_stateful_reconnect = options.allow_stateful_reconnects && flags.client_requested_stateful_reconnect
+    let token_lifetime_seconds: Option<u64> =
+        if options.enable_authentication_refresh && !flags.has_windows_user {
+            compute_token_lifetime_seconds(auth_expiration_ms, now_ms)
+        } else {
+            .None
+        }
+
+    let version: u8 = if requested_version > MAX_NEGOTIATE_PROTOCOL_VERSION {
+        MAX_NEGOTIATE_PROTOCOL_VERSION
+    } else {
+        requested_version
+    }
+
+    if version == 0u8 {
+        .V0 {
+            response: bsignalr_protocol.NegotiateResponseV0 {
+                connection_id: connection_id.clone()
+                negotiate_version: 0u8
+                available_transports: move available
+                use_stateful_reconnect
+                token_lifetime_seconds
+            }
+        }
+    } else {
+        .V1 {
+            response: bsignalr_protocol.NegotiateResponseV1 {
+                connection_id: connection_id.clone()
+                connection_token: connection_token.clone()
+                negotiate_version: version
+                available_transports: move available
+                use_stateful_reconnect
+                token_lifetime_seconds
+            }
+        }
+    }
+}
+
+/// Executes a complete `/negotiate` request against `manager`, inferring `authenticate_result_present`.
+pub fn handle_negotiate(
+    mut manager: HttpConnectionManager,
+    endpoint_key: str,
+    options: HttpConnectionDispatcherOptions,
+    negotiate_version_query: Option<str>,
+    use_stateful_reconnect: bool,
+    user: Option<bsignalr_server.ClaimsPrincipal>,
+    now_ms: i64,
+) -> (u16, Vec<u8>) needs { std.sys.Random } fails { bsignalr_server.ServerError } {
+    let has_auth_result = match user {
+        .Some(u) => u.expires_utc_ms.is_some() || u.is_authenticated()
+        .None => false
+    }
+    handle_negotiate_with_auth_result(
+        mut manager,
+        endpoint_key,
+        options,
+        negotiate_version_query,
+        user,
+        NegotiateRequestFlags {
+            use_stateful_reconnect
+            authenticate_result_present: has_auth_result
+        },
+        now_ms,
+    )?
+}
+
+/// Executes a complete `/negotiate` request with explicit `authenticate_result_present` state.
+pub fn handle_negotiate_with_auth_result(
+    mut manager: HttpConnectionManager,
+    endpoint_key: str,
+    options: HttpConnectionDispatcherOptions,
+    negotiate_version_query: Option<str>,
+    user: Option<bsignalr_server.ClaimsPrincipal>,
+    flags: NegotiateRequestFlags,
+    now_ms: i64,
+) -> (u16, Vec<u8>) needs { std.sys.Random } fails { bsignalr_server.ServerError } {
+    let error_msg: Option<str> = .None
+    let client_protocol_version: u8 = 0u8
+    let min_ver: i64 = options.minimum_protocol_version.to_u64().to_i64()
+
+    match negotiate_version_query {
+        .Some(raw_ver) => match parse_negotiate_version_i64(raw_ver) {
+            .Err(()) => {
+                error_msg = .Some("The client requested a non-integer protocol version.")
+            }
+            .Ok(parsed) => {
+                if parsed < min_ver {
+                    error_msg = .Some("The client requested version '$parsed', but the server does not support this version.")
+                } else if parsed > MAX_NEGOTIATE_PROTOCOL_VERSION.to_u64().to_i64() {
+                    client_protocol_version = MAX_NEGOTIATE_PROTOCOL_VERSION
+                } else {
+                    client_protocol_version = parsed.to_u8()
+                }
+            }
+        }
+        .None => {
+            if options.minimum_protocol_version > 0u8 {
+                error_msg = .Some("The client requested version '0', but the server does not support this version.")
+            }
+        }
+    }
+
+    if error_msg is .Some(err_text) {
+        let payload: bsignalr_protocol.NegotiatePayload = .Error {
+            error: bsignalr_protocol.NegotiateError { error: err_text }
+        }
+        let bytes = bsignalr_protocol.write_negotiate_response(payload)
+        return (200u16, bytes)
+    }
+
+    let effective_stateful = options.allow_stateful_reconnects && flags.use_stateful_reconnect
+    let conn = manager.create_connection_with_options(
+        client_protocol_version,
+        endpoint_key,
+        options,
+        user,
+        ConnectionCreateFlags {
+            use_stateful_reconnect: effective_stateful
+            has_negotiated_user: true
+        },
+    )?
+    defer conn.release()
+
+    let has_win = conn.has_windows_identity_user()
+    if options.enable_authentication_refresh && flags.authenticate_result_present && !has_win {
+        let raw_exp: Option<i64> = match user {
+            .Some(u) => u.expires_utc_ms
+            .None => .None
+        }
+        let effective_exp = apply_maximum_authentication_expiration(raw_exp, options, now_ms)
+        conn.set_authentication_expiration_ms(effective_exp)
+    }
+
+    let cid = conn.connection_id()
+    let tok = conn.connection_token()
+    let auth_exp = conn.authentication_expiration_ms()
+    let payload = build_negotiate_response(
+        cid,
+        tok,
+        auth_exp,
+        options,
+        client_protocol_version,
+        NegotiateResponseFlags {
+            has_windows_user: has_win
+            client_requested_stateful_reconnect: flags.use_stateful_reconnect
+        },
+        now_ms,
+    )
+    let bytes = bsignalr_protocol.write_negotiate_response(payload)
+    (200u16, bytes)
+}
+
+/// Builds a JSON redirect negotiate response (`{"url": ..., "accessToken": ...}`).
+pub fn negotiate_redirect_response(url: str, access_token: Option<str>) -> (u16, Vec<u8>) {
+    let payload: bsignalr_protocol.NegotiatePayload = .Redirect {
+        redirect: bsignalr_protocol.NegotiateRedirect {
+            url: url.clone()
+            access_token: match access_token { .Some(t) => .Some(t.clone()), .None => .None }
+        }
+    }
+    let bytes = bsignalr_protocol.write_negotiate_response(payload)
+    (200u16, bytes)
+}

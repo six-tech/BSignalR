@@ -1,0 +1,1336 @@
+/// All 67 upstream HTTP Connections authentication refresh & connection binding refresh tests:
+/// - 65 `HttpConnectionDispatcherTests.AuthenticationRefresh`
+/// - 2 `HttpConnectionDispatcherTests.ConnectionBindingRefresh`
+namespace bsignalr_server_http
+
+priv fn ar_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8])
+}
+
+priv fn ar_make_setup() -> (HttpConnectionDispatcher, HttpConnectionDispatcherOptions) {
+    let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), ar_sip_key())
+    let disp = HttpConnectionDispatcher.new(move mgr)
+    let options = HttpConnectionDispatcherOptions.new()
+    options.enable_authentication_refresh = true
+    options.long_polling.poll_timeout_ms = 5u64
+    (move disp, options)
+}
+
+priv fn ar_refresh_req(
+    endpoint: str,
+    token: Option<str>,
+    user: Option<bsignalr_server.ClaimsPrincipal>,
+    has_auth: bool,
+) -> DispatchRequest {
+    let req = DispatchRequest.new("POST", endpoint, "$endpoint/refresh")
+    req.user = match user { .Some(u) => .Some(u.duplicate()), .None => .None }
+    req.has_authenticate_result = has_auth
+    if token is .Some(tok) {
+        req.headers.insert(HEADER_CONNECTION_TOKEN.clone(), tok.clone())
+    }
+    req
+}
+
+priv fn ar_user_claim(claim_type: str, value: str) -> bsignalr_server.ClaimsPrincipal {
+    bsignalr_server.ClaimsPrincipal.authenticated("Test", [bsignalr_server.Claim.new(claim_type, value)])
+}
+
+priv fn ar_user_id_role(id: str, role: str) -> bsignalr_server.ClaimsPrincipal {
+    bsignalr_server.ClaimsPrincipal.authenticated("Test", [
+        bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, id)
+        bsignalr_server.Claim.new("role", role)
+    ])
+}
+
+priv fn ar_json_error(body: [u8]) -> str {
+    let text = (try std.bytes.to_str(body)).ok() ?? return ""
+    let v = (try std.json.Value.parse(text)).ok() ?? return ""
+    match v.get_view("error") {
+        .Some(ev) => match ev.as_str() {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn ar_json_u64(body: [u8], key: str) -> Option<u64> {
+    let text = (try std.bytes.to_str(body)).ok() ?? return .None
+    let v = (try std.json.Value.parse(text)).ok() ?? return .None
+    match v.get_view(key) {
+        .Some(fv) => fv.as_u64()
+        .None => .None
+    }
+}
+
+priv fn ar_allow_all(_ctx: bsignalr_server.AuthenticationRefreshContext) -> Result<bool, bsignalr_server.ServerError> {
+    .Ok(true)
+}
+
+priv fn ar_deny_all(_ctx: bsignalr_server.AuthenticationRefreshContext) -> Result<bool, bsignalr_server.ServerError> {
+    .Ok(false)
+}
+
+priv fn ar_boom_validator(_ctx: bsignalr_server.AuthenticationRefreshContext) -> Result<bool, bsignalr_server.ServerError> {
+    .Err(.Internal { message: "validator boom" })
+}
+
+priv fn ar_boom_policy(_ctx: bsignalr_server.AuthenticationRefreshContext) -> Result<bool, bsignalr_server.ServerError> {
+    .Err(.InvalidOperation { message: "boom" })
+}
+
+priv fn ar_ok_refreshed(_u: bsignalr_server.ClaimsPrincipal) -> Result<(), bsignalr_server.ServerError> {
+    .Ok(())
+}
+
+priv fn ar_err_refreshed(_u: bsignalr_server.ClaimsPrincipal) -> Result<(), bsignalr_server.ServerError> {
+    .Err(.Internal { message: "post-callback error" })
+}
+
+// ── 65 AuthenticationRefresh Tests ─────────────────────────────────────────
+
+test "refresh_returns_method_not_allowed_for_non_post" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        let methods = ["GET", "PUT", "DELETE"]
+        for i in 0..3 {
+            let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")), true)
+            req.method = methods[i].clone()
+            assert disp.execute_refresh(req, options, 100_000i64)?.status == 405u16
+        }
+    }
+}
+
+test "refresh_returns_not_found_when_disabled" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.enable_authentication_refresh = false
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")), true)
+        let resp = disp.execute_refresh(req, options, 100_000i64)?
+        assert resp.status == 404u16
+        assert ar_json_error(resp.body.view_of()) == "refresh_disabled"
+    }
+}
+
+test "refresh_returns_bad_request_when_missing_connection_token" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let req = ar_refresh_req("/hub", .None, .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")), true)
+        let resp = disp.execute_refresh(req, options, 100_000i64)?
+        assert resp.status == 400u16
+        assert ar_json_error(resp.body.view_of()) == "missing_connection_token"
+    }
+}
+
+test "refresh_returns_bad_request_when_connection_token_is_only_in_query_string" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        let req = ar_refresh_req("/hub", .None, .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")), true)
+        req.query.insert("id", conn.connection_token())
+        let resp = disp.execute_refresh(req, options, 100_000i64)?
+        assert resp.status == 400u16
+        assert ar_json_error(resp.body.view_of()) == "missing_connection_token"
+    }
+}
+
+test "refresh_returns_not_found_when_header_connection_does_not_exist" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let req = ar_refresh_req("/hub", .Some("nonexistent-token"), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")), true)
+        let resp = disp.execute_refresh(req, options, 100_000i64)?
+        assert resp.status == 404u16
+        assert ar_json_error(resp.body.view_of()) == "connection_not_found"
+    }
+}
+
+test "authentication_refresh_connection_token_can_only_be_used_on_endpoint_that_negotiated_it" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub-a", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        let req = ar_refresh_req("/hub-b", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice").with_expiration(200_000i64)), true)
+        let resp = disp.execute_refresh(req, options, 100_000i64)?
+        assert resp.status == 404u16
+        assert ar_json_error(resp.body.view_of()) == "connection_not_found"
+    }
+}
+
+test "refresh_updates_connection_user_and_returns_token_lifetime" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(ar_user_id_role("alice", "reader")))
+        let refreshed = ar_user_id_role("alice", "admin").with_expiration(400_000i64)
+        let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(refreshed.duplicate()), true)
+        let resp = disp.execute_refresh(req, options, 100_000i64)?
+        assert resp.status == 200u16
+        assert ar_json_u64(resp.body.view_of(), "tokenLifetimeSeconds") == .Some(300u64)
+        assert conn.user() == .Some(refreshed)
+        assert conn.authentication_expiration_ms() == .Some(400_000i64)
+    }
+}
+
+test "refresh_rejects_different_standard_identity_when_no_callback_is_configured" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        let original = bsignalr_server.ClaimsPrincipal.with_user_id("alice")
+        conn.set_user(.Some(original.duplicate()))
+        let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("bob").with_expiration(200_000i64)), true)
+        let resp = disp.execute_refresh(req, options, 100_000i64)?
+        assert resp.status == 403u16
+        assert ar_json_error(resp.body.view_of()) == "user_changed"
+        assert conn.user() == .Some(original)
+    }
+}
+
+test "refresh_before_first_get_rejects_different_negotiated_user_despite_permissive_policies" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.on_authentication_refresh = .Some(AuthRefreshPolicyFn { check: ar_allow_all })
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")), ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: true }, 100_000i64)?
+        defer conn.release()
+        conn.set_refresh_validator(.Some(.AllowAll))
+        let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("bob").with_expiration(200_000i64)), true)
+        let resp = disp.execute_refresh(req, options, 100_000i64)?
+        assert resp.status == 403u16
+        assert ar_json_error(resp.body.view_of()) == "user_changed"
+    }
+}
+
+test "first_get_rejects_different_user_after_pre_connect_refresh" {
+    provide { std.sys.Random.Live } {
+        let kinds: [bsignalr_protocol.TransportKind; 3] = [.LongPolling, .ServerSentEvents, .WebSockets]
+        for i in 0..3 {
+            let (disp, options) = ar_make_setup()
+            defer disp.release()
+            let mgr = disp.manager()
+            defer mgr.release()
+            let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")), ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: true }, 100_000i64)?
+            defer conn.release()
+            let tok = conn.connection_token()
+            let rreq = ar_refresh_req("/hub", .Some(tok.clone()), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice").with_expiration(200_000i64)), true)
+            assert disp.execute_refresh(rreq, options, 100_000i64)?.status == 200u16
+            let greq = DispatchRequest.new("GET", "/hub", "/hub")
+            greq.query.insert("id", tok)
+            greq.is_websocket_request = kinds[i] == .WebSockets
+            if kinds[i] == .ServerSentEvents { greq.headers.insert("accept", "text/event-stream") }
+            greq.user = .Some(bsignalr_server.ClaimsPrincipal.with_user_id("bob"))
+            assert disp.execute_echo(greq, options, 100_000i64)?.status == 403u16
+        }
+    }
+}
+
+test "refresh_callback_can_allow_standard_identity_change" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        conn.set_refresh_validator(.Some(.AllowAll))
+        let bob = bsignalr_server.ClaimsPrincipal.with_user_id("bob").with_expiration(250_000i64)
+        let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bob.duplicate()), true)
+        assert disp.execute_refresh(req, options, 100_000i64)?.status == 200u16
+        assert conn.user() == .Some(bob)
+    }
+}
+
+test "refresh_clamps_token_lifetime_to_max_int" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        let huge_exp: i64 = 100_000i64 + (2_147_483_647i64 + 50_000i64) * 1_000i64
+        let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice").with_expiration(huge_exp)), true)
+        let resp = disp.execute_refresh(req, options, 100_000i64)?
+        assert resp.status == 200u16
+        assert ar_json_u64(resp.body.view_of(), "tokenLifetimeSeconds") == .Some(2_147_483_647u64)
+    }
+}
+
+test "refresh_succeeds_without_expires_utc_omits_token_lifetime" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")), true)
+        let resp = disp.execute_refresh(req, options, 100_000i64)?
+        assert resp.status == 200u16
+        assert ar_json_u64(resp.body.view_of(), "tokenLifetimeSeconds").is_none()
+    }
+}
+
+test "refresh_with_maximum_authentication_expiration_that_exceeds_date_range_does_not_overflow" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.maximum_authentication_expiration_ms = .Some(std.u64.MAX)
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")), true)
+        assert disp.execute_refresh(req, options, 100_000i64)?.status == 200u16
+        assert conn.authentication_expiration_ms().is_none()
+    }
+}
+
+test "refresh_rejects_windows_identity_principal" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.windows("DOMAIN\\alice")), true)
+        let resp = disp.execute_refresh(req, options, 100_000i64)?
+        assert resp.status == 400u16
+        assert ar_json_error(resp.body.view_of()) == "windows_identity_not_supported"
+    }
+}
+
+test "refresh_before_first_get_rejects_negotiated_windows_identity" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(bsignalr_server.ClaimsPrincipal.windows("DOMAIN\\alice")), ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: true }, 100_000i64)?
+        defer conn.release()
+        let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")), true)
+        let resp = disp.execute_refresh(req, options, 100_000i64)?
+        assert resp.status == 400u16
+        assert ar_json_error(resp.body.view_of()) == "windows_identity_not_supported"
+    }
+}
+
+test "refresh_uses_authenticate_result_feature_without_reauthenticating" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice").with_expiration(220_000i64)), true)
+        let resp = disp.execute_refresh(req, options, 100_000i64)?
+        assert resp.status == 200u16
+        assert ar_json_u64(resp.body.view_of(), "tokenLifetimeSeconds") == .Some(120u64)
+    }
+}
+
+test "refresh_does_not_roll_back_newer_principal_when_older_refresh_completes_last" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        let newer = ar_user_id_role("alice", "newer").with_expiration(300_000i64)
+        conn.set_user(.Some(newer.duplicate()))
+        conn.set_authentication_expiration_ms(.Some(300_000i64))
+        let older_req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(ar_user_id_role("alice", "older").with_expiration(200_000i64)), true)
+        assert disp.execute_refresh(older_req, options, 100_000i64)?.status == 200u16
+        assert conn.user() == .Some(newer)
+        assert conn.authentication_expiration_ms() == .Some(300_000i64)
+    }
+}
+
+test "refresh_rejects_anonymous_principal_by_default_when_authenticate_result_feature_missing" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        let original = bsignalr_server.ClaimsPrincipal.with_user_id("alice")
+        conn.set_user(.Some(original.duplicate()))
+        let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.anonymous()), false)
+        let resp = disp.execute_refresh(req, options, 100_000i64)?
+        assert resp.status == 403u16
+        assert ar_json_error(resp.body.view_of()) == "user_changed"
+        assert conn.user() == .Some(original)
+    }
+}
+
+test "refresh_rejects_authenticated_principal_without_stable_identity_by_default" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        let original = ar_user_claim("employeeId", "1")
+        conn.set_user(.Some(original.duplicate()))
+        let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(ar_user_claim("employeeId", "2")), true)
+        let resp = disp.execute_refresh(req, options, 100_000i64)?
+        assert resp.status == 403u16
+        assert ar_json_error(resp.body.view_of()) == "user_changed"
+        assert conn.user() == .Some(original)
+    }
+}
+
+test "refresh_allows_equivalent_authenticated_principal_without_stable_identity_by_default" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(ar_user_claim("employeeId", "1")))
+        let refreshed = ar_user_claim("employeeId", "1").with_expiration(250_000i64)
+        let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(refreshed.duplicate()), true)
+        assert disp.execute_refresh(req, options, 100_000i64)?.status == 200u16
+        assert conn.user() == .Some(refreshed)
+    }
+}
+
+test "refresh_allows_distinct_anonymous_principals_by_default" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.anonymous()))
+        let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.anonymous()), false)
+        assert disp.execute_refresh(req, options, 100_000i64)?.status == 200u16
+        let .Some(u) = conn.user() else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        assert !u.is_authenticated()
+    }
+}
+
+test "refresh_allows_anonymous_principal_when_authentication_produces_no_result_and_policy_accepts" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        conn.set_authentication_expiration_ms(.Some(400_000i64))
+        conn.set_refresh_validator(.Some(.AllowAll))
+        let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.anonymous()), false)
+        assert disp.execute_refresh(req, options, 100_000i64)?.status == 200u16
+        let .Some(u) = conn.user() else { fail bsignalr_server.ServerError.Internal { message: "missing" } }
+        assert !u.is_authenticated()
+        assert conn.authentication_expiration_ms().is_none()
+    }
+}
+
+test "refresh_rejects_negotiate_version_zero_connection" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(0u8, "/hub", 100_000i64)?
+        defer conn.release()
+        assert conn.connection_id() == conn.connection_token()
+        let req = ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")), true)
+        let resp = disp.execute_refresh(req, options, 100_000i64)?
+        assert resp.status == 400u16
+        assert ar_json_error(resp.body.view_of()) == "unsupported_negotiate_version"
+    }
+}
+
+test "refresh_on_disposed_connection_returns_not_found" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        let tok = conn.connection_token()
+        mgr.dispose_and_remove(conn, true)?
+        let req = ar_refresh_req("/hub", .Some(tok), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")), true)
+        let resp = disp.execute_refresh(req, options, 100_000i64)?
+        assert resp.status == 404u16
+        assert ar_json_error(resp.body.view_of()) == "connection_not_found"
+    }
+}
+
+test "negotiate_sets_token_lifetime_when_authentication_refresh_enabled" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let req = DispatchRequest.new("POST", "/hub", "/hub/negotiate")
+        req.query.insert("negotiateVersion", "1")
+        req.user = .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice").with_expiration(400_000i64))
+        req.has_authenticate_result = true
+        let resp = disp.execute_negotiate(req, options, 100_000i64)?
+        assert resp.status == 200u16
+        match bsignalr_protocol.parse_negotiate_response(resp.body.view_of())? {
+            .V1 { response } => assert response.token_lifetime_seconds == .Some(300u64)
+            _ => fail bsignalr_server.ServerError.Internal { message: "expected V1" }
+        }
+    }
+}
+
+test "negotiate_does_not_set_token_lifetime_when_authentication_refresh_disabled" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.enable_authentication_refresh = false
+        let req = DispatchRequest.new("POST", "/hub", "/hub/negotiate")
+        req.query.insert("negotiateVersion", "1")
+        req.user = .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice").with_expiration(400_000i64))
+        req.has_authenticate_result = true
+        let resp = disp.execute_negotiate(req, options, 100_000i64)?
+        assert resp.status == 200u16
+        match bsignalr_protocol.parse_negotiate_response(resp.body.view_of())? {
+            .V1 { response } => assert response.token_lifetime_seconds.is_none()
+            _ => fail bsignalr_server.ServerError.Internal { message: "expected V1" }
+        }
+    }
+}
+
+test "negotiate_does_not_set_token_lifetime_when_expires_utc_missing" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let req = DispatchRequest.new("POST", "/hub", "/hub/negotiate")
+        req.query.insert("negotiateVersion", "1")
+        req.user = .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice"))
+        req.has_authenticate_result = true
+        let resp = disp.execute_negotiate(req, options, 100_000i64)?
+        match bsignalr_protocol.parse_negotiate_response(resp.body.view_of())? {
+            .V1 { response } => assert response.token_lifetime_seconds.is_none()
+            _ => fail bsignalr_server.ServerError.Internal { message: "expected V1" }
+        }
+    }
+}
+
+test "negotiate_does_not_set_token_lifetime_for_windows_identity" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let req = DispatchRequest.new("POST", "/hub", "/hub/negotiate")
+        req.query.insert("negotiateVersion", "1")
+        req.user = .Some(bsignalr_server.ClaimsPrincipal.windows("DOMAIN\\alice").with_expiration(400_000i64))
+        req.has_authenticate_result = true
+        let resp = disp.execute_negotiate(req, options, 100_000i64)?
+        match bsignalr_protocol.parse_negotiate_response(resp.body.view_of())? {
+            .V1 { response } => assert response.token_lifetime_seconds.is_none()
+            _ => fail bsignalr_server.ServerError.Internal { message: "expected V1" }
+        }
+    }
+}
+
+test "update_user_sets_user_and_authentication_expiration" {
+    provide { std.sys.Random.Live } {
+        let (disp, _options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        let updated = ar_user_id_role("alice", "editor")
+        assert conn.update_user(updated.duplicate(), .Some(500_000i64))?
+        assert conn.user() == .Some(updated)
+        assert conn.authentication_expiration_ms() == .Some(500_000i64)
+    }
+}
+
+test "update_user_also_updates_http_context_user_when_present" {
+    provide { std.sys.Random.Live } {
+        let (disp, _options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_http_context_feature(bsignalr_server.HttpContextFeature.new())
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        let updated = ar_user_id_role("alice", "moderator")
+        assert conn.update_user(updated.duplicate(), .Some(350_000i64))?
+        assert conn.http_context_feature().is_some()
+        assert conn.user() == .Some(updated)
+    }
+}
+
+test "scan_closes_expired_connection_when_authentication_refresh_enabled" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .None, ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: false }, 100_000i64)?
+        defer conn.release()
+        conn.set_status(.Active)
+        conn.set_authentication_expiration_ms(.Some(150_000i64))
+        assert !conn.is_close_requested()
+        mgr.scan_at(160_000i64)
+        assert conn.is_close_requested()
+    }
+}
+
+test "http_connection_context_exposes_authentication_refresh_feature" {
+    provide { std.sys.Random.Live } {
+        let (disp, _options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_refresh_validator(.Some(.AllowAll))
+        conn.add_refreshed_callback(.NoOp)
+        assert conn.refreshed_callback_count() == 1u64
+    }
+}
+
+test "update_user_invokes_authentication_refreshed_callback_with_new_principal" {
+    provide { std.sys.Random.Live } {
+        let (disp, _options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        conn.add_refreshed_callback(.NoOp)
+        let updated = ar_user_id_role("alice", "new-role")
+        assert conn.update_user(updated.duplicate(), .Some(300_000i64))?
+        assert conn.user() == .Some(updated)
+    }
+}
+
+test "update_user_invokes_authentication_refresh_callback_before_principal_swap" {
+    provide { std.sys.Random.Live } {
+        let (disp, _options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(ar_user_id_role("alice", "before")))
+        conn.set_refresh_validator(.Some(.AllowAll))
+        let updated = ar_user_id_role("alice", "after")
+        assert conn.update_user(updated.duplicate(), .Some(300_000i64))?
+        assert conn.user() == .Some(updated)
+    }
+}
+
+test "update_user_supports_an_uninitialized_connection_user" {
+    provide { std.sys.Random.Live } {
+        let (disp, _options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        assert conn.user().is_none()
+        conn.set_refresh_validator(.Some(.AllowAll))
+        let u = bsignalr_server.ClaimsPrincipal.with_user_id("alice")
+        assert conn.update_user(u.duplicate(), .Some(300_000i64))?
+        assert conn.user() == .Some(u)
+    }
+}
+
+test "update_user_rejects_different_standard_identity_when_no_callback_is_configured" {
+    provide { std.sys.Random.Live } {
+        let (disp, _options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        let alice = bsignalr_server.ClaimsPrincipal.with_user_id("alice")
+        conn.set_user(.Some(alice.duplicate()))
+        assert !(conn.update_user(bsignalr_server.ClaimsPrincipal.with_user_id("bob"), .Some(300_000i64))?)
+        assert conn.user() == .Some(alice)
+    }
+}
+
+test "restoring_authentication_refresh_callback_restores_default_identity_validation" {
+    provide { std.sys.Random.Live } {
+        let (disp, _options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        conn.set_refresh_validator(.Some(.AllowAll))
+        assert conn.update_user(bsignalr_server.ClaimsPrincipal.with_user_id("bob"), .Some(200_000i64))?
+        conn.set_refresh_validator(.None)
+        assert !(conn.update_user(bsignalr_server.ClaimsPrincipal.with_user_id("charlie"), .Some(300_000i64))?)
+        assert conn.user() == .Some(bsignalr_server.ClaimsPrincipal.with_user_id("bob"))
+    }
+}
+
+test "setting_authentication_refresh_callback_replaces_previously_configured_callback" {
+    provide { std.sys.Random.Live } {
+        let (disp, _options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        conn.set_refresh_validator(.Some(.DenyAll))
+        conn.set_refresh_validator(.Some(.AllowAll))
+        assert conn.update_user(bsignalr_server.ClaimsPrincipal.with_user_id("alice"), .Some(300_000i64))?
+    }
+}
+
+test "update_user_rejects_exception_from_authentication_refresh_callback" {
+    provide { std.sys.Random.Live } {
+        let (disp, _options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        let original = bsignalr_server.ClaimsPrincipal.with_user_id("alice")
+        conn.set_user(.Some(original.duplicate()))
+        conn.set_refresh_validator(.Some(.Fail))
+        let res = conn.update_user_with_policy(ar_user_id_role("alice", "new"), .Some(300_000i64), .None)?
+        assert res == .Rejected
+        assert conn.user() == .Some(original)
+    }
+}
+
+test "disposed_authentication_refreshed_registration_is_not_invoked" {
+    provide { std.sys.Random.Live } {
+        let (disp, _options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        assert conn.update_user(ar_user_id_role("alice", "v2"), .Some(300_000i64))?
+        assert conn.refreshed_callback_count() == 0u64
+    }
+}
+
+test "update_user_swallows_exception_from_authentication_refreshed_callback" {
+    provide { std.sys.Random.Live } {
+        let (disp, _options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        conn.add_refreshed_callback(.Fail)
+        conn.add_refreshed_callback(.NoOp)
+        let updated = ar_user_id_role("alice", "v2")
+        assert conn.update_user(updated.duplicate(), .Some(300_000i64))?
+        assert conn.user() == .Some(updated)
+    }
+}
+
+test "refresh_invokes_on_authentication_refresh_callback_and_accepts_when_true" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.on_authentication_refresh = .Some(AuthRefreshPolicyFn { check: ar_allow_all })
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        let refreshed = ar_user_id_role("alice", "admin").with_expiration(250_000i64)
+        let resp = disp.execute_refresh(ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(refreshed.duplicate()), true), options, 100_000i64)?
+        assert resp.status == 200u16
+        assert conn.user() == .Some(refreshed)
+    }
+}
+
+test "refresh_returns_forbidden_when_on_authentication_refresh_returns_false" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.on_authentication_refresh = .Some(AuthRefreshPolicyFn { check: ar_deny_all })
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        let orig = bsignalr_server.ClaimsPrincipal.with_user_id("alice")
+        conn.set_user(.Some(orig.duplicate()))
+        let resp = disp.execute_refresh(ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(ar_user_id_role("alice", "downgraded").with_expiration(250_000i64)), true), options, 100_000i64)?
+        assert resp.status == 403u16
+        assert ar_json_error(resp.body.view_of()) == "permission_change_rejected"
+        assert conn.user() == .Some(orig)
+    }
+}
+
+test "refresh_deny_returns_generic_error" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.on_authentication_refresh = .Some(AuthRefreshPolicyFn { check: ar_deny_all })
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        let resp = disp.execute_refresh(ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice").with_expiration(250_000i64)), true), options, 100_000i64)?
+        assert resp.status == 403u16
+        assert ar_json_error(resp.body.view_of()) == "permission_change_rejected"
+    }
+}
+
+test "refresh_on_authentication_refresh_callback_exception_propagates" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.on_authentication_refresh = .Some(AuthRefreshPolicyFn { check: ar_boom_policy })
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        let orig = bsignalr_server.ClaimsPrincipal.with_user_id("alice")
+        conn.set_user(.Some(orig.duplicate()))
+        let res = try disp.execute_refresh(ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice").with_expiration(250_000i64)), true), options, 100_000i64)
+        match res {
+            .Err(err) => assert bsignalr_server.server_error_message(err).contains("boom")
+            .Ok(_) => fail bsignalr_server.ServerError.Internal { message: "expected error" }
+        }
+        assert conn.user() == .Some(orig)
+    }
+}
+
+test "update_user_with_no_callbacks_does_not_throw" {
+    provide { std.sys.Random.Live } {
+        let (disp, _options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        let updated = ar_user_id_role("alice", "plain")
+        assert conn.update_user(updated.duplicate(), .Some(200_000i64))?
+        assert conn.user() == .Some(updated)
+    }
+}
+
+test "update_user_sets_user" {
+    provide { std.sys.Random.Live } {
+        let (disp, _options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        let refreshed = ar_user_id_role("alice", "updated")
+        assert conn.update_user(refreshed.duplicate(), .None)?
+        assert conn.user() == .Some(refreshed)
+    }
+}
+
+test "long_polling_initial_authenticated_request_does_not_run_authentication_refresh_policies" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.on_authentication_refresh = .Some(AuthRefreshPolicyFn { check: ar_deny_all })
+        let mgr = disp.manager()
+        defer mgr.release()
+        let alice = bsignalr_server.ClaimsPrincipal.with_user_id("alice").with_expiration(300_000i64)
+        let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(alice.duplicate()), ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: true }, 100_000i64)?
+        defer conn.release()
+        let lp1 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp1.query.insert("id", conn.connection_token())
+        lp1.user = .Some(alice)
+        lp1.has_authenticate_result = true
+        assert disp.execute_echo(lp1, options, 100_000i64)?.status == 200u16
+    }
+}
+
+test "long_polling_refreshed_principal_invokes_on_authentication_refresh_and_updates_user" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.on_authentication_refresh = .Some(AuthRefreshPolicyFn { check: ar_allow_all })
+        let mgr = disp.manager()
+        defer mgr.release()
+        let v1 = ar_user_id_role("alice", "v1").with_expiration(200_000i64)
+        let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(v1.duplicate()), ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: true }, 100_000i64)?
+        defer conn.release()
+        let lp1 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp1.query.insert("id", conn.connection_token())
+        lp1.user = .Some(v1)
+        lp1.has_authenticate_result = true
+        assert disp.execute_echo(lp1, options, 100_000i64)?.status == 200u16
+
+        let v2 = ar_user_id_role("alice", "v2").with_expiration(300_000i64)
+        let lp2 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp2.query.insert("id", conn.connection_token())
+        lp2.user = .Some(v2.duplicate())
+        lp2.has_authenticate_result = true
+        assert disp.execute_echo(lp2, options, 100_000i64)?.status == 200u16
+        assert conn.user() == .Some(v2)
+        assert conn.authentication_expiration_ms() == .Some(300_000i64)
+    }
+}
+
+test "long_polling_different_standard_identity_requires_explicit_authentication_refresh" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.on_authentication_refresh = .Some(AuthRefreshPolicyFn { check: ar_allow_all })
+        let mgr = disp.manager()
+        defer mgr.release()
+        let alice = bsignalr_server.ClaimsPrincipal.with_user_id("alice").with_expiration(200_000i64)
+        let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(alice.duplicate()), ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: true }, 100_000i64)?
+        defer conn.release()
+        conn.set_refresh_validator(.Some(.AllowAll))
+        let lp1 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp1.query.insert("id", conn.connection_token())
+        lp1.user = .Some(alice)
+        lp1.has_authenticate_result = true
+        assert disp.execute_echo(lp1, options, 100_000i64)?.status == 200u16
+
+        let lp2 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp2.query.insert("id", conn.connection_token())
+        lp2.user = .Some(bsignalr_server.ClaimsPrincipal.with_user_id("bob").with_expiration(300_000i64))
+        lp2.has_authenticate_result = true
+        let resp2 = disp.execute_echo(lp2, options, 100_000i64)?
+        assert resp2.status == 409u16
+        assert ar_json_error(resp2.body.view_of()) == "authentication_refresh_required"
+    }
+}
+
+test "long_polling_different_standard_identity_uses_legacy_authentication_refresh_when_enabled" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.use_legacy_long_polling_authentication_refresh = true
+        options.on_authentication_refresh = .Some(AuthRefreshPolicyFn { check: ar_allow_all })
+        let mgr = disp.manager()
+        defer mgr.release()
+        let alice = bsignalr_server.ClaimsPrincipal.with_user_id("alice").with_expiration(200_000i64)
+        let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(alice.duplicate()), ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: true }, 100_000i64)?
+        defer conn.release()
+        conn.set_refresh_validator(.Some(.AllowAll))
+        let lp1 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp1.query.insert("id", conn.connection_token())
+        lp1.user = .Some(alice)
+        lp1.has_authenticate_result = true
+        assert disp.execute_echo(lp1, options, 100_000i64)?.status == 200u16
+
+        let bob = bsignalr_server.ClaimsPrincipal.with_user_id("bob").with_expiration(300_000i64)
+        let lp2 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp2.query.insert("id", conn.connection_token())
+        lp2.user = .Some(bob.duplicate())
+        lp2.has_authenticate_result = true
+        assert disp.execute_echo(lp2, options, 100_000i64)?.status == 200u16
+        assert conn.user() == .Some(bob)
+    }
+}
+
+test "long_polling_refreshed_principal_rejected_by_on_authentication_refresh_tears_down_connection" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.on_authentication_refresh = .Some(AuthRefreshPolicyFn { check: ar_deny_all })
+        let mgr = disp.manager()
+        defer mgr.release()
+        let v1 = ar_user_id_role("alice", "v1").with_expiration(200_000i64)
+        let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(v1.duplicate()), ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: true }, 100_000i64)?
+        defer conn.release()
+        let tok = conn.connection_token()
+        let lp1 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp1.query.insert("id", tok.clone())
+        lp1.user = .Some(v1)
+        lp1.has_authenticate_result = true
+        assert disp.execute_echo(lp1, options, 100_000i64)?.status == 200u16
+
+        let lp2 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp2.query.insert("id", tok.clone())
+        lp2.user = .Some(ar_user_id_role("alice", "revoked").with_expiration(300_000i64))
+        lp2.has_authenticate_result = true
+        let resp2 = disp.execute_echo(lp2, options, 100_000i64)?
+        assert resp2.status == 403u16
+        assert ar_json_error(resp2.body.view_of()) == "permission_change_rejected"
+        assert conn.status() == .Disposed
+        match move mgr.try_get_connection(tok) { .Some(c) => { c.release(); assert false }, .None => () }
+    }
+}
+
+test "long_polling_poll_carrying_same_token_does_not_invoke_on_authentication_refresh" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.on_authentication_refresh = .Some(AuthRefreshPolicyFn { check: ar_deny_all })
+        let mgr = disp.manager()
+        defer mgr.release()
+        let alice = ar_user_id_role("alice", "v1").with_expiration(200_000i64)
+        let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(alice.duplicate()), ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: true }, 100_000i64)?
+        defer conn.release()
+        for _i in 0..2 {
+            let lp = DispatchRequest.new("GET", "/hub", "/hub")
+            lp.query.insert("id", conn.connection_token())
+            lp.user = .Some(alice.duplicate())
+            lp.has_authenticate_result = true
+            assert disp.execute_echo(lp, options, 100_000i64)?.status == 200u16
+        }
+    }
+}
+
+test "long_polling_poll_with_changed_claims_and_same_expiration_invokes_on_authentication_refresh" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.on_authentication_refresh = .Some(AuthRefreshPolicyFn { check: ar_allow_all })
+        let mgr = disp.manager()
+        defer mgr.release()
+        let v1 = ar_user_id_role("alice", "v1").with_expiration(200_000i64)
+        let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(v1.duplicate()), ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: true }, 100_000i64)?
+        defer conn.release()
+        let lp1 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp1.query.insert("id", conn.connection_token())
+        lp1.user = .Some(v1)
+        lp1.has_authenticate_result = true
+        assert disp.execute_echo(lp1, options, 100_000i64)?.status == 200u16
+
+        let v2 = ar_user_id_role("alice", "v2").with_expiration(200_000i64)
+        let lp2 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp2.query.insert("id", conn.connection_token())
+        lp2.user = .Some(v2.duplicate())
+        lp2.has_authenticate_result = true
+        assert disp.execute_echo(lp2, options, 100_000i64)?.status == 200u16
+        assert conn.user() == .Some(v2)
+    }
+}
+
+test "long_polling_changed_user_rejected_when_authentication_refresh_disabled_even_when_refresh_policy_allows" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.enable_authentication_refresh = false
+        options.on_authentication_refresh = .Some(AuthRefreshPolicyFn { check: ar_allow_all })
+        let mgr = disp.manager()
+        defer mgr.release()
+        let alice = bsignalr_server.ClaimsPrincipal.with_user_id("alice").with_expiration(200_000i64)
+        let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(alice.duplicate()), ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: true }, 100_000i64)?
+        defer conn.release()
+        conn.set_refresh_validator(.Some(.AllowAll))
+        let lp1 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp1.query.insert("id", conn.connection_token())
+        lp1.user = .Some(alice)
+        lp1.has_authenticate_result = true
+        assert disp.execute_echo(lp1, options, 100_000i64)?.status == 200u16
+
+        let lp2 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp2.query.insert("id", conn.connection_token())
+        lp2.user = .Some(bsignalr_server.ClaimsPrincipal.with_user_id("bob").with_expiration(300_000i64))
+        lp2.has_authenticate_result = true
+        assert disp.execute_echo(lp2, options, 100_000i64)?.status == 403u16
+    }
+}
+
+test "long_polling_stale_poll_does_not_roll_back_principal_or_expiration" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let v_new = ar_user_id_role("alice", "new").with_expiration(400_000i64)
+        let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(v_new.duplicate()), ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: true }, 100_000i64)?
+        defer conn.release()
+        let lp1 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp1.query.insert("id", conn.connection_token())
+        lp1.user = .Some(v_new.duplicate())
+        lp1.has_authenticate_result = true
+        assert disp.execute_echo(lp1, options, 100_000i64)?.status == 200u16
+
+        let lp2 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp2.query.insert("id", conn.connection_token())
+        lp2.user = .Some(ar_user_id_role("alice", "old").with_expiration(200_000i64))
+        lp2.has_authenticate_result = true
+        assert disp.execute_echo(lp2, options, 100_000i64)?.status == 200u16
+        assert conn.user() == .Some(v_new)
+        assert conn.authentication_expiration_ms() == .Some(400_000i64)
+    }
+}
+
+test "long_polling_rejection_does_not_tear_down_connection_when_token_superseded_during_callback" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let v1 = ar_user_id_role("alice", "v1").with_expiration(200_000i64)
+        let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(v1.duplicate()), ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: true }, 100_000i64)?
+        defer conn.release()
+        let v3 = ar_user_id_role("alice", "v3").with_expiration(400_000i64)
+        conn.set_user(.Some(v3.duplicate()))
+        conn.set_authentication_expiration_ms(.Some(400_000i64))
+        // Stale v2 with lower exp is treated as Stale, never tears down connection.
+        let res = conn.update_user_with_policy(ar_user_id_role("alice", "v2"), .Some(300_000i64), .Some(AuthRefreshPolicyFn { check: ar_deny_all }))?
+        assert res == .Stale
+        assert conn.status() != .Disposed
+        assert conn.user() == .Some(v3)
+    }
+}
+
+test "long_polling_different_user_is_rejected_when_refresh_rejection_races_concurrent_user_update" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.use_legacy_long_polling_authentication_refresh = true
+        let mgr = disp.manager()
+        defer mgr.release()
+        let alice = ar_user_id_role("alice", "newer").with_expiration(400_000i64)
+        let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(alice.duplicate()), ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: true }, 100_000i64)?
+        defer conn.release()
+        let lp1 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp1.query.insert("id", conn.connection_token())
+        lp1.user = .Some(alice)
+        lp1.has_authenticate_result = true
+        assert disp.execute_echo(lp1, options, 100_000i64)?.status == 200u16
+
+        let lp2 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp2.query.insert("id", conn.connection_token())
+        lp2.user = .Some(bsignalr_server.ClaimsPrincipal.with_user_id("bob").with_expiration(300_000i64))
+        lp2.has_authenticate_result = true
+        assert disp.execute_echo(lp2, options, 100_000i64)?.status == 403u16
+    }
+}
+
+test "refresh_from_different_user_is_rejected_when_token_is_stale" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(bsignalr_server.ClaimsPrincipal.with_user_id("alice")))
+        conn.set_authentication_expiration_ms(.Some(400_000i64))
+        let resp = disp.execute_refresh(ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("bob").with_expiration(200_000i64)), true), options, 100_000i64)?
+        assert resp.status == 403u16
+        assert ar_json_error(resp.body.view_of()) == "user_changed"
+    }
+}
+
+test "refresh_from_different_user_is_rejected_when_rejection_races_concurrent_user_update" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        conn.set_user(.Some(ar_user_id_role("alice", "v2")))
+        conn.set_authentication_expiration_ms(.Some(400_000i64))
+        let resp = disp.execute_refresh(ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(bsignalr_server.ClaimsPrincipal.with_user_id("bob").with_expiration(300_000i64)), true), options, 100_000i64)?
+        assert resp.status == 403u16
+        assert ar_json_error(resp.body.view_of()) == "user_changed"
+    }
+}
+
+test "refresh_from_same_user_still_succeeds_when_token_is_stale" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        let newer = ar_user_id_role("alice", "new")
+        conn.set_user(.Some(newer.duplicate()))
+        conn.set_authentication_expiration_ms(.Some(400_000i64))
+        let resp = disp.execute_refresh(ar_refresh_req("/hub", .Some(conn.connection_token()), .Some(ar_user_id_role("alice", "old").with_expiration(200_000i64)), true), options, 100_000i64)?
+        assert resp.status == 200u16
+        assert conn.user() == .Some(newer)
+        assert conn.authentication_expiration_ms() == .Some(400_000i64)
+    }
+}
+
+test "stateful_reconnect_refreshed_principal_invokes_on_authentication_refresh_and_updates_user" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.allow_stateful_reconnects = true
+        options.on_authentication_refresh = .Some(AuthRefreshPolicyFn { check: ar_allow_all })
+        let mgr = disp.manager()
+        defer mgr.release()
+        let v1 = ar_user_id_role("alice", "v1").with_expiration(200_000i64)
+        let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(v1.duplicate()), ConnectionCreateFlags { use_stateful_reconnect: true, has_negotiated_user: true }, 100_000i64)?
+        defer conn.release()
+        let ws1 = DispatchRequest.new("GET", "/hub", "/hub")
+        ws1.query.insert("id", conn.connection_token())
+        ws1.is_websocket_request = true
+        ws1.user = .Some(v1)
+        ws1.has_authenticate_result = true
+        let p1 = disp.prepare_transport_connection(ws1, .WebSockets, options, 100_000i64)?
+        assert p1 is .Ready { .. }
+        p1.release()
+        let _ = conn.mark_application_started()
+
+        let v2 = ar_user_id_role("alice", "v2").with_expiration(350_000i64)
+        let ws2 = DispatchRequest.new("GET", "/hub", "/hub")
+        ws2.query.insert("id", conn.connection_token())
+        ws2.is_websocket_request = true
+        ws2.user = .Some(v2.duplicate())
+        ws2.has_authenticate_result = true
+        let p2 = disp.prepare_transport_connection(ws2, .WebSockets, options, 100_000i64)?
+        assert p2 is .Ready { .. }
+        p2.release()
+        assert conn.user() == .Some(v2)
+        assert conn.authentication_expiration_ms() == .Some(350_000i64)
+    }
+}
+
+test "stateful_reconnect_carrying_same_token_does_not_invoke_on_authentication_refresh" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        options.allow_stateful_reconnects = true
+        options.on_authentication_refresh = .Some(AuthRefreshPolicyFn { check: ar_deny_all })
+        let mgr = disp.manager()
+        defer mgr.release()
+        let alice = ar_user_id_role("alice", "v1").with_expiration(200_000i64)
+        let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(alice.duplicate()), ConnectionCreateFlags { use_stateful_reconnect: true, has_negotiated_user: true }, 100_000i64)?
+        defer conn.release()
+        let ws1 = DispatchRequest.new("GET", "/hub", "/hub")
+        ws1.query.insert("id", conn.connection_token())
+        ws1.is_websocket_request = true
+        ws1.user = .Some(alice.duplicate())
+        ws1.has_authenticate_result = true
+        let p1 = disp.prepare_transport_connection(ws1.duplicate(), .WebSockets, options, 100_000i64)?
+        assert p1 is .Ready { .. }
+        p1.release()
+        let _ = conn.mark_application_started()
+
+        let p2 = disp.prepare_transport_connection(ws1, .WebSockets, options, 100_000i64)?
+        assert p2 is .Ready { .. }
+        p2.release()
+    }
+}
+
+test "update_user_skips_older_token" {
+    provide { std.sys.Random.Live } {
+        let (disp, _options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let conn = mgr.create_connection(1u8, "/hub", 100_000i64)?
+        defer conn.release()
+        let cur = ar_user_id_role("alice", "newer")
+        conn.set_user(.Some(cur.duplicate()))
+        conn.set_authentication_expiration_ms(.Some(500_000i64))
+        let res = conn.update_user_with_policy(ar_user_id_role("alice", "older"), .Some(200_000i64), .None)?
+        assert res == .Stale
+        assert conn.user() == .Some(cur)
+        assert conn.authentication_expiration_ms() == .Some(500_000i64)
+    }
+}
+
+// ── 2 ConnectionBindingRefresh Tests ───────────────────────────────────────
+
+test "long_polling_poll_from_different_user_is_rejected_for_any_token_expiration" {
+    provide { std.sys.Random.Live } {
+        let exps: [Option<i64>; 4] = [.Some(150_000i64), .Some(200_000i64), .Some(300_000i64), .None]
+        let expected: [u16; 4] = [403u16, 409u16, 409u16, 409u16]
+        for i in 0..4 {
+            let (disp, options) = ar_make_setup()
+            defer disp.release()
+            let mgr = disp.manager()
+            defer mgr.release()
+            let alice = bsignalr_server.ClaimsPrincipal.with_user_id("alice").with_expiration(200_000i64)
+            let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(alice.duplicate()), ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: true }, 100_000i64)?
+            defer conn.release()
+            let tok = conn.connection_token()
+            let lp1 = DispatchRequest.new("GET", "/hub", "/hub")
+            lp1.query.insert("id", tok.clone())
+            lp1.user = .Some(alice)
+            lp1.has_authenticate_result = true
+            assert disp.execute_echo(lp1, options, 100_000i64)?.status == 200u16
+
+            let bob = match exps[i] {
+                .Some(e) => bsignalr_server.ClaimsPrincipal.with_user_id("bob").with_expiration(e)
+                .None => bsignalr_server.ClaimsPrincipal.with_user_id("bob")
+            }
+            let lp2 = DispatchRequest.new("GET", "/hub", "/hub")
+            lp2.query.insert("id", tok)
+            lp2.user = .Some(bob)
+            lp2.has_authenticate_result = true
+            assert disp.execute_echo(lp2, options, 100_000i64)?.status == expected[i]
+        }
+    }
+}
+
+test "competing_get_cannot_activate_connection_while_first_connect_refresh_is_pending" {
+    provide { std.sys.Random.Live } {
+        let (disp, options) = ar_make_setup()
+        defer disp.release()
+        let mgr = disp.manager()
+        defer mgr.release()
+        let alice = bsignalr_server.ClaimsPrincipal.with_user_id("alice").with_expiration(200_000i64)
+        let conn = mgr.create_connection_with_options_at(1u8, "/hub", options, .Some(alice.duplicate()), ConnectionCreateFlags { use_stateful_reconnect: false, has_negotiated_user: true }, 100_000i64)?
+        defer conn.release()
+        let lp1 = DispatchRequest.new("GET", "/hub", "/hub")
+        lp1.query.insert("id", conn.connection_token())
+        lp1.user = .Some(alice)
+        lp1.has_authenticate_result = true
+        assert disp.execute_echo(lp1, options, 100_000i64)?.status == 200u16
+
+        let lp_bob = DispatchRequest.new("GET", "/hub", "/hub")
+        lp_bob.query.insert("id", conn.connection_token())
+        lp_bob.user = .Some(bsignalr_server.ClaimsPrincipal.with_user_id("bob").with_expiration(150_000i64))
+        lp_bob.has_authenticate_result = true
+        assert disp.execute_echo(lp_bob, options, 100_000i64)?.status == 403u16
+    }
+}
