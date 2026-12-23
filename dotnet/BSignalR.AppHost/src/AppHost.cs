@@ -45,11 +45,11 @@ bool bloodEnabled = ServerSelection.IsEnabled(
 
 if (bloodEnabled)
 {
-  string entryFullPath = Path.Combine(repositoryRoot, BloodBuild.BloodTestServerEntry.Replace('/', Path.DirectorySeparatorChar));
+  string entryFullPath = Path.Combine(repositoryRoot, BloodBuild.BloodTestServerSourcePath.Replace('/', Path.DirectorySeparatorChar));
   if (!File.Exists(entryFullPath))
   {
     throw new FileNotFoundException(
-      $"Blood test server entry not found at '{BloodBuild.BloodTestServerEntry}'. Set BSIGNALR_E2E_SERVERS=dotnet or Servers:Blood=false to run without it.",
+      $"Blood test server entry not found at '{BloodBuild.BloodTestServerSourcePath}'. Set BSIGNALR_E2E_SERVERS=dotnet or Servers:Blood=false to run without it.",
       entryFullPath);
   }
 

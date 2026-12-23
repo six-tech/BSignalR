@@ -81,11 +81,17 @@ public static class BloodBuild
     "artifacts-temp"
   };
 
-  /// <summary>The default Blood test server entry path relative to the repository root.</summary>
-  public const string BloodTestServerEntry = "tests/blood-test-server/src/main.blood";
+  /// <summary>The Blood test server workspace symbol entry.</summary>
+  public const string BloodTestServerEntry = "blood_test_server.main";
 
-  /// <summary>The default Blood interop client entry path relative to the repository root.</summary>
-  public const string BloodInteropClientEntry = "tests/blood-interop-client/src/main.blood";
+  /// <summary>The Blood test server source file path relative to the repository root.</summary>
+  public const string BloodTestServerSourcePath = "tests/blood-test-server/src/main.blood";
+
+  /// <summary>The Blood interop client workspace symbol entry.</summary>
+  public const string BloodInteropClientEntry = "blood_interop_client.main";
+
+  /// <summary>The Blood interop client source file path relative to the repository root.</summary>
+  public const string BloodInteropClientSourcePath = "tests/blood-interop-client/src/main.blood";
 
   /// <summary>Returns the Windows incremental staging directory path.</summary>
   public static string StagingDirectory(string repositoryRoot) =>
@@ -122,21 +128,21 @@ public static class BloodBuild
       : throw new ArgumentException($"Unsupported Blood build profile '{raw}'. Expected 'release' or 'dev'.", nameof(configuredProfile));
   }
 
-  /// <summary>Creates a deterministic <c>blood build</c> invocation plan for the target OS.</summary>
+  /// <summary>Creates a deterministic <c>blood build</c> invocation plan for a workspace symbol entry.</summary>
   public static BloodBuildPlan CreatePlan(
     string repositoryRoot,
-    string entryPath,
+    string entrySymbol,
     string outputPath,
     string? profile = null,
     bool? isWindows = null)
   {
     ArgumentException.ThrowIfNullOrWhiteSpace(repositoryRoot);
-    ArgumentException.ThrowIfNullOrWhiteSpace(entryPath);
+    ArgumentException.ThrowIfNullOrWhiteSpace(entrySymbol);
     ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
 
     bool effectiveWindows = isWindows ?? OperatingSystem.IsWindows();
     string effectiveProfile = ResolveProfile(profile);
-    string normalizedEntry = entryPath.Replace('\\', '/');
+    string normalizedEntry = entrySymbol.Trim();
     string resolvedOutput = Path.IsPathRooted(outputPath)
       ? outputPath
       : Path.GetFullPath(Path.Combine(repositoryRoot, outputPath));
@@ -239,21 +245,15 @@ public static class BloodBuild
     return false;
   }
 
-  /// <summary>Builds a Blood entry point and returns the output executable path.</summary>
+  /// <summary>Builds a Blood workspace symbol entry and returns the output executable path.</summary>
   public static async Task<string> BuildAsync(
     string repositoryRoot,
-    string entryPath,
+    string entrySymbol,
     string outputPath,
     string? profile = null,
     CancellationToken cancellationToken = default)
   {
-    BloodBuildPlan plan = CreatePlan(repositoryRoot, entryPath, outputPath, profile);
-    string fullEntry = Path.Combine(repositoryRoot, entryPath.Replace('/', Path.DirectorySeparatorChar));
-    if (!File.Exists(fullEntry))
-    {
-      throw new FileNotFoundException($"Blood entry file not found: {entryPath}", fullEntry);
-    }
-
+    BloodBuildPlan plan = CreatePlan(repositoryRoot, entrySymbol, outputPath, profile);
     string? outputDir = Path.GetDirectoryName(plan.OutputPath);
     if (!string.IsNullOrEmpty(outputDir))
     {
@@ -263,6 +263,7 @@ public static class BloodBuild
     await _workspaceGate.WaitAsync(cancellationToken);
     try
     {
+      await using FileStream buildLock = await AcquireCrossProcessLockAsync(repositoryRoot, cancellationToken);
       BloodWorkspaceState state = PrepareWorkspace(repositoryRoot, plan.UsesWindowsStaging);
       if (state.NeedsLock)
       {
@@ -280,6 +281,26 @@ public static class BloodBuild
     finally
     {
       _workspaceGate.Release();
+    }
+  }
+
+  static async Task<FileStream> AcquireCrossProcessLockAsync(string repositoryRoot, CancellationToken cancellationToken)
+  {
+    string lockDir = Path.Combine(repositoryRoot, "artifacts-temp");
+    Directory.CreateDirectory(lockDir);
+    string lockFile = Path.Combine(lockDir, ".blood-build.lock");
+
+    while (true)
+    {
+      cancellationToken.ThrowIfCancellationRequested();
+      try
+      {
+        return new FileStream(lockFile, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+      }
+      catch (IOException)
+      {
+        await Task.Delay(TimeSpan.FromMilliseconds(100), cancellationToken);
+      }
     }
   }
 

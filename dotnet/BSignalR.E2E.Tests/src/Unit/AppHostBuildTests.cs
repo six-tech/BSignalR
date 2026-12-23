@@ -39,9 +39,12 @@ public sealed class AppHostBuildTests
     string root = Path.Combine(Path.GetTempPath(), "bsignalr-plan-test");
     string output = Path.Combine(root, "artifacts-temp", "bin", "blood-test-server");
 
+    Assert.Equal("blood_test_server.main", BloodBuild.BloodTestServerEntry);
+    Assert.Equal("blood_interop_client.main", BloodBuild.BloodInteropClientEntry);
+
     BloodBuildPlan posixPlan = BloodBuild.CreatePlan(
       root,
-      "tests\\blood-test-server\\src\\main.blood",
+      BloodBuild.BloodTestServerEntry,
       output,
       profile: "release",
       isWindows: false);
@@ -49,11 +52,11 @@ public sealed class AppHostBuildTests
     Assert.False(posixPlan.UsesWindowsStaging);
     Assert.Null(posixPlan.StagingRoot);
     Assert.Equal(root, posixPlan.WorkingDirectory);
-    Assert.Equal(["build", "tests/blood-test-server/src/main.blood", "-o", output, "--release"], posixPlan.Arguments);
+    Assert.Equal(["build", "blood_test_server.main", "-o", output, "--release"], posixPlan.Arguments);
 
     BloodBuildPlan winPlan = BloodBuild.CreatePlan(
       root,
-      "tests/blood-interop-client/src/main.blood",
+      BloodBuild.BloodInteropClientEntry,
       output + ".exe",
       profile: "dev",
       isWindows: true);
@@ -61,7 +64,7 @@ public sealed class AppHostBuildTests
     Assert.True(winPlan.UsesWindowsStaging);
     Assert.Equal(Path.Combine(root, "artifacts-temp", "win-ws"), winPlan.StagingRoot);
     Assert.Equal(winPlan.StagingRoot, winPlan.WorkingDirectory);
-    Assert.Equal(["build", "tests/blood-interop-client/src/main.blood", "-o", output + ".exe", "--dev"], winPlan.Arguments);
+    Assert.Equal(["build", "blood_interop_client.main", "-o", output + ".exe", "--dev"], winPlan.Arguments);
   }
 
   [Fact]

@@ -69,6 +69,14 @@ public sealed class AspireEnvironment : IAsyncLifetime, IDisposable
         return _bloodInteropClientPath;
       }
 
+      string sourcePath = Path.Combine(RepositoryRoot, BloodBuild.BloodInteropClientSourcePath.Replace('/', Path.DirectorySeparatorChar));
+      if (!File.Exists(sourcePath))
+      {
+        throw new FileNotFoundException(
+          $"Blood interop client entry not found at '{BloodBuild.BloodInteropClientSourcePath}'.",
+          sourcePath);
+      }
+
       string outputPath = BloodBuild.DefaultOutputPath(RepositoryRoot, "blood-interop-client");
       _bloodInteropClientPath = await BloodBuild.BuildAsync(
         RepositoryRoot,
