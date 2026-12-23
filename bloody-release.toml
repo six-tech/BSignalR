@@ -1,0 +1,176 @@
+# BloodyRelease configuration for BSignalR.
+# Keeps all 33 workspace members aligned on a single vX.Y.Z tag;
+# existing `.github/workflows/release.yml` publishes GitHub Releases.
+
+[workspace]
+allow_dirty = false
+changelog_update = true
+changelog_path = "CHANGELOG.md"
+dependencies_update = true
+git_tag_name = "v{{ version }}"
+git_tag_enable = false
+git_release_enable = false
+pr_name = "chore: release v{{ version }}"
+pr_labels = ["release"]
+verify_check = true
+verify_lint = true
+verify_test = true
+
+[[package]]
+name = "bsignalr_protocol"
+version_group = "bsignalr"
+git_tag_enable = true
+
+[[package]]
+name = "bsignalr_msgpack"
+version_group = "bsignalr"
+
+[[package]]
+name = "bsignalr_server"
+version_group = "bsignalr"
+
+[[package]]
+name = "bsignalr_gen"
+version_group = "bsignalr"
+
+[[package]]
+name = "bsignalr_server_http"
+version_group = "bsignalr"
+
+[[package]]
+name = "bsignalr_client"
+version_group = "bsignalr"
+
+[[package]]
+name = "bsignalr_cloudflare"
+version_group = "bsignalr"
+
+[[package]]
+name = "blood_test_server"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "blood_interop_client"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "bsignalr_perf"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "bsignalr_e2e_scenarios"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_client_01_server"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_client_01_client"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_client_02_server"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_client_02_client"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_client_03_server"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_client_03_client"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_client_04_server"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_client_04_client"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_client_05_server"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_client_05_client"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_server_01_server"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_server_01_client"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_server_02_server"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_server_02_client"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_server_03_server"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_server_03_client"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_server_04_server"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_server_04_client"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_server_05_server"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_server_05_client"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_server_06_server"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "ex_server_06_client"
+version_group = "bsignalr"
+changelog_update = false
