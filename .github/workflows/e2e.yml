@@ -1,0 +1,124 @@
+name: End-to-end (Aspire & .NET Interop)
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  DOTNET_NOLOGO: "true"
+  BSIGNALR_BUILD_PROFILE: release
+
+jobs:
+  interop:
+    name: Bidirectional .NET <-> Blood E2E (Aspire)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Install Aspire CLI
+        run: dotnet tool install --global Aspire.Cli --version 17.0.1
+
+      - name: Ensure Clang 16+
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-v${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o "$tmp/install.sh"
+          sh "$tmp/install.sh" --version "$BLOOD_VERSION"
+
+      - name: Add Blood to PATH & fetch packages
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+          "$HOME/.blood/bin/blood" pkg fetch
+
+      - name: Build .NET solution & run unit tests
+        run: |
+          dotnet build BSignalR.slnx --configuration Release
+          dotnet test dotnet/BSignalR.E2E.Tests --no-build --configuration Release --filter Category=Unit
+
+      - name: Run bidirectional .NET <-> Blood E2E tests via Aspire
+        run: dotnet test dotnet/BSignalR.E2E.Tests --filter Category=E2E --logger "console;verbosity=normal"
+
+      - name: Build & smoke-test all 11 Aspire examples
+        run: |
+          set -euo pipefail
+          for proj in examples/client/*/apphost/AppHost.csproj examples/server/*/apphost/AppHost.csproj; do
+            echo "=== Building $proj ==="
+            dotnet build "$proj" --configuration Release
+          done
+          mkdir -p artifacts-temp/examples-bin
+          for ex in \
+            ex_client_01 ex_client_02 ex_client_03 ex_client_04 ex_client_05 \
+            ex_server_01 ex_server_02 ex_server_03 ex_server_04 ex_server_05 ex_server_06; do
+            echo "=== Building $ex ==="
+            blood build "${ex}_server.main" -o "artifacts-temp/examples-bin/${ex}_server" --dev
+            blood build "${ex}_client.main" -o "artifacts-temp/examples-bin/${ex}_client" --dev
+          done
+          for ex in \
+            ex_client_01 ex_client_02 ex_client_03 ex_client_04 ex_client_05 \
+            ex_server_01 ex_server_02 ex_server_03 ex_server_04 ex_server_05 ex_server_06; do
+            echo "=== Smoke testing $ex ==="
+            PORT=0 "artifacts-temp/examples-bin/${ex}_server" > "artifacts-temp/examples-bin/${ex}.log" 2>&1 &
+            SPID=$!
+            URL=""
+            for i in $(seq 1 60); do
+              if ! kill -0 "$SPID" 2>/dev/null; then
+                cat "artifacts-temp/examples-bin/${ex}.log"
+                exit 1
+              fi
+              LINE=$(grep -m1 '^LISTENING ' "artifacts-temp/examples-bin/${ex}.log" || true)
+              if [ -n "$LINE" ]; then
+                URL="${LINE#LISTENING }"
+                break
+              fi
+              sleep 0.25
+            done
+            if [ -z "$URL" ]; then
+              kill "$SPID" 2>/dev/null || true
+              cat "artifacts-temp/examples-bin/${ex}.log"
+              exit 1
+            fi
+            set +e
+            "artifacts-temp/examples-bin/${ex}_client" --smoke --url "$URL"
+            RC=$?
+            set -e
+            kill "$SPID" 2>/dev/null || true
+            wait "$SPID" 2>/dev/null || true
+            if [ "$RC" -ne 0 ]; then
+              cat "artifacts-temp/examples-bin/${ex}.log"
+              exit "$RC"
+            fi
+          done

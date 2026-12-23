@@ -5,7 +5,7 @@ group: Project
 order: 310
 ---
 
-Every package in BSignalR is verified through the native `blood` CLI without external servers, Docker, or Aspire. Live interoperability suites bind ephemeral IPv4 loopback sockets (`127.0.0.1:0`) with `ListenOptions.reuse_port: false`.
+Every Blood package test suite in BSignalR runs through the native `blood` CLI without external servers or Docker. Live bidirectional `.NET` ↔ Blood interoperability suites and the `11` real-world examples are orchestrated with **Aspire `17.0.1`** (`BSignalR.slnx`, `dotnet/BSignalR.AppHost/`, `dotnet/BSignalR.E2E.Tests/`). Loopback suites bind ephemeral IPv4 sockets (`127.0.0.1:0`) with `ListenOptions.reuse_port: false`.
 
 ## Verification layers
 
@@ -17,6 +17,8 @@ Every package in BSignalR is verified through the native `blood` CLI without ext
 | HTTP/1.1 host suites | `pkg/bsignalr_server_http/tests/` | `HttpConnectionDispatcher`, `HttpConnectionManager`, `/negotiate`, `/refresh`, WebSockets, SSE, Long Polling (`DELETE` -> `202 Accepted`, active poll cancellation -> `204 No Content`), and functional loopback tests (`313` tests). |
 | Client unit & transport tests | `pkg/bsignalr_client/tests/` | Closed `ConnectionStatus` lifecycle + generation gating, `ClientHandler` / `EventStream` (`Channel<HubEvent>`), auth headers/tokens/cookies, reconnect policies, and WS/SSE/LP framing (`187` tests). |
 | Live full-stack loopback E2E | `pkg/bsignalr_client/tests/live_e2e_tests.blood` | `15` real TCP loopback client-to-server scenarios across WebSockets/SSE/Long Polling × JSON/MessagePack, S->C and C->S streaming, callbacks, client results, `/negotiate` v0/v1 + redirect Bearer swap, `/refresh`, stateful replay/dedup, and `bsignalr_gen` hubs. |
+| Aspire bidirectional .NET interop | `dotnet/BSignalR.E2E.Tests/`, `tests/blood-test-server/`, `tests/blood-interop-client/` | Orchestrates `BSignalR.TestService` (ASP.NET Core SignalR `10.0.13`), `BSignalR.TestProxy`, `blood-test-server`, and `blood-interop-client` via Aspire `17.0.1` to test `.NET` client → Blood server, Blood client → `.NET` server, and Blood client → Blood server. |
+| Real-world Aspire examples | `examples/client/01..05-*`, `examples/server/01..06-*` | `11` standalone Aspire-orchestrated real-world Blood examples (`--smoke` CLI mode and live `web/` dashboard). |
 | Docs & link integrity | `docs/scripts/check-links.mjs` | Astro 7 static build, Pagefind search index generation, Shiki `blood` highlighting, Mermaid container rendering, and internal link/anchor verification. |
 
 Total Blood tests at `HEAD`: **`1,048`** (`96` + `29` + `361` + `47` + `313` + `187` + `15`).
