@@ -1344,11 +1344,42 @@ test "e2e_auth_refresh_mid_connection" {
     }
 }
 
+priv fn e2e_ws_drain_non_ping_record(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    mut queued: Vec<str>,
+    max_reads: u64,
+) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    for _r in 0u64..max_reads {
+        if !queued.is_empty() {
+            let first = queued[0].clone()
+            let rest: Vec<str> = []
+            for i in 1u64..queued.len() {
+                rest.push(queued[i].clone())
+            }
+            queued = rest
+            if first != "{\"type\":6}" {
+                return first
+            }
+            continue
+        }
+        let chunk = e2e_ws_read_text(fd, mut rx)?
+        let parts = chunk.split("\x1e")
+        for i in 0u64..parts.len() {
+            let rec = parts[i]
+            if !rec.is_empty() {
+                queued.push(rec.clone())
+            }
+        }
+    }
+    ""
+}
+
 // ===========================================================================
 // 13. Stateful Reconnect: drop active WS, reconnect same token (no re-handshake), replay/dedup
 // ===========================================================================
 priv fn cli_stateful_reconnect(port: u16) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, AccessTokenProvider, ClientHandler, ClientTransport } fails { std.sys.IoError, std.Malformed } {
-    // Part A: Raw wire proof that WS2 with same connectionToken emits Sequence (type 9) without re-handshake.
+    // Part A: Raw wire proof of no re-handshake, unacked replay, duplicate sequenceId drop, and Ack trimming.
     let neg_raw = match e2e_raw_http_or_err(port, "POST /hub/negotiate?negotiateVersion=1&useStatefulReconnect=true HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") { .Ok(s) => s, .Err(e) => return "sr negotiate $e" }
     let parsed_res = try bsignalr_protocol.parse_negotiate_response(e2e_http_body(neg_raw))
     let tok = match parsed_res {
@@ -1359,46 +1390,106 @@ priv fn cli_stateful_reconnect(port: u16) -> str needs { std.sys.Net, std.sys.Cl
         _ => return "expected V1 negotiate response"
     }
 
+    // WS1: handshake + trackable Invocation("replay-1", seq=1) with NO client Ack.
     let (ws1, h1, tr1) = e2e_ws_connect_raw(port, "/hub?id=$tok")?
-    let ws1_ok = try {
-        if !h1.contains("101") { false } else {
+    let ws1_err: str = try {
+        if !h1.contains("101") {
+            "ws1 upgrade failed"
+        } else {
             e2e_ws_send_client_text(ws1, "{\"protocol\":\"json\",\"version\":2}\x1e")?
             let hs_resp = e2e_ws_read_text(ws1, mut tr1)?
-            if hs_resp != "{}\x1e" { false } else {
-                e2e_ws_send_client_text(ws1, "{\"type\":1,\"invocationId\":\"1\",\"target\":\"Echo\",\"arguments\":[\"before\"]}\x1e")?
-                let r1 = e2e_ws_read_text(ws1, mut tr1)?
-                r1.contains("before")
-            }
-        }
-    } catch {
-        std.sys.IoError { .. } => false
-        std.Malformed { .. } => false
-    }
-    // Interrupt active WebSocket abruptly (no Close frame).
-    std.sys.Net.close_quiet(move ws1)
-    if !ws1_ok { return "ws1 initial exchange failed" }
-
-    // Reconnect with same connectionToken and NO re-handshake!
-    let (ws2, h2, tr2) = e2e_ws_connect_raw(port, "/hub?id=$tok")?
-    let seq_ok = try {
-        if !h2.contains("101") { false } else {
-            e2e_ws_send_client_text(ws2, "{\"type\":9,\"sequenceId\":1}\x1e")?
-            let saw_seq = false
-            for _i in 0u64..4u64 {
-                let frame = e2e_ws_read_text(ws2, mut tr2)?
-                if frame.contains("\"type\":9") {
-                    saw_seq = true
-                    break
+            if hs_resp != "{}\x1e" {
+                "ws1 bad handshake: $hs_resp"
+            } else {
+                let q1: Vec<str> = []
+                e2e_ws_send_client_text(ws1, "{\"type\":1,\"invocationId\":\"replay-1\",\"target\":\"Echo\",\"arguments\":[\"unacked-msg\"]}\x1e")?
+                let r1 = e2e_ws_drain_non_ping_record(ws1, mut tr1, mut q1, 8u64)?
+                if !r1.contains("\"invocationId\":\"replay-1\"") || !r1.contains("unacked-msg") {
+                    "ws1 expected replay-1 completion, got '$r1'"
+                } else {
+                    ""
                 }
             }
-            saw_seq
         }
     } catch {
-        std.sys.IoError { .. } => false
-        std.Malformed { .. } => false
+        std.sys.IoError { kind, .. } => "ws1 io error: $kind"
+        std.Malformed { .. } => "ws1 malformed"
+    }
+    // Interrupt active WebSocket abruptly (no RFC 6455 Close frame).
+    std.sys.Net.close_quiet(move ws1)
+    if ws1_err != "" { return ws1_err }
+
+    // WS2: reconnect with same connectionToken (NO re-handshake!).
+    // 1) Expect Sequence(1) + replayed unacked Completion("replay-1", "unacked-msg").
+    // 2) Send Sequence(1) + duplicate seq=1 ("dup-1") + fresh seq=2 ("fresh-2"): dup-1 MUST be dropped!
+    // 3) Send Ack(2) + trackable Echo("ack-sync", seq=3) so Ack(2) is deterministically processed.
+    let (ws2, h2, tr2) = e2e_ws_connect_raw(port, "/hub?id=$tok")?
+    let ws2_err: str = try {
+        if !h2.contains("101") {
+            "ws2 upgrade failed"
+        } else {
+            let q2: Vec<str> = []
+            let rec_seq = e2e_ws_drain_non_ping_record(ws2, mut tr2, mut q2, 8u64)?
+            let rec_replay = e2e_ws_drain_non_ping_record(ws2, mut tr2, mut q2, 8u64)?
+            if !rec_seq.contains("\"type\":9") || !rec_seq.contains("\"sequenceId\":1") {
+                "ws2 expected Sequence(1), got '$rec_seq'"
+            } else if !rec_replay.contains("\"invocationId\":\"replay-1\"") || !rec_replay.contains("unacked-msg") {
+                "ws2 expected replayed unacked replay-1 completion, got '$rec_replay'"
+            } else {
+                // Reset incoming seq cursor to 1 and replay dup-1 (seq=1, duplicate) + fresh-2 (seq=2, new).
+                e2e_ws_send_client_text(ws2, "{\"type\":9,\"sequenceId\":1}\x1e")?
+                e2e_ws_send_client_text(ws2, "{\"type\":1,\"invocationId\":\"dup-1\",\"target\":\"Echo\",\"arguments\":[\"must-be-dropped\"]}\x1e")?
+                e2e_ws_send_client_text(ws2, "{\"type\":1,\"invocationId\":\"fresh-2\",\"target\":\"Echo\",\"arguments\":[\"must-run\"]}\x1e")?
+                let rec_after_dup = e2e_ws_drain_non_ping_record(ws2, mut tr2, mut q2, 8u64)?
+                if rec_after_dup.contains("dup-1") || rec_after_dup.contains("must-be-dropped") {
+                    "ws2 failed to suppress duplicate seq=1 invocation: '$rec_after_dup'"
+                } else if !rec_after_dup.contains("\"invocationId\":\"fresh-2\"") || !rec_after_dup.contains("must-run") {
+                    "ws2 expected fresh-2 completion after dup drop, got '$rec_after_dup'"
+                } else {
+                    // Ack(2) trims replay-1 and fresh-2; ack-sync (seq=3) stays unacked.
+                    e2e_ws_send_client_text(ws2, "{\"type\":8,\"sequenceId\":2}\x1e")?
+                    e2e_ws_send_client_text(ws2, "{\"type\":1,\"invocationId\":\"ack-sync\",\"target\":\"Echo\",\"arguments\":[\"sync-3\"]}\x1e")?
+                    let rec_sync = e2e_ws_drain_non_ping_record(ws2, mut tr2, mut q2, 8u64)?
+                    if !rec_sync.contains("\"invocationId\":\"ack-sync\"") || !rec_sync.contains("sync-3") {
+                        "ws2 expected ack-sync completion, got '$rec_sync'"
+                    } else {
+                        ""
+                    }
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => "ws2 io error: $kind"
+        std.Malformed { .. } => "ws2 malformed"
     }
     std.sys.Net.close_quiet(move ws2)
-    if !seq_ok { return "expected server Sequence frame (type 9) on stateful reconnect WS2" }
+    if ws2_err != "" { return ws2_err }
+
+    // WS3: verify Ack(2) trimmed seq=1 & seq=2 (server emits Sequence(3) and replays ONLY ack-sync).
+    let (ws3, h3, tr3) = e2e_ws_connect_raw(port, "/hub?id=$tok")?
+    let ws3_err: str = try {
+        if !h3.contains("101") {
+            "ws3 upgrade failed"
+        } else {
+            let q3: Vec<str> = []
+            let rec_seq3 = e2e_ws_drain_non_ping_record(ws3, mut tr3, mut q3, 8u64)?
+            let rec_replay3 = e2e_ws_drain_non_ping_record(ws3, mut tr3, mut q3, 8u64)?
+            if !rec_seq3.contains("\"type\":9") || !rec_seq3.contains("\"sequenceId\":3") {
+                "ws3 expected Sequence(3) after Ack(2), got '$rec_seq3'"
+            } else if rec_replay3.contains("replay-1") || rec_replay3.contains("fresh-2") {
+                "ws3 replayed already-acked message: '$rec_replay3'"
+            } else if !rec_replay3.contains("\"invocationId\":\"ack-sync\"") || !rec_replay3.contains("sync-3") {
+                "ws3 expected only unacked ack-sync replay, got '$rec_replay3'"
+            } else {
+                ""
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => "ws3 io error: $kind"
+        std.Malformed { .. } => "ws3 malformed"
+    }
+    std.sys.Net.close_quiet(move ws3)
+    if ws3_err != "" { return ws3_err }
 
     // Part B: SignalRClient drop_transport() + resume_live() keeps same connection_token without re-handshake.
     try {
