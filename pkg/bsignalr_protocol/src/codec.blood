@@ -92,10 +92,10 @@ pub fn InboundMessage.message_type(m: InboundMessage) -> MessageType {
 /// Splits a JSON text frame into its non-empty `0x1E`-delimited records.
 pub fn json_records(frame: str) -> Vec<str> {
     let out: Vec<str> = []
-    let bytes = std.bytes.of_str(frame)
+    let bytes: [u8] = frame
     let pos: u64 = 0
     while pos < bytes.len() {
-        match slice_find_byte(bytes.view_of(), pos, RECORD_SEPARATOR_BYTE) {
+        match slice_find_byte(bytes, pos, RECORD_SEPARATOR_BYTE) {
             .Some(sep) => {
                 if sep > pos {
                     out.push(frame[pos..sep].clone())
@@ -303,7 +303,7 @@ priv fn decode_json_doc(doc: std.json.Cursor, bytes: [u8]) -> InboundMessage fai
         fail protocol_err("cannot parse the message: expected a JSON object")
     }
 
-    let seen: Set<str> = Set.new()
+    let seen_mask: u16 = 0
     let has_type = false
     let kind_code: u64 = 0
     let headers: Map<str, str> = Map.new()
@@ -330,25 +330,12 @@ priv fn decode_json_doc(doc: std.json.Cursor, bytes: [u8]) -> InboundMessage fai
         let .Some(f) = next else {
             break
         }
-        let key = try {
-            std.json.key_str(f.key_raw)?
-        } catch {
-            e => fail protocol_err("cannot parse the message: ${e.format()}")
-        }
-        if key == "type" || key == "headers" || key == "invocationId" || key == "target"
-            || key == "arguments" || key == "item" || key == "result" || key == "error"
-            || key == "allowReconnect" || key == "streamIds" || key == "sequenceId" {
-            if seen.contains(key.clone()) {
-                fail protocol_err("duplicate property in message: $key")
+        if f.key_eq("type") {
+            if (seen_mask & 1u16) != 0 {
+                fail protocol_err("duplicate property in message: type")
             }
-            seen.insert(key.clone())
-        }
-        let vk = try {
-            f.value.kind()?
-        } catch {
-            e => fail protocol_err("cannot parse the message: ${e.format()}")
-        }
-        if key == "type" {
+            seen_mask = seen_mask | 1u16
+            let vk = try { f.value.kind()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
             if vk != .Number {
                 fail protocol_err("cannot parse the message: expected 'type' to be an integer")
             }
@@ -359,34 +346,69 @@ priv fn decode_json_doc(doc: std.json.Cursor, bytes: [u8]) -> InboundMessage fai
             }
             kind_code = code
             has_type = true
-        } else if key == "headers" {
-            if vk != .Null {
-                headers = parse_json_headers(f.value)?
+        } else if f.key_eq("invocationId") {
+            if (seen_mask & 2u16) != 0 {
+                fail protocol_err("duplicate property in message: invocationId")
             }
-        } else if key == "invocationId" {
+            seen_mask = seen_mask | 2u16
+            let vk = try { f.value.kind()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
             if vk == .Str {
                 let s = try { f.value.as_str()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
                 invocation_id = .Some(s)
             } else if vk != .Null {
                 fail protocol_err("cannot parse the message: expected 'invocationId' to be a string")
             }
-        } else if key == "target" {
+        } else if f.key_eq("target") {
+            if (seen_mask & 4u16) != 0 {
+                fail protocol_err("duplicate property in message: target")
+            }
+            seen_mask = seen_mask | 4u16
+            let vk = try { f.value.kind()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
             if vk == .Str {
                 let s = try { f.value.as_str()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
                 target = .Some(s)
             } else if vk != .Null {
                 fail protocol_err("cannot parse the message: expected 'target' to be a string")
             }
-        } else if key == "arguments" {
+        } else if f.key_eq("arguments") {
+            if (seen_mask & 8u16) != 0 {
+                fail protocol_err("duplicate property in message: arguments")
+            }
+            seen_mask = seen_mask | 8u16
+            let vk = try { f.value.kind()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
             if vk != .Null {
                 arguments = .Some(parse_json_args(f.value)?)
             }
-        } else if key == "item" {
+        } else if f.key_eq("item") {
+            if (seen_mask & 16u16) != 0 {
+                fail protocol_err("duplicate property in message: item")
+            }
+            seen_mask = seen_mask | 16u16
+            let _vk = try { f.value.kind()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
             item_raw = .Some(raw_cursor_str(f.value)?)
-        } else if key == "result" {
+        } else if f.key_eq("result") {
+            if (seen_mask & 32u16) != 0 {
+                fail protocol_err("duplicate property in message: result")
+            }
+            seen_mask = seen_mask | 32u16
+            let _vk = try { f.value.kind()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
             has_result = true
             result_raw = raw_cursor_str(f.value)?
-        } else if key == "error" {
+        } else if f.key_eq("headers") {
+            if (seen_mask & 64u16) != 0 {
+                fail protocol_err("duplicate property in message: headers")
+            }
+            seen_mask = seen_mask | 64u16
+            let vk = try { f.value.kind()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
+            if vk != .Null {
+                headers = parse_json_headers(f.value)?
+            }
+        } else if f.key_eq("error") {
+            if (seen_mask & 128u16) != 0 {
+                fail protocol_err("duplicate property in message: error")
+            }
+            seen_mask = seen_mask | 128u16
+            let vk = try { f.value.kind()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
             if vk == .Str {
                 let s = try { f.value.as_str()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
                 has_error = true
@@ -394,18 +416,33 @@ priv fn decode_json_doc(doc: std.json.Cursor, bytes: [u8]) -> InboundMessage fai
             } else if vk != .Null {
                 close_field_bad = true
             }
-        } else if key == "allowReconnect" {
+        } else if f.key_eq("allowReconnect") {
+            if (seen_mask & 256u16) != 0 {
+                fail protocol_err("duplicate property in message: allowReconnect")
+            }
+            seen_mask = seen_mask | 256u16
+            let vk = try { f.value.kind()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
             if vk == .Bool {
                 let b = try { f.value.as_bool()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
                 allow_reconnect = .Some(b)
             } else if vk != .Null {
                 close_field_bad = true
             }
-        } else if key == "streamIds" {
+        } else if f.key_eq("streamIds") {
+            if (seen_mask & 512u16) != 0 {
+                fail protocol_err("duplicate property in message: streamIds")
+            }
+            seen_mask = seen_mask | 512u16
+            let vk = try { f.value.kind()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
             if vk != .Null {
                 stream_ids = parse_json_str_array(f.value, "streamIds")?
             }
-        } else if key == "sequenceId" {
+        } else if f.key_eq("sequenceId") {
+            if (seen_mask & 1024u16) != 0 {
+                fail protocol_err("duplicate property in message: sequenceId")
+            }
+            seen_mask = seen_mask | 1024u16
+            let vk = try { f.value.kind()? } catch { e => fail protocol_err("cannot parse the message: ${e.format()}") }
             if vk == .Number {
                 let sq = try {
                     f.value.as_u64()?
@@ -415,6 +452,17 @@ priv fn decode_json_doc(doc: std.json.Cursor, bytes: [u8]) -> InboundMessage fai
                 sequence_id = .Some(sq)
             } else if vk != .Null {
                 fail protocol_err("cannot parse the message: expected 'sequenceId' to be an integer")
+            }
+        } else {
+            let _k = try {
+                std.json.key_str(f.key_raw)?
+            } catch {
+                e => fail protocol_err("cannot parse the message: ${e.format()}")
+            }
+            let _vk = try {
+                f.value.kind()?
+            } catch {
+                e => fail protocol_err("cannot parse the message: ${e.format()}")
             }
         }
     }
@@ -525,8 +573,8 @@ pub fn decode_json(record: str) -> InboundMessage fails { ProtocolError } {
     if !starts_with_json_object(record) {
         fail protocol_err("cannot parse the message: expected a JSON object")
     }
-    let bytes = std.bytes.of_str(record)
-    let outer = std.json.Cursor.new(bytes.view_of())
+    let bytes: [u8] = record
+    let outer = std.json.Cursor.new(bytes)
     let doc_opt = try {
         outer.next_doc()?
     } catch {
@@ -535,7 +583,7 @@ pub fn decode_json(record: str) -> InboundMessage fails { ProtocolError } {
     let .Some(doc) = doc_opt else {
         fail protocol_err("cannot parse the message: expected a JSON object")
     }
-    let decoded = decode_json_doc(doc, bytes.view_of())?
+    let decoded = decode_json_doc(doc, bytes)?
     if !outer.at_end() {
         fail protocol_err("cannot parse the message: unexpected trailing data")
     }

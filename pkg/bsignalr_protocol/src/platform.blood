@@ -41,10 +41,11 @@ pub fn starts_with_json_object(s: str) -> bool {
 
 /// Converts a slice of bytes to an owned `Vec<u8>`.
 pub fn slice_to_vec(bytes: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(bytes.len())
-    for i in 0..bytes.len() {
-        out.push(bytes[i])
+    if bytes.is_empty() {
+        return []
     }
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    out.push_bytes(bytes)
     out
 }
 
@@ -55,16 +56,14 @@ pub fn copy_range(bytes: [u8], from: u64, to: u64) -> Vec<u8> {
     }
     let end: u64 = if to < bytes.len() { to } else { bytes.len() }
     let out: Vec<u8> = Vec.with_capacity(end - from)
-    for i in from..end {
-        out.push(bytes[i])
-    }
+    out.push_bytes(bytes[from..end])
     out
 }
 
 /// Appends all bytes from `src` to `dst`.
 pub fn extend_vec(mut dst: Vec<u8>, src: [u8]) {
-    for i in 0..src.len() {
-        dst.push(src[i])
+    if !src.is_empty() {
+        dst.push_bytes(src)
     }
 }
 
@@ -121,29 +120,22 @@ pub fn sorted_map_keys(m: Map<str, str>) -> Vec<str> {
     keys
 }
 
-/// Returns whether a string contains a given substring byte-exact.
+/// Returns whether a slice contains a given byte, using SIMD `std.bytes.find_byte`.
 pub fn slice_find_byte(bytes: [u8], from: u64, needle: u8) -> Option<u64> {
-    let i: u64 = from
-    while i < bytes.len() {
-        if bytes[i] == needle {
-            return .Some(i)
-        }
-        i += 1
+    if from >= bytes.len() {
+        return .None
     }
-    .None
+    let pos: u64 = std.bytes.find_byte(bytes, from, bytes.len(), needle)
+    if pos < bytes.len() {
+        .Some(pos)
+    } else {
+        .None
+    }
 }
 
 /// Returns whether two byte slices are equal.
 pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    for i in 0..a.len() {
-        if a[i] != b[i] {
-            return false
-        }
-    }
-    true
+    a.len() == b.len() && std.bytes.cmp(a, b) == .Equal
 }
 
 /// Returns a `Vec<u8>` holding the UTF-8 bytes of `s`.

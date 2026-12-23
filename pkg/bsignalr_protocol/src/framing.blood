@@ -104,20 +104,42 @@ pub fn TextRecords.clear(mut r: TextRecords) {
 
 /// Feeds `text` and returns every complete non-empty record, preserving any incomplete remainder.
 pub fn TextRecords.feed(mut r: TextRecords, text: str) -> Vec<str> fails { ProtocolError } {
-    let combined: str = if r.pending.is_empty() {
-        text.clone()
-    } else {
-        let prev: str = std.mem.replace(mut r.pending, "")
-        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prev.len() + text.len())
-        buf.push_str(prev)
-        buf.push_str(text)
-        buf.to_str() ?? ""
-    }
     let out: Vec<str> = []
-    let bytes = std.bytes.of_str(combined)
+    if r.pending.is_empty() {
+        let bytes: [u8] = text
+        let pos: u64 = 0
+        while pos < bytes.len() {
+            match try_parse_text_at(bytes, pos) {
+                .Some(span) => {
+                    let rec_len: u64 = span.end - span.start
+                    if rec_len > 0 {
+                        check_limit(r.limit, rec_len)?
+                        let rec: str = text[span.start..span.end].clone()
+                        out.push(move rec)
+                    }
+                    pos = span.next
+                }
+                .None => {
+                    break
+                }
+            }
+        }
+        let rest_len: u64 = bytes.len() - pos
+        check_limit(r.limit, rest_len)?
+        if rest_len > 0 {
+            r.pending = text[pos..bytes.len()].clone()
+        }
+        return out
+    }
+    let prev: str = std.mem.replace(mut r.pending, "")
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prev.len() + text.len())
+    buf.push_str(prev)
+    buf.push_str(text)
+    let combined: str = buf.to_str() ?? ""
+    let bytes: [u8] = combined
     let pos: u64 = 0
-    while true {
-        match try_parse_text_at(bytes.view_of(), pos) {
+    while pos < bytes.len() {
+        match try_parse_text_at(bytes, pos) {
             .Some(span) => {
                 let rec_len: u64 = span.end - span.start
                 if rec_len > 0 {
@@ -295,16 +317,32 @@ pub fn BinaryRecords.clear(mut r: BinaryRecords) {
 
 /// Feeds `bytes` and returns every complete payload, preserving any incomplete remainder.
 pub fn BinaryRecords.feed(mut r: BinaryRecords, bytes: [u8]) -> Vec<Vec<u8>> fails { ProtocolError } {
-    let buffer: Vec<u8> = if r.pending.is_empty() {
-        slice_to_vec(bytes)
-    } else {
-        let prev = std.mem.replace(mut r.pending, [])
-        let merged: Vec<u8> = Vec.with_capacity(prev.len() + bytes.len())
-        extend_vec(mut merged, prev.view_of())
-        extend_vec(mut merged, bytes)
-        move merged
-    }
     let out: Vec<Vec<u8>> = []
+    if r.pending.is_empty() {
+        let pos: u64 = 0
+        while pos < bytes.len() {
+            let .Some(prefix) = try_parse_varint_at(bytes, pos)? else {
+                break
+            }
+            check_limit(r.limit, prefix.length)?
+            let avail: u64 = bytes.len() - pos
+            if prefix.length > avail - prefix.consumed {
+                break
+            }
+            let start: u64 = pos + prefix.consumed
+            let end: u64 = start + prefix.length
+            out.push(copy_range(bytes, start, end))
+            pos = end
+        }
+        if pos < bytes.len() {
+            r.pending = copy_range(bytes, pos, bytes.len())
+        }
+        return out
+    }
+    let prev = std.mem.replace(mut r.pending, [])
+    let buffer: Vec<u8> = Vec.with_capacity(prev.len() + bytes.len())
+    extend_vec(mut buffer, prev.view_of())
+    extend_vec(mut buffer, bytes)
     let pos: u64 = 0
     let buf_view = buffer.view_of()
     while pos < buf_view.len() {
@@ -321,6 +359,8 @@ pub fn BinaryRecords.feed(mut r: BinaryRecords, bytes: [u8]) -> Vec<Vec<u8>> fai
         out.push(copy_range(buf_view, start, end))
         pos = end
     }
-    r.pending = copy_range(buf_view, pos, buf_view.len())
+    if pos < buf_view.len() {
+        r.pending = copy_range(buf_view, pos, buf_view.len())
+    }
     out
 }
