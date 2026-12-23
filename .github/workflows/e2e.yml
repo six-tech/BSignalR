@@ -35,12 +35,23 @@ jobs:
       - name: Install Aspire CLI
         run: dotnet tool install --global Aspire.Cli --version 17.0.1
 
-      - name: Ensure Clang 16+
+      - name: Ensure Clang 19+ and LLD 19+ (for wasm32-unknown-unknown LLVM 19 IR)
         run: |
-          if ! command -v clang >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y clang
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19
+          sudo ln -sf /usr/bin/clang-19 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-19 /usr/local/bin/clang++
+          if [ -x /usr/bin/wasm-ld-19 ]; then
+            sudo ln -sf /usr/bin/wasm-ld-19 /usr/local/bin/wasm-ld
           fi
+          if [ -x /usr/bin/ld.lld-19 ]; then
+            sudo ln -sf /usr/bin/ld.lld-19 /usr/local/bin/ld.lld
+          fi
+          echo "CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
+          echo "CXX=/usr/bin/clang++-19" >> "$GITHUB_ENV"
           clang --version
+          wasm-ld --version || true
 
       - name: Cache Blood toolchain
         id: blood-cache
