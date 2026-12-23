@@ -1467,3 +1467,85 @@ test "long_polling_delete_cancels_active_poll_with_204_and_returns_202" {
         match move m.try_get_connection(tok) { .Some(c) => { c.release(); assert false }, .None => () }
     }
 }
+
+priv fn reg_custom_headers_auth_hook(req: DispatchRequest) -> (Option<bsignalr_server.ClaimsPrincipal>, bool) {
+    let ok = req.header("X-CUSTOM-REDIRECT") == .Some("target-99")
+        && req.header("origin") == .Some("https://example.test")
+        && req.header("X-Forwarded-For") == .Some("203.0.113.10")
+        && req.header("x-custom-tag") == .Some("alpha, beta")
+        && req.header("COOKIE") == .Some("a=1; b=2")
+    if ok {
+        let p = bsignalr_server.ClaimsPrincipal.authenticated("Header", [
+            bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, "hdr-ok")
+        ])
+        (.Some(p), true)
+    } else {
+        (.None, false)
+    }
+}
+
+priv fn reg_custom_headers_redirect_hook(req: DispatchRequest) -> Option<bsignalr_protocol.NegotiateRedirect> {
+    let .Some(target) = req.header("X-Custom-Redirect") else { return .None }
+    if req.user is .Some(u) {
+        if u.find_first(bsignalr_server.CLAIM_NAME_IDENTIFIER) is .Some(c) {
+            if c.value == "hdr-ok"
+                && req.header("origin") == .Some("https://example.test")
+                && req.header("x-forwarded-for") == .Some("203.0.113.10")
+                && req.header("X-CUSTOM-TAG") == .Some("alpha, beta")
+                && req.header("cookie") == .Some("a=1; b=2")
+            {
+                return .Some(bsignalr_protocol.NegotiateRedirect {
+                    url: "https://redirected.test/$target"
+                    access_token: .Some("tok-hdr")
+                })
+            }
+        }
+    }
+    .None
+}
+
+test "live_custom_http_headers_forwarded_to_hooks_and_merged" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let options = HttpConnectionDispatcherOptions.new()
+        let cfg = SignalRServerConfig.new("/hub", options)
+        cfg.auth_hook = .Some(RequestAuthHook { extract: reg_custom_headers_auth_hook })
+        cfg.redirect_hook = .Some(NegotiateRedirectHook { check: reg_custom_headers_redirect_hook })
+        let mgr = HttpConnectionManager.with_sip_key(ConnectionOptions.new(), e2e_sip_key())
+        let (srv, handle) = BoundSignalRServer.bind(cfg, .Echo, move mgr)?
+        let port = srv.port()
+        let h_cli = srv.handle()
+        handle.release()
+        defer h_cli.release()
+
+        let (ok_srv, cli_err) = scope {
+            let t_cli = fork {
+                defer h_cli.shutdown()
+                let err_opt: Option<str> = try {
+                    let raw = "POST /hub/negotiate?negotiateVersion=1 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: https://example.test\r\nX-Forwarded-For: 203.0.113.10\r\nX-Custom-Redirect:   target-99  \r\nX-Custom-Tag: alpha\r\nX-CUSTOM-TAG: beta\r\nCookie: a=1\r\ncookie: b=2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    let resp = e2e_http_raw(port, raw)?
+                    if !resp.contains("200 OK") {
+                        .Some("expected 200 OK, got $resp")
+                    } else if !resp.contains("https://redirected.test/target-99") {
+                        .Some("custom headers missing or mangled in hooks, got $resp")
+                    } else if !resp.contains("tok-hdr") {
+                        .Some("expected redirect accessToken, got $resp")
+                    } else {
+                        .None
+                    }
+                } catch {
+                    std.sys.IoError { kind, path } => .Some("io error: $kind $path")
+                    std.Malformed { .. } => .Some("malformed utf-8")
+                }
+                err_opt
+            }
+            let srv_opt: Option<()> = try srv.run()
+            let cli_res: Option<str> = match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v
+                .Err { .. } => .Some("client task failed")
+            }
+            (srv_opt.is_some(), cli_res)
+        }
+        assert ok_srv
+        assert cli_err.is_none()
+    }
+}

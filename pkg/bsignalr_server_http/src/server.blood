@@ -756,13 +756,80 @@ priv fn wire_method_str(m: http.Method) -> str {
     }
 }
 
-priv fn span_str(rx: [u8], sp: std.bytes.Span) -> str {
-    let off = sp.off.to_u64()
-    let len = sp.len.to_u64()
-    if off > rx.len() || len > rx.len() - off {
-        return ""
+priv fn trim_ows_range(rx: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s: u64 = start
+    let e: u64 = end
+    while s < e && (rx[s] == 32u8 || rx[s] == 9u8) {
+        s += 1u64
     }
-    (try std.bytes.to_str(rx[off..off + len])).ok() ?? ""
+    while e > s && (rx[e - 1u64] == 32u8 || rx[e - 1u64] == 9u8) {
+        e -= 1u64
+    }
+    (s, e)
+}
+
+priv fn lowercase_ascii_bytes(raw: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+/// Parses every HTTP/1.1 header line within `span` into a lowercase-keyed `Map<str, str>`.
+/// Malformed lines or invalid UTF-8 entries are skipped safely without trapping.
+/// Duplicate headers are combined per RFC 9110 (`"; "` for `cookie`, `", "` otherwise).
+priv fn parse_wire_headers(rx: [u8], span: std.bytes.Span) -> Map<str, str> {
+    let headers: Map<str, str> = Map.new()
+    let off = span.off.to_u64()
+    let len = span.len.to_u64()
+    if len == 0u64 || off > rx.len() || len > rx.len() - off {
+        return headers
+    }
+    let end = off + len
+    let pos: u64 = off
+    while pos < end {
+        let eol: u64 = pos
+        while eol < end && rx[eol] != 10u8 {
+            eol += 1u64
+        }
+        let line_end: u64 = if eol > pos && rx[eol - 1u64] == 13u8 { eol - 1u64 } else { eol }
+        if line_end > pos {
+            let colon: u64 = pos
+            while colon < line_end && rx[colon] != 58u8 {
+                colon += 1u64
+            }
+            if colon > pos && colon < line_end {
+                let (ns, ne) = trim_ows_range(rx, pos, colon)
+                if ne > ns {
+                    let name_buf = lowercase_ascii_bytes(rx[ns..ne])
+                    let name_opt: Option<str> = try std.bytes.to_str(name_buf.view_of())
+                    let (vs, ve) = trim_ows_range(rx, colon + 1u64, line_end)
+                    let val_opt: Option<str> = try std.bytes.to_str(rx[vs..ve])
+                    if name_opt is .Some(name) {
+                        if val_opt is .Some(val) {
+                            let merged: str = match headers.get_view(name) {
+                                .Some(prev) => if name == "cookie" {
+                                    "$prev; $val"
+                                } else {
+                                    "$prev, $val"
+                                }
+                                .None => val
+                            }
+                            headers.insert(name, merged)
+                        }
+                    }
+                }
+            }
+        }
+        pos = if eol < end { eol + 1u64 } else { end }
+    }
+    headers
 }
 
 priv fn build_dispatch_from_wire(
@@ -784,14 +851,7 @@ priv fn build_dispatch_from_wire(
         ""
     }
     let query = parse_query_map(query_str)
-    let headers: Map<str, str> = Map.new()
-    let known = ["accept", "content-type", "connection", "upgrade", "sec-websocket-key", "sec-websocket-protocol", "authorization", "x-signalr-connection-token", "cookie"]
-    for i in 0..known.len() {
-        let name = known[i]
-        if (try http.header(rx, req.head, name)) is .Ok(sp) {
-            headers.insert(name.clone(), span_str(rx, sp))
-        }
-    }
+    let headers = parse_wire_headers(rx, req.head.headers)
     let b_off = req.body.off.to_u64()
     let b_len = req.body.len.to_u64()
     let body: Vec<u8> = if b_off <= rx.len() && b_len <= rx.len() - b_off {
