@@ -1,0 +1,68 @@
+---
+title: Testing
+description: Workspace verification gates, isolated worker stores, upstream ASP.NET Core 797-test parity manifest checks, loopback E2E suites, and documentation verification.
+group: Project
+order: 310
+---
+
+Every package in BSignalR is verified through the native `blood` CLI without external servers, Docker, or Aspire. Live interoperability suites bind ephemeral IPv4 loopback sockets (`127.0.0.1:0`) with `ListenOptions.reuse_port: false`.
+
+## Verification layers
+
+| Layer | Location | What it proves |
+| --- | --- | --- |
+| Wire protocol & parity | `pkg/bsignalr_protocol/tests/`, `pkg/bsignalr_msgpack/tests/` | All 35 upstream unit tests, 80 ASP.NET Core parity vectors (including Base64 MessagePack vectors and 100k-deep array skipping), and deterministic SplitMix64 chunk-split property suites (125 tests total). |
+| Sans-I/O server suites | `pkg/bsignalr_server/tests/` | Deterministic `Tasks.Deterministic` + `SimClock` + `test_support` tests covering `ConnectionMachine`, hubs, groups, streaming, client results, filters, auth refresh, stateful reconnect, `HubLifetimeManager`, `ScaleoutHubLifetimeManager`, and the vendored parity manifest. |
+| Codegen & drift checks | `pkg/bsignalr_gen/tests/` | Positive `*_gen.blood` generation, `--check` drift detection, negative validation diagnostics (generics, case-insensitive overloads), and macro runtime / typed-client parity suites. |
+| HTTP/1.1 host suites | `pkg/bsignalr_server_http/tests/` | `HttpConnectionDispatcher`, `HttpConnectionManager`, `/negotiate`, `/refresh`, WebSockets, SSE, Long Polling (`DELETE` -> `202 Accepted`, poll completion -> `204 No Content`), and functional loopback tests. |
+| Client unit & transport tests | `pkg/bsignalr_client/tests/` | Closed `ConnectionStatus` lifecycle + generation gating, `ClientHandler` / `Channel<HubEvent>`, auth headers/tokens/cookies, reconnect policies, and WS/SSE/LP framing. |
+| Live full-stack loopback E2E | `pkg/bsignalr_client/tests/live_e2e_tests.blood` | Real TCP loopback client-to-server interop across WebSockets/SSE/Long Polling × JSON/MessagePack, S->C and C->S streaming, callbacks, client results, `/negotiate` v0/v1 + redirects, `/refresh`, stateful replay/dedup, and `bsignalr_gen` hubs. |
+| Docs & link integrity | `docs/scripts/check-links.mjs` | Astro 7 static build, Pagefind search index generation, Shiki `blood` highlighting, Mermaid container rendering, and internal link/anchor verification. |
+
+## Standard Blood commands
+
+Always run `blood pkg lock` only when changing dependencies; CI and clean checkouts run `blood pkg fetch` against the committed `package.lock`:
+
+```sh
+blood pkg fetch
+blood check
+blood lint
+blood test --all-reaching
+blood test --release --all-reaching
+```
+
+:::info `blood pkg` and `--db`
+In Blood `0.0.19`, `blood pkg` rejects `--db` because it does not open a store. Parallel workers pass `--db .blood/worker-<name>` only to `check`, `lint`, `test`, and `map`, and remove temporary `.blood/worker-*` stores before final verification against the default `.blood/store`.
+:::
+
+## Upstream parity manifest
+
+`tests/parity/test-parity-manifest.json` is vendored byte-for-byte from `dXn.SignalR v1.2.0` (`e466ef53`) and tracks **797** upstream ASP.NET Core SignalR tests (`dotnet/aspnetcore`). Never alter, delete, or weaken entries in that file.
+
+For tests reading the manifest or fixtures from disk, configure `test_caps: [.Fs, .Env, .Stdio]` in `package.blood` and provide host services explicitly:
+
+```blood
+provide { std.sys.SystemFs, std.sys.SystemStdio } {
+    // read tests/parity/test-parity-manifest.json
+}
+```
+
+## Documentation site checks
+
+Run the same three commands CI executes in `.github/workflows/docs.yml`:
+
+```sh
+pnpm --dir docs install --frozen-lockfile
+pnpm --dir docs build
+pnpm --dir docs check:links
+```
+
+## GitHub Actions CI
+
+`.github/workflows/ci.yml` runs on pushes to `main`, all pull requests, and `workflow_dispatch`:
+
+- Matrix: `ubuntu-24.04` and `macos-15` (Clang 16+ ensured on Linux).
+- Blood version pinned to `BLOOD_VERSION: "0.0.19"` with `~/.blood` cached via `actions/cache@v6`.
+- Runs `blood pkg fetch`, `blood check`, `blood lint`, `blood test --all-reaching`, and `blood test --release --all-reaching`.
+
+See [Releasing](./releasing.md) for tag-driven release verification and [Sans-I/O and parity](../server/sans-io-and-parity.md) for `test_support`.
