@@ -279,14 +279,6 @@ priv fn percentile_nearest_rank(sorted: [f64], quantile: f64) -> f64 {
     if v <= 0.0 { 0.001 } else { round3(v) }
 }
 
-priv fn sleep_ms(ms: u64) needs { std.sys.Poll } {
-    let slot = std.sync.IoSlot.new()
-    let now = std.sync.wait_clock_ns()
-    let t = slot.timer(now + ms * 1_000_000u64)
-    let _w: Option<Option<u32>> = try std.sync.wait_any(mut slot, [t], .None)
-    let _ = try std.sync.IoSlot.close(move slot)
-}
-
 priv fn resolve_build_profile() -> str needs { std.sys.Env } {
     match std.sys.Env.var("BSIGNALR_BUILD_PROFILE") {
         .Some(raw) if bsignalr_protocol.eq_ignore_case(raw.trim(), "dev") => "debug"
@@ -705,44 +697,44 @@ priv fn fan_in_worker(
     service_url: str,
     protocol: bsignalr_protocol.HubProtocolKind,
     scale: Scale,
-    ready_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
+    ready_sink: std.sync.Sink<u8>,
     go_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
-    failed_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
+    done_sink: std.sync.Sink<u8>,
     warmup_total: std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> Result<u64, str>
     needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    let ra = ready_atomic.share()
+    let rs = ready_sink.share()
     let ga = go_atomic.share()
-    let fa = failed_atomic.share()
+    let ds = done_sink.share()
     let wt = warmup_total.share()
-    defer std.sync.Shared.release_atomic<u64>(move ra)
+    defer rs.release()
     defer std.sync.Shared.release_atomic<u64>(move ga)
-    defer std.sync.Shared.release_atomic<u64>(move fa)
+    defer ds.release()
     defer std.sync.Shared.release_atomic<u64>(move wt)
 
     let cfg = match (try make_perf_cfg(service_url, protocol)) {
         .Ok(c) => c
         .Err(e) => {
-            let _ = atomic_add(fa, 1u64, .Release)
+            let _ = rs.try_send(0u8)
             return .Err(e.message)
         }
     }
     let client = match (try bsignalr_client.SignalRClient.new(cfg)) {
         .Ok(c) => move c
         .Err(e) => {
-            let _ = atomic_add(fa, 1u64, .Release)
+            let _ = rs.try_send(0u8)
             return .Err(e.message)
         }
     }
     defer bsignalr_client.SignalRClient.close(move client)
     if (try client.start_live()) is .Err(e) {
-        let _ = atomic_add(fa, 1u64, .Release)
+        let _ = rs.try_send(0u8)
         return .Err(e.message)
     }
     let payload = match (try arg_str(protocol, build_payload_str())) {
         .Ok(p) => p
         .Err(e) => {
-            let _ = atomic_add(fa, 1u64, .Release)
+            let _ = rs.try_send(0u8)
             return .Err(e.message)
         }
     }
@@ -752,13 +744,13 @@ priv fn fan_in_worker(
     let warmup_ns = scale.warmup_ms * 1_000_000u64
     while warmup_calls == 0u64 || (std.perf.now_ns() - warmup_started) < warmup_ns {
         if (try echo_once(mut client, payload)) is .Err(e) {
-            let _ = atomic_add(fa, 1u64, .Release)
+            let _ = rs.try_send(0u8)
             return .Err(e.message)
         }
         warmup_calls += 1u64
     }
     let _ = atomic_add(wt, warmup_calls, .Relaxed)
-    let _ = atomic_add(ra, 1u64, .Release)
+    let _ = rs.try_send(1u8)
 
     loop {
         let state = atomic_load(ga, .Acquire)
@@ -766,16 +758,18 @@ priv fn fan_in_worker(
             break
         }
         if state == 2u64 {
+            let _ = ds.try_send(0u8)
             return .Err("fan-in aborted before timed phase")
         }
-        sleep_ms(1u64)
     }
 
     for _i in 0u64..scale.fan_in_calls {
         if (try echo_once(mut client, payload)) is .Err(e) {
+            let _ = ds.try_send(0u8)
             return .Err(e.message)
         }
     }
+    let _ = ds.try_send(1u8)
     client.disconnect()
     .Ok(scale.fan_in_calls)
 }
@@ -788,32 +782,38 @@ priv fn run_fan_in(
 )
     needs { std.tasks.Tasks, bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio }
     fails { bsignalr_client.Error } {
-    let ready_atomic = std.sync.Shared.new_atomic<u64>(0u64)
+    let ready_ch = std.sync.Channel.new<u8>(scale.fan_in_clients)
+    let ready_sink = ready_ch.sink()
+    let done_ch = std.sync.Channel.new<u8>(scale.fan_in_clients)
+    let done_sink = done_ch.sink()
     let go_atomic = std.sync.Shared.new_atomic<u64>(0u64)
-    let failed_atomic = std.sync.Shared.new_atomic<u64>(0u64)
     let warmup_total = std.sync.Shared.new_atomic<u64>(0u64)
 
     let warmup_started = std.perf.now_ns()
     let (total_calls, timed_ms, cpu_per_op, warmup_ms, err_opt) = scope {
         let tasks: Vec<std.tasks.Task<Result<u64, str>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<u64, str>, std.tasks.NoError>>()
         for _c in 0u64..scale.fan_in_clients {
-            let t = fork { fan_in_worker(service_url, protocol, scale, ready_atomic, go_atomic, failed_atomic, warmup_total) }
+            let t = fork { fan_in_worker(service_url, protocol, scale, ready_sink, go_atomic, done_sink, warmup_total) }
             tasks.push(move t)
         }
         let aborted = false
-        loop {
-            if atomic_load(failed_atomic, .Acquire) > 0u64 {
+        for _c in 0u64..scale.fan_in_clients {
+            let sig = (try ready_ch.recv()).ok() ?? 0u8
+            if sig != 1u8 {
                 aborted = true
-                break
             }
-            if atomic_load(ready_atomic, .Acquire) >= scale.fan_in_clients {
-                break
-            }
-            sleep_ms(1u64)
         }
         let wms = round3(elapsed_ms(warmup_started))
         let timed_started = std.perf.now_ns()
         atomic_store(go_atomic, if aborted { 2u64 } else { 1u64 }, .Release)
+        if !aborted {
+            for _c in 0u64..scale.fan_in_clients {
+                let _ = try done_ch.recv()
+            }
+        }
+        let tms = round3(elapsed_ms(timed_started))
+        let expected_calls = scale.fan_in_clients * scale.fan_in_calls
+        let cpu = us_per_op(timed_started, expected_calls)
         let calls: u64 = 0u64
         let first_err: Option<str> = .None
         for t in move tasks {
@@ -822,15 +822,17 @@ priv fn run_fan_in(
                 .Err(e) => if first_err is .None { first_err = .Some(e) }
             }
         }
-        let tms = round3(elapsed_ms(timed_started))
-        let cpu = us_per_op(timed_started, calls)
         (calls, tms, cpu, wms, first_err)
     }
 
     let warmup_calls = atomic_load(warmup_total, .Relaxed)
-    std.sync.Shared.release_atomic<u64>(move ready_atomic)
+    ready_sink.release()
+    ready_ch.close()
+    ready_ch.release()
+    done_sink.release()
+    done_ch.close()
+    done_ch.release()
     std.sync.Shared.release_atomic<u64>(move go_atomic)
-    std.sync.Shared.release_atomic<u64>(move failed_atomic)
     std.sync.Shared.release_atomic<u64>(move warmup_total)
 
     if err_opt is .Some(msg) {
