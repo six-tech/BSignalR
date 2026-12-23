@@ -42,9 +42,11 @@ When declaring `bsignalr_client` in a downstream package, grant those capabiliti
 
 In Rust, `dxn-signalr-client` stored `Box<dyn Fn>` closures for callbacks and hooks. Blood `0.0.19` uses second-class closures (never stored in locals, structs, or enums), so `bsignalr_client` exposes two idiomatic hand-writable patterns:
 
-- **`service ClientHandler`:** Implement typed handler hooks (`on_invocation`, `on_reconnecting`, `on_reconnected`, `on_closed`) and provide the layer when running the client.
-- **Typed `Channel<HubEvent>` pull API:** Receive `HubEvent` messages sequentially from a `std.sync.Channel`, keeping ownership clean across concurrent tasks.
-- **Optional non-capturing `fn` registry:** Register stateless function pointers when you only need simple dispatch by target name.
+- **`service ClientHandler`:** Implement `fn on_invoke(target: str, args: [bsignalr_protocol.Payload]) -> Option<bsignalr_protocol.Payload> fails { bsignalr_protocol.ProtocolError }` and provide the layer when running the client.
+- **Typed `EventStream` (`Channel<HubEvent>`) pull API:** Receive `HubEvent` messages sequentially from a `std.sync.Channel`, keeping ownership clean across concurrent tasks.
+- **Optional ID-keyed callback registry:** Register target names via `register_callback` / `unregister_callbacks` and dispatch inline via second-class closures.
+
+`SignalRClient` exposes `start`, `start_live`, `send_raw`, `invoke_raw`, `invoke_json`, `start_server_stream`, `start_upload_stream`, `connection_token`, `drop_transport`, `resume_live`, `pause`, `resume`, `disconnect`, and `close`. Offline tests and custom transport layers can also provide `pub layer NoopClientTransport` or a custom `ClientTransport` implementation.
 
 You can also generate strongly-typed callback dispatchers from `/// @hub_client` doc annotations using [`bsignalr_gen`](../server/codegen-and-typed-clients.md).
 

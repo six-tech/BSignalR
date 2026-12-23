@@ -56,12 +56,13 @@ Direct WebSocket connections skip `/negotiate` and open `ws(s)://host[:port]/hub
 ## Headers, request hooks, and cookies
 
 - **Default headers:** Requests carry the SignalR `User-Agent` and `X-Requested-With: XMLHttpRequest`.
-- **Custom headers:** Application headers apply to `/negotiate`, WebSocket upgrade requests, SSE `GET`/`POST`, and Long Polling `GET`/`POST`/`DELETE`. Transport-owned headers (`Host`, `Content-Length`, `Connection`, `Upgrade`, `Transfer-Encoding`, `TE`, `Trailer`, `Keep-Alive`, `Proxy-Connection`, `Sec-WebSocket-*`) and invalid header names/values are rejected before I/O.
+- **Custom headers:** Application headers apply to `/negotiate`, WebSocket upgrade requests, SSE `GET`/`POST`, and Long Polling `GET`/`POST`/`DELETE`. Transport-owned headers (`Host`, `Content-Length`, `Connection`, `Upgrade`, `Transfer-Encoding`, `TE`, `Trailer`, `Keep-Alive`, `Proxy-Connection`, `Sec-WebSocket-*`) and invalid header names/values are rejected before I/O. (Note: when running against `bsignalr_server_http`, `build_dispatch_from_wire` currently forwards only 9 standard headers — `accept`, `content-type`, `connection`, `upgrade`, `sec-websocket-key`, `sec-websocket-protocol`, `authorization`, `x-signalr-connection-token`, and `cookie` — into `DispatchRequest.headers`.)
 - **Authorization precedence:** Credentials set by the authentication configuration (`Authorization`) override application headers of the same name.
 - **Cookie jar:** Like .NET's `CookieContainer`, the native client stores `Set-Cookie` headers from `/negotiate` and transport responses and replays matching cookies across reconnects so sticky-session cookies (`ARRAffinity`) stay pinned to the original server node.
+- **Token access:** `SignalRClient.connection_token()` returns the active negotiated token (for example, to send `X-SignalR-Connection-Token` on `POST /refresh`).
 
 ## Transport isolation seam
 
-`bsignalr_client` routes outbound HTTP/WebSocket traffic through `service ClientTransport` rather than exposing `pkg/http` or `pkg/tls` types in its public configuration surface. That lets tests inject loopback or deterministic fake transports and lets security-sensitive deployments swap in an audited TLS/HTTP provider.
+`bsignalr_client` routes outbound HTTP/WebSocket traffic through `service ClientTransport` rather than exposing `pkg/http` or `pkg/tls` types in its public configuration surface. Offline code uses `pub layer NoopClientTransport` or a custom `ClientTransport` implementation, letting tests inject loopback or deterministic fake transports and letting security-sensitive deployments swap in an audited TLS/HTTP provider.
 
 See [Authentication](./authentication.md), [Transports](./transports.md), and [TLS](./tls.md).

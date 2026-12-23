@@ -9,7 +9,9 @@ order: 250
 
 ## Components
 
-- **`HttpConnectionManager`:** Tracks active and inactive connections, runs heartbeat/expiration scans, enforces disconnect timeout (`15s` default), and drains cleanly on shutdown.
+- **`BoundSignalRServer` & `SignalRServerConfig`:** Reactor-driven HTTP/1.1 server (`BoundSignalRServer.{bind, bind_echo, bind_hub, bind_hub_with_config}`) binding IPv4 `127.0.0.1:0` with `reuse_port: false`, optional `redirect_hook: Option<NegotiateRedirectHook>`, and optional `auth_hook: Option<RequestAuthHook>`.
+- **`LiveFrameHandler` & `LiveHubHost`:** Connects physical transport frames to `bsignalr_server` via `LiveFrameHandler.{hub, custom}` and `LiveHubHost.{start_invoke_connection, take_invocation_result, refresh_user}`, seeded with `std.crypto.SipKey.random()`.
+- **`HttpConnectionManager`:** Tracks active and inactive connections (using `std.SecureMap` + `SipKey.random()`), runs heartbeat/expiration scans, enforces disconnect timeout (`15s` default), and drains cleanly on shutdown.
 - **`HttpConnectionDispatcher`:** Routes `POST <pattern>/negotiate`, `POST <pattern>/refresh`, `GET`/`POST`/`DELETE <pattern>?id=<connectionToken>`, endpoint isolation (`404` when a token hits another hub path), disabled-transport rejection (`404`), principal mismatch (`403`), and disallowed HTTP methods (`405`).
 - **`NegotiateHandler` & `RefreshHandler`:** Speak SignalR negotiate v0/v1, emit `"useStatefulReconnect": true` when enabled (never `useAck`), and validate `X-SignalR-Connection-Token` on `/refresh`.
 
@@ -50,12 +52,12 @@ Built directly on `pkg/http`'s `Outcome.Upgrade` -> `Duplex` stream using `ws_de
 - First `GET` returns `200 OK` with an empty body and `Cache-Control: no-cache, no-store`.
 - Subsequent `GET` polls return `200 OK` with buffered frames (or empty on poll timeout), or `204 No Content` when closed or superseded by a newer poll.
 - `POST` delivers client-to-server frames (`200 OK`).
-- **`DELETE` returns `202 Accepted`** and immediately completes the active poll with **`204 No Content`**.
+- **`DELETE` returns `202 Accepted`:** Between-polls `DELETE` -> `202` followed by `GET` -> `404` matches upstream `dXn.SignalR`, and active in-flight poll cancellation (`204 No Content`) is verified in `bsignalr_server_http`'s transport suite.
 
 ## Blood `0.0.19` / Windows hosting requirements
 
-:::warning `ListenOptions.reuse_port: false` and IPv4 loopback
-Always set `ListenOptions.reuse_port: false` on Windows (setting `true` fails with `ENOPROTOOPT`). Because `pkg/http` client dialers in Blood `0.0.19` are IPv4-only, bind local loopback servers on `127.0.0.1:0`.
+:::warning `ListenOptions.reuse_port: false`, IPv4 loopback, and `pkg/http` limits
+Always set `reuse_port: false` on Windows (setting `true` fails with `ENOPROTOOPT`), and bind local loopback servers on IPv4 `127.0.0.1:0`. Because Blood `0.0.19`'s `http.StreamAction` only exposes `Respond | StartSse | UpgradeDetach` (no `Hold`/`Defer`) and `http.ExchangeDispatchOps.deliver` hits BIR `UseUninit` at `pkg/http` `server/exchange.blood:836:28`, `BoundSignalRServer.run()` uses `http.Reactor.open` + `impl http.StreamHandler` directly and live idle Long Polling `GET` cannot defer `200 OK` vs `204 No Content`. In addition, `build_dispatch_from_wire` forwards 9 standard headers (`accept`, `content-type`, `connection`, `upgrade`, `sec-websocket-key`, `sec-websocket-protocol`, `authorization`, `x-signalr-connection-token`, and `cookie`) into `DispatchRequest.headers`; custom headers are not forwarded to `NegotiateRedirectHook` or `RequestAuthHook` yet.
 :::
 
 Also note that `pkg/http` in Blood `0.0.19` serves HTTP/1.1 only; HTTP/2 RFC 8441 Extended `CONNECT` and HTTP/3 are not part of BSignalR. See [Limitations](../client/limitations.md) and [TLS](../client/tls.md) for security notes.

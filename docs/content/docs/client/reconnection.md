@@ -45,7 +45,7 @@ let buf: bsignalr_protocol.StatefulMessageBuffer =
 - **Negotiate flag:** Uses query `useStatefulReconnect=true` and JSON boolean `"useStatefulReconnect": true` (never `useAck`).
 - **Sequence IDs start at `1`:** Control messages (`Ping`, `Close`, `Ack`, `Sequence`) are never tracked or sequenced.
 - **Duplicate suppression:** Incoming trackable frames with `current_id <= latest_received_seq_id` are dropped silently.
-- **Transparent resume:** After an ungraceful WebSocket drop (without sending a WebSocket Close frame), the client reconnects to the same `?id=<connectionToken>` without negotiating or handshaking again, exchanges `Sequence` (type `9`) messages, replays unacknowledged frames, and keeps pending invocations alive.
+- **Transparent resume:** After an ungraceful WebSocket drop (calling `WsSession.abort` / `SignalRClient.drop_transport()` without sending an RFC 6455 `Close(1000)` frame, since sending a graceful close instructs ASP.NET Core and `bsignalr_server_http` to dispose the logical session), `SignalRClient.resume_live()` reconnects to the same `?id=<connectionToken>` without negotiating or handshaking again, preserves `connection_token()` / `connection_id()`, exchanges `Sequence` (type `9`) messages, replays unacknowledged frames, and keeps pending invocations alive.
 - **Fallback:** If the server returns `404` (connection expired) or sends a `Close`, server timeout, or protocol violation, the buffer is disposed, pending work fails, and normal reconnection proceeds with a fresh `/negotiate`.
 
 Stateful reconnect requires WebSockets and negotiation (`skip_negotiation` disables it).

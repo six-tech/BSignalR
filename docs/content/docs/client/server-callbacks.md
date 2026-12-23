@@ -16,12 +16,20 @@ BSignalR provides three idiomatic replacements:
 | Approach | Best for | State handling |
 | --- | --- | --- |
 | **`service ClientHandler`** | Structured apps and testable handlers | Hold state in a `layer` struct or `Shared<State>` provided at the call site. |
-| **`Channel<HubEvent>` pull API** | Loops, UI event pumps, and actor-style tasks | Owned local variables right inside your `while` receive loop. |
-| **Non-capturing `fn` registry** | Stateless dispatch by target name | Pure top-level functions with zero captured environment. |
+| **`EventStream` (`Channel<HubEvent>`) pull API** | Loops, UI event pumps, and actor-style tasks | Owned local variables right inside your `while` receive loop. |
+| **`CallbackRegistry` (`register_callback` / `dispatch_with`)** | Target-indexed dispatch | ID-keyed table dispatched with inline second-class closures. |
+
+The exact `ClientHandler` contract implemented by both hand-written layers and `bsignalr_gen`-emitted `pub layer <Client>Dispatcher: bsignalr_client.ClientHandler needs { <Client> }` layers is:
+
+```blood
+pub service ClientHandler {
+    fn on_invoke(target: str, args: [bsignalr_protocol.Payload]) -> Option<bsignalr_protocol.Payload> fails { bsignalr_protocol.ProtocolError }
+}
+```
 
 For strongly-typed dispatch without manual argument indexing, annotate a contract with `/// @hub_client` and let [`bsignalr_gen`](../server/codegen-and-typed-clients.md) emit the callback dispatcher implementing `ClientHandler`.
 
-## Consuming `HubEvent` via `Channel<HubEvent>`
+## Consuming `HubEvent` via `EventStream` (`Channel<HubEvent>`)
 
 The pull API keeps control flow linear and avoids deadlocks: completions, stream items, and keep-alives keep flowing on the transport loop while your consumer task processes callback events in arrival order.
 

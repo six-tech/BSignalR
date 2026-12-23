@@ -39,11 +39,11 @@ See [Hubs and dispatch](./hubs-and-dispatch.md) for the hand-writable contract a
 
 ## Hosting over HTTP/1.1 (`bsignalr_server_http`)
 
-`bsignalr_server_http` wires `HttpConnectionManager`, `HttpConnectionDispatcher`, `NegotiateHandler`, `RefreshHandler`, `WsServer`, SSE, and Long Polling into Blood `pkg/http`'s `BoundServer` / `Outcome` model:
+`bsignalr_server_http` wires `HttpConnectionManager`, `HttpConnectionDispatcher`, `NegotiateHandler`, `RefreshHandler`, `WsServer`, SSE, and Long Polling into Blood `pkg/http`'s reactor-driven `http.StreamHandler` loop via `BoundSignalRServer`:
 
-- Bind local servers and tests on IPv4 `127.0.0.1:0` (`pkg/http` client dialers in Blood `0.0.19` are IPv4-only).
-- Set `ListenOptions.reuse_port: false` (required on Windows to avoid `ENOPROTOOPT`).
-- Seed `bsignalr_server`'s `std.SecureMap.with_key(SipKey)` from host randomness (`Random`) inside `bsignalr_server_http` so untrusted connection IDs, invocation IDs, and group names get collision-resistant hashing while keeping `bsignalr_server` strictly `caps: []`.
+- Entry points: `BoundSignalRServer.{bind, bind_echo, bind_hub, bind_hub_with_config}`, `LiveFrameHandler.{hub, custom}`, and `LiveHubHost.{start_invoke_connection, take_invocation_result, refresh_user}`.
+- Configuration: `SignalRServerConfig` defaults to IPv4 loopback `127.0.0.1:0` with `reuse_port: false` (required on Windows to avoid `ENOPROTOOPT`), plus optional `redirect_hook: Option<NegotiateRedirectHook>` and `auth_hook: Option<RequestAuthHook>`.
+- Host hashing seed: `LiveHubHost.new` and `HttpConnectionManager` call `std.crypto.SipKey.random()` so untrusted connection IDs, invocation IDs, and group names get collision-resistant hashing while keeping `bsignalr_server` strictly `caps: []`.
 
 :::info No Axum or Tokio dependency
 Unlike `dXn.SignalR`'s `dxn-signalr-server-tokio`, BSignalR runs natively on Blood `pkg/http` HTTP/1.1 with zero external runtime dependencies. See [Transports and HTTP host](./transports-and-http-host.md) for route mapping and defaults.

@@ -9,24 +9,29 @@ Instead of Rust procedural macros (`#[hub]`, `#[hub_method]`, `#[authorize]`, `#
 
 ## How `bsignalr_gen` works
 
-1. **Stage 1 (scan):** Reads JSON symbol metadata emitted by `blood --json map --sig --docs <path>` (in Blood `0.0.19`, `--all` cannot be combined with `--sig --docs`; `bsignalr_gen` uses `--sig --docs` directly).
+1. **Stage 1 (scan):** Invokes `blood --json map <target> --sig --docs` and `blood --json map <target> --all` separately (in Blood `0.0.19`, `--all` cannot be combined with `--sig --docs`).
 2. **Validate:** Parses structured `/// @...` doc tags and checks SignalR hub rules with a closed `CodegenDiagnostic` enum before emitting any code.
 3. **Stage 2 (emit):** Writes deterministic `*_gen.blood` output containing:
    - `discovered_hub_methods()` listing wire method names.
    - `build_hub_descriptor(...)` wiring typed argument decoding, auth metadata, upload streams, and return/stream encoding into `bsignalr_server`'s `HubBuilder`.
-   - Strongly-typed server-to-client `TypedClient` proxies (fire-and-forget `send` and client-result `invoke`).
-   - Strongly-typed client-side callback dispatchers implementing `service ClientHandler`.
+   - Strongly-typed server-to-client `<Client>Proxy` structs (`from_client_proxy`, `from_single_client_proxy`, fire-and-forget `send_core`, and client-result `start_invoke`).
+   - Strongly-typed client-side callback dispatchers:
+     ```blood
+     pub layer <Client>Dispatcher: bsignalr_client.ClientHandler needs { <Client> } {
+         fn on_invoke(target: str, args: [bsignalr_protocol.Payload]) -> Option<bsignalr_protocol.Payload> fails { bsignalr_protocol.ProtocolError }
+     }
+     ```
 
 ## Structured doc-comment tags
 
 | Tag | Replaces (Rust `dXn.SignalR`) | Meaning |
 | --- | --- | --- |
-| `/// @hub` | `#[hub]` | Marks a hub type or module block for descriptor generation. |
+| `/// @hub` or `/// @hub("Name")` | `#[hub]` | Marks a hub `struct` or `impl` block for descriptor generation. |
 | `/// @hub_method("WireName")` | `#[hub_method("WireName")]` | Overrides the exposed SignalR wire method name (case-sensitive on the wire). |
 | `/// @authorize` | `#[authorize]` | Attaches default authenticated-user requirement. |
 | `/// @authorize("PolicyName")` | `#[authorize("PolicyName")]` | Attaches a named authorization policy requirement. |
 | `/// @allow_anonymous` | `#[allow_anonymous]` | Explicitly allows anonymous callers (overrides hub-level `@authorize`). |
-| `/// @hub_client` | `#[hub_client]` | Marks a client callback contract for typed proxy and `ClientHandler` dispatcher generation. |
+| `/// @hub_client` or `/// @hub_client("Name")` | `#[hub_client]` | Marks a client callback contract for typed proxy and `<Client>Dispatcher` generation. |
 
 Example annotated hub and client contract:
 
@@ -53,7 +58,13 @@ pub fn send_message(hub: ChatHub, user: str, text: str) -> () {
 
 ## CLI usage and CI drift checking
 
-Run `bsignalr_gen` against a package or source path:
+CLI syntax:
+
+```sh
+bsignalr_gen --input <path> [--out <file>] [--check]
+```
+
+Run `bsignalr_gen` against a `.blood` file or source directory:
 
 ```sh
 bsignalr_gen --input pkg/my_app/src --out pkg/my_app/src/hubs_gen.blood

@@ -19,21 +19,22 @@ flowchart TB
   Reconnecting -->|exhausted / fail| Disconnected
   Connected -->|pause| Paused["Paused"]
   Paused -->|resume| Reconnecting
-  Connected -->|local stop| Closed["Closed"]
-  Disconnected -->|local stop| Closed
-  Closed -->|start| Connecting
+  Connected -->|local stop| Disconnecting["Disconnecting"]
+  Disconnecting -->|closed| Disconnected
 ```
 
 | Status | Meaning |
 | --- | --- |
-| `Disconnected` | Initial state, failed start, server close without reconnect permission, or exhausted retries. |
+| `Disconnected` | Initial state, failed start, server close without reconnect permission, exhausted retries, or completed stop. |
 | `Connecting` | Negotiating, connecting transport, and awaiting handshake completion. |
 | `Connected` | Active handshake-completed transport, or transparent stateful resume in progress. |
-| `Reconnecting` | Automatic, manual, or `resume` reconnect loop running. |
+| `Reconnecting` | Automatic, manual, or `resume` / `resume_live` reconnect loop running. |
 | `Paused` | Stopped by `pause()`; keep-alive and automatic reconnect halted until `resume()`. |
-| `Closed` | Stopped locally; `start()` negotiates a fresh connection. |
+| `Disconnecting` | Local shutdown in flight via `disconnect()` or `close(move client)`. |
 
-Every start and reconnect attempt captures a monotonic `generation`. `pause`, `local_close`, and `remote_close` advance the generation so stale transport callbacks or superseded connection attempts can never corrupt the current state.
+Inspect live state via `SignalRClient.{status, generation, connection_id, connection_token, active_transport}` and drive transitions via `start`, `start_live`, `pause`, `resume`, `drop_transport`, `resume_live`, `disconnect`, and `close`.
+
+Every start and reconnect attempt captures a monotonic `generation`. `pause`, `disconnect`, `close`, and remote close advance the generation so stale transport callbacks or superseded connection attempts can never corrupt the current state.
 
 ## Liveness timers (`bsignalr_protocol.LivenessTracker`)
 
