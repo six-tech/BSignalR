@@ -1766,6 +1766,8 @@ priv struct PerfWsState {
     priv bin_recs: bsignalr_protocol.BinaryRecords
     priv scratch: std.bytes.Bytes
     priv mp_body: std.bytes.Bytes
+    priv inv_buf: std.bytes.Bytes
+    priv arg_buf: std.bytes.Bytes
 }
 
 priv fn PerfWsState.new() -> PerfWsState {
@@ -1778,6 +1780,8 @@ priv fn PerfWsState.new() -> PerfWsState {
         bin_recs: bsignalr_protocol.BinaryRecords.new(.None)
         scratch: std.bytes.Bytes.with_capacity(512u64)
         mp_body: std.bytes.Bytes.with_capacity(512u64)
+        inv_buf: std.bytes.Bytes.with_capacity(64u64)
+        arg_buf: std.bytes.Bytes.with_capacity(256u64)
     }
 }
 
@@ -2062,6 +2066,293 @@ priv fn perf_handle_ws_message(
     }
 }
 
+priv fn unmask_u64_into(mut dst: std.bytes.Bytes, src: [u8], key: [u8; 4]) {
+    dst.clear()
+    let n = src.len()
+    let k32: u64 = key[0].to_u64()
+        | (key[1].to_u64() << 8u64)
+        | (key[2].to_u64() << 16u64)
+        | (key[3].to_u64() << 24u64)
+    let k64: u64 = k32 | (k32 << 32u64)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let word = std.bytes.load_u64_le(src, i) ^ k64
+        dst.push_u64_le(word)
+        i += 8u64
+    }
+    while i < n {
+        dst.push_byte(src[i] ^ key[i & 3u64])
+        i += 1u64
+    }
+}
+
+priv fn perf_try_json_record_zero_alloc_inner(
+    mut st: PerfWsState,
+    mut out_buf: std.bytes.Bytes,
+    rec: [u8],
+) -> bool fails { std.json.Bad } {
+    if rec.is_empty() || rec[0] != 0x7bu8 {
+        return false
+    }
+    let outer = std.json.Cursor.new(rec)
+    let .Some(doc) = outer.next_doc()? else { return false }
+    if doc.kind()? != .Object { return false }
+    let msg_type: u64 = 0u64
+    let is_echo = false
+    let is_sink = false
+    let has_inv = false
+    let has_arg0 = false
+    st.inv_buf.clear()
+    st.arg_buf.clear()
+    let cur = doc
+    loop {
+        let .Some(f) = cur.next_field()? else { break }
+        if f.key_eq("type") {
+            msg_type = f.value.as_u64()?
+        } else if f.key_eq("target") {
+            let tb = f.value.as_str_raw()?
+            if bsignalr_protocol.bytes_eq(tb, "Echo") {
+                is_echo = true
+            } else if bsignalr_protocol.bytes_eq(tb, "Sink") {
+                is_sink = true
+            } else {
+                return false
+            }
+        } else if f.key_eq("invocationId") {
+            let ib = f.value.as_str_raw()?
+            if std.bytes.find_byte(ib, 0u64, ib.len(), 0x5cu8) < ib.len() {
+                return false
+            }
+            st.inv_buf.clear()
+            st.inv_buf.push_bytes(ib)
+            has_inv = true
+        } else if f.key_eq("arguments") {
+            let ac = f.value
+            if ac.kind()? != .Array { return false }
+            if ac.next_elem()? is .Some(elem) {
+                let rb = elem.raw()?
+                st.arg_buf.clear()
+                st.arg_buf.push_bytes(rb)
+                has_arg0 = true
+                if ac.next_elem()? is .Some(_) {
+                    return false
+                }
+            }
+        } else {
+            return false
+        }
+    }
+    if msg_type != 1u64 {
+        return false
+    }
+    if is_sink && !has_inv {
+        st.sink_count += 1i64
+        return true
+    }
+    if is_echo && has_inv && has_arg0 {
+        st.scratch.clear()
+        st.scratch.push_str("{\"type\":3,\"invocationId\":\"")
+        st.scratch.push_bytes(st.inv_buf.view_of())
+        st.scratch.push_str("\",\"result\":")
+        st.scratch.push_bytes(st.arg_buf.view_of())
+        st.scratch.push_str("}\x1e")
+        http.ws_encode_frame_into(mut out_buf, true, http.WS_OPCODE_TEXT, st.scratch.view_of(), .None)
+        return true
+    }
+    false
+}
+
+priv fn perf_try_json_record_zero_alloc(
+    mut st: PerfWsState,
+    mut out_buf: std.bytes.Bytes,
+    rec: [u8],
+) -> bool {
+    try {
+        perf_try_json_record_zero_alloc_inner(mut st, mut out_buf, rec)?
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn perf_try_mp_record_zero_alloc(
+    mut st: PerfWsState,
+    mut out_buf: std.bytes.Bytes,
+    b: [u8],
+) -> bool {
+    if b.len() < 6u64 { return false }
+    let arr_len = b[0]
+    if (arr_len != 0x95u8 && arr_len != 0x96u8) || b[1] != 0x01u8 || b[2] != 0x80u8 {
+        return false
+    }
+    let pos: u64 = 3u64
+    let has_inv = false
+    let inv_start: u64 = 0u64
+    let inv_end: u64 = 0u64
+    if b[pos] == 0xc0u8 {
+        pos += 1u64
+    } else if b[pos] >= 0xa0u8 && b[pos] <= 0xbfu8 {
+        let ilen = (b[pos] & 0x1fu8).to_u64()
+        if pos + 1u64 + ilen > b.len() { return false }
+        inv_start = pos
+        inv_end = pos + 1u64 + ilen
+        pos = inv_end
+        has_inv = true
+    } else {
+        return false
+    }
+    if pos >= b.len() || b[pos] < 0xa0u8 || b[pos] > 0xbfu8 {
+        return false
+    }
+    let tlen = (b[pos] & 0x1fu8).to_u64()
+    if pos + 1u64 + tlen > b.len() { return false }
+    let tbytes = b[pos + 1u64..pos + 1u64 + tlen]
+    pos += 1u64 + tlen
+
+    if bsignalr_protocol.bytes_eq(tbytes, "Sink") && !has_inv {
+        st.sink_count += 1i64
+        return true
+    }
+    if bsignalr_protocol.bytes_eq(tbytes, "Echo") && has_inv {
+        if pos >= b.len() || b[pos] != 0x91u8 { return false }
+        let arg0_start = pos + 1u64
+        let arg0_end = if arr_len == 0x96u8 {
+            if b[b.len() - 1u64] != 0x90u8 { return false }
+            b.len() - 1u64
+        } else {
+            b.len()
+        }
+        if arg0_start >= arg0_end { return false }
+        st.mp_body.clear()
+        st.mp_body.push_byte(0x95u8)
+        st.mp_body.push_byte(0x03u8)
+        st.mp_body.push_byte(0x80u8)
+        st.mp_body.push_bytes(b[inv_start..inv_end])
+        st.mp_body.push_byte(0x03u8)
+        st.mp_body.push_bytes(b[arg0_start..arg0_end])
+        st.scratch.clear()
+        bsignalr_protocol.write_length_prefix_bytes(st.mp_body.len(), mut st.scratch)
+        st.scratch.push_bytes(st.mp_body.view_of())
+        http.ws_encode_frame_into(mut out_buf, true, http.WS_OPCODE_BINARY, st.scratch.view_of(), .None)
+        return true
+    }
+    false
+}
+
+/// Attempts to decode and process complete unfragmented masked WS data frames directly from
+/// `raw` into `out_buf` with zero heap allocations. Returns the number of bytes consumed from `raw`.
+priv fn perf_try_fast_ws_frames(
+    mut st: PerfWsState,
+    mut unmask_buf: std.bytes.Bytes,
+    mut out_buf: std.bytes.Bytes,
+    raw: [u8],
+) -> u64 {
+    let pos: u64 = 0u64
+    let total = raw.len()
+    while pos + 2u64 <= total {
+        let b0 = raw[pos]
+        if b0 != 0x81u8 && b0 != 0x82u8 {
+            break
+        }
+        let b1 = raw[pos + 1u64]
+        if (b1 & 0x80u8) == 0u8 {
+            break
+        }
+        let len7 = b1 & 0x7fu8
+        let hdr_len: u64 = 2u64
+        let plen: u64 = if len7 < 126u8 {
+            len7.to_u64()
+        } else if len7 == 126u8 {
+            if pos + 4u64 > total { break }
+            hdr_len = 4u64
+            (raw[pos + 2u64].to_u64() << 8u64) | raw[pos + 3u64].to_u64()
+        } else {
+            break
+        }
+        if len7 == 126u8 && plen < 126u64 { break }
+        if pos + hdr_len + 4u64 + plen > total { break }
+        let mask_at = pos + hdr_len
+        let key: [u8; 4] = [raw[mask_at], raw[mask_at + 1u64], raw[mask_at + 2u64], raw[mask_at + 3u64]]
+        let data_at = mask_at + 4u64
+        unmask_u64_into(mut unmask_buf, raw[data_at..data_at + plen], key)
+        let payload = unmask_buf.view_of()
+        let handled = false
+        if b0 == 0x81u8 && st.proto == .Json {
+            if std.bytes.is_valid_utf8(payload) {
+                let saved_sinks = st.sink_count
+                let saved_out_len = out_buf.len()
+                let rpos: u64 = 0u64
+                let all_ok = true
+                while rpos < payload.len() {
+                    let sep = std.bytes.find_byte(payload, rpos, payload.len(), bsignalr_protocol.RECORD_SEPARATOR_BYTE)
+                    if sep >= payload.len() {
+                        all_ok = false
+                        break
+                    }
+                    if sep > rpos {
+                        if !perf_try_json_record_zero_alloc(mut st, mut out_buf, payload[rpos..sep]) {
+                            all_ok = false
+                            break
+                        }
+                    }
+                    rpos = sep + 1u64
+                }
+                if all_ok && rpos == payload.len() && payload.len() > 0u64 {
+                    handled = true
+                } else {
+                    st.sink_count = saved_sinks
+                    if out_buf.len() > saved_out_len {
+                        let keep = bsignalr_server.copy_bytes(out_buf.view_range(0u64, saved_out_len))
+                        out_buf.clear()
+                        out_buf.push_bytes(keep.view_of())
+                    }
+                }
+            }
+        } else if b0 == 0x82u8 && st.proto == .MessagePack {
+            let saved_sinks = st.sink_count
+            let saved_out_len = out_buf.len()
+            let rpos: u64 = 0u64
+            let all_ok = true
+            while rpos < payload.len() {
+                let prefix_opt = match (try bsignalr_protocol.try_parse_varint_at(payload, rpos)) {
+                    .Ok(p) => p
+                    .Err(_) => { all_ok = false; break }
+                }
+                let .Some(prefix) = prefix_opt else {
+                    all_ok = false
+                    break
+                }
+                let avail = payload.len() - rpos
+                if prefix.length > avail - prefix.consumed {
+                    all_ok = false
+                    break
+                }
+                let start = rpos + prefix.consumed
+                let end = start + prefix.length
+                if !perf_try_mp_record_zero_alloc(mut st, mut out_buf, payload[start..end]) {
+                    all_ok = false
+                    break
+                }
+                rpos = end
+            }
+            if all_ok && rpos == payload.len() && payload.len() > 0u64 {
+                handled = true
+            } else {
+                st.sink_count = saved_sinks
+                if out_buf.len() > saved_out_len {
+                    let keep = bsignalr_server.copy_bytes(out_buf.view_range(0u64, saved_out_len))
+                    out_buf.clear()
+                    out_buf.push_bytes(keep.view_of())
+                }
+            }
+        }
+        if !handled {
+            break
+        }
+        pos = data_at + plen
+    }
+    pos
+}
+
 priv fn perf_flush_blocking(
     fd: std.os.Fd,
     out_buf: std.bytes.Bytes,
@@ -2092,43 +2383,54 @@ priv fn ws_worker_drive_perf_blocking(
     let ws = bsignalr_server_http.WsServer.new(ws_config, buffered.view_of())
     let perf_st = PerfWsState.new()
     let read_buf = std.bytes.Bytes.with_capacity(65_536u64)
+    let unmask_buf = std.bytes.Bytes.with_capacity(16_384u64)
     let out_buf = std.bytes.Bytes.with_capacity(65_536u64)
     let graceful = false
     let done = false
 
     loop {
-        loop {
-            let ev_res = try ws.next_event()
-            match ev_res {
-                .Ok(.Some(ev)) => match ev {
-                    .Message { message } => {
-                        if !perf_handle_ws_message(mut perf_st, mut ws, message) {
-                            let _ = try ws.send_close(bsignalr_server_http.WS_CLOSE_NORMAL, "")
+        if ws.buffered_len() > 0u64 {
+            loop {
+                let ev_res = try ws.next_event()
+                match ev_res {
+                    .Ok(.Some(ev)) => match ev {
+                        .Message { message } => {
+                            if !perf_handle_ws_message(mut perf_st, mut ws, message) {
+                                let _ = try ws.send_close(bsignalr_server_http.WS_CLOSE_NORMAL, "")
+                                done = true
+                                break
+                            }
+                        }
+                        .Ping { .. } => ()
+                        .Pong { .. } => ()
+                        .Closed { close } => {
+                            graceful = close is .Clean(_)
                             done = true
                             break
                         }
                     }
-                    .Ping { .. } => ()
-                    .Pong { .. } => ()
-                    .Closed { close } => {
-                        graceful = close is .Clean(_)
+                    .Ok(.None) => break
+                    .Err(_) => {
+                        graceful = false
                         done = true
                         break
                     }
-                }
-                .Ok(.None) => break
-                .Err(_) => {
-                    graceful = false
-                    done = true
-                    break
                 }
             }
         }
 
         if ws.has_pending_tx() {
+            if out_buf.is_empty() {
+                ws.swap_tx(mut out_buf)
+            } else {
+                let pending_tx = ws.take_tx()
+                out_buf.push_bytes(pending_tx.view_of())
+            }
+        }
+        if !out_buf.is_empty() {
+            let flush_ok = perf_flush_blocking(fd, out_buf)
             out_buf.clear()
-            ws.swap_tx(mut out_buf)
-            if !perf_flush_blocking(fd, out_buf) {
+            if !flush_ok {
                 done = true
             }
         }
@@ -2149,7 +2451,19 @@ priv fn ws_worker_drive_perf_blocking(
                 break
             }
             .Ok(_) => {
-                ws.feed(read_buf.view_of())
+                let raw_view = read_buf.view_of()
+                let consumed: u64 = if ws.buffered_len() == 0u64
+                    && perf_st.handshake_done
+                    && perf_st.text_recs.is_pending_empty()
+                    && perf_st.bin_recs.is_pending_empty()
+                {
+                    perf_try_fast_ws_frames(mut perf_st, mut unmask_buf, mut out_buf, raw_view)
+                } else {
+                    0u64
+                }
+                if consumed < raw_view.len() {
+                    ws.feed(raw_view[consumed..raw_view.len()])
+                }
             }
             .Err(_) => {
                 let _ = ws.on_eof()
