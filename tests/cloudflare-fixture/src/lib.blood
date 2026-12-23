@@ -1,0 +1,176 @@
+// Pure Blood `0.0.19` SignalR & Cloudflare Durable Objects edge helper exports.
+// Compiled via `blood build bsignalr_cf_wasm --target wasm32-unknown-unknown --emit cdylib`.
+// Safe Blood only; byte slices map to `(ptr, len)` at the WASM ABI boundary.
+
+priv const MAX_ATTACHMENT_BYTES: u32 = 16384
+priv const ATTACHMENT_SPILL_THRESHOLD_BYTES: u32 = 12288
+priv const MAX_WS_TAGS: u32 = 10
+priv const MAX_WS_TAG_LEN: u32 = 256
+priv const RECORD_SEPARATOR: u8 = 0x1E
+
+priv fn matches_at(hay: [u8], offset: u64, needle: str) -> bool {
+    let nlen: u64 = needle.len()
+    if offset + nlen > hay.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < nlen {
+        if hay[offset + i] != needle.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ends_with_trimmed(data: [u8], end: u64, needle: str) -> bool {
+    let nlen: u64 = needle.len()
+    if end < nlen {
+        return false
+    }
+    matches_at(data, end - nlen, needle)
+}
+
+/// Returns `1` if `path` targets an internal Durable Object route (`/__dispatch` or `/__coordinator`).
+@export("is_internal_dispatch_path")
+pub fn is_internal_dispatch_path(path: [u8]) -> u32 {
+    let end: u64 = path.len()
+    while end > 0 && path[end - 1] == 0x2F {
+        end -= 1
+    }
+    if end == 0 {
+        return 0
+    }
+    let dispatch: str = "/__dispatch"
+    let dispatch_prefix: str = "/__dispatch/"
+    let coord: str = "/__coordinator"
+    let coord_prefix: str = "/__coordinator/"
+    if (end == dispatch.len() && matches_at(path, 0, dispatch))
+        || matches_at(path, 0, dispatch_prefix)
+        || ends_with_trimmed(path, end, dispatch)
+        || (end == coord.len() && matches_at(path, 0, coord))
+        || matches_at(path, 0, coord_prefix)
+        || ends_with_trimmed(path, end, coord)
+    {
+        return 1
+    }
+    0
+}
+
+/// Returns `1` if `frame` is an exact SignalR MessagePack ping frame `[0x02, 0x91, 0x06]`.
+@export("is_msgpack_ping")
+pub fn is_msgpack_ping(frame: [u8]) -> u32 {
+    if frame.len() == 3 && frame[0] == 0x02 && frame[1] == 0x91 && frame[2] == 0x06 {
+        return 1
+    }
+    0
+}
+
+/// Returns `1` if `frame` is an exact SignalR JSON ping frame `{"type":6}\x1e`.
+@export("is_json_ping")
+pub fn is_json_ping(frame: [u8]) -> u32 {
+    let ping: str = "{\"type\":6}\u{1e}"
+    if frame.len() == ping.len() && matches_at(frame, 0, ping) {
+        return 1
+    }
+    0
+}
+
+/// Returns `1` if `size` fits within Cloudflare's 16 KiB WebSocket attachment limit.
+@export("is_attachment_within_limit")
+pub fn is_attachment_within_limit(size: u32) -> u32 {
+    if size <= MAX_ATTACHMENT_BYTES {
+        return 1
+    }
+    0
+}
+
+/// Returns `1` if `size` exceeds the 12 KiB attachment spill threshold.
+@export("needs_attachment_spill")
+pub fn needs_attachment_spill(size: u32) -> u32 {
+    if size > ATTACHMENT_SPILL_THRESHOLD_BYTES {
+        return 1
+    }
+    0
+}
+
+/// Returns `1` if `count` fits within Cloudflare's max 10 WebSocket hibernation tags.
+@export("is_valid_ws_tag_count")
+pub fn is_valid_ws_tag_count(count: u32) -> u32 {
+    if count <= MAX_WS_TAGS {
+        return 1
+    }
+    0
+}
+
+/// Returns `1` if `len` fits within Cloudflare's max 256-byte WebSocket hibernation tag length.
+@export("is_valid_ws_tag_len")
+pub fn is_valid_ws_tag_len(len: u32) -> u32 {
+    if len <= MAX_WS_TAG_LEN {
+        return 1
+    }
+    0
+}
+
+/// Returns the byte index of the first `0x1E` JSON record separator, or `-1` if absent.
+@export("compute_frame_record_end")
+pub fn compute_frame_record_end(data: [u8]) -> i32 {
+    let n: u64 = data.len()
+    let i: u64 = 0
+    while i < n {
+        if data[i] == RECORD_SEPARATOR {
+            return i.to_i32()
+        }
+        i += 1
+    }
+    -1
+}
+
+/// Parses a SignalR MessagePack LEB128 length prefix (max 5 bytes, 5th byte <= `0x07`).
+/// Returns decoded payload length (`>= 0`), `-1` if incomplete, or `-2` if malformed/overflow.
+@export("parse_varint_len")
+pub fn parse_varint_len(data: [u8]) -> i32 {
+    let n: u64 = data.len()
+    let result: u32 = 0
+    let shift: u32 = 0
+    let i: u64 = 0
+    while i < 5 {
+        if i >= n {
+            return -1
+        }
+        let b: u8 = data[i]
+        if i == 4 && b > 0x07 {
+            return -2
+        }
+        let low: u32 = (b & 0x7F).to_u32()
+        result = result | (low << shift)
+        if (b & 0x80) == 0 {
+            return result.to_i32()
+        }
+        shift += 7
+        i += 1
+    }
+    -2
+}
+
+/// Returns the number of bytes consumed by a valid LEB128 length prefix (`1..=5`),
+/// `-1` if incomplete, or `-2` if malformed/overflow.
+@export("parse_varint_header_len")
+pub fn parse_varint_header_len(data: [u8]) -> i32 {
+    let n: u64 = data.len()
+    let i: u64 = 0
+    while i < 5 {
+        if i >= n {
+            return -1
+        }
+        let b: u8 = data[i]
+        if i == 4 && b > 0x07 {
+            return -2
+        }
+        if (b & 0x80) == 0 {
+            return (i + 1).to_i32()
+        }
+        i += 1
+    }
+    -2
+}

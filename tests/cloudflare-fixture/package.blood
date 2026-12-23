@@ -1,0 +1,20 @@
+/// Blood WASM edge helpers compiled to `wasm32-unknown-unknown` for the Cloudflare Workers fixture.
+Package {
+    name: "bsignalr_cf_wasm"
+    version: "1.2.1"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "is_internal_dispatch_path"
+            "is_msgpack_ping"
+            "is_json_ping"
+            "is_attachment_within_limit"
+            "needs_attachment_spill"
+            "is_valid_ws_tag_count"
+            "is_valid_ws_tag_len"
+            "compute_frame_record_end"
+            "parse_varint_len"
+            "parse_varint_header_len"
+        ]
+    }
+}

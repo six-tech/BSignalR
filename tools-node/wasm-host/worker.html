@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>BSignalR Blood WASM worker host</title>
+  </head>
+  <body data-bsignalr-worker="loading">
+    <script type="module">
+      const params = new URL(location.href).searchParams;
+      const worker = new Worker("./worker.js", { type: "module" });
+      worker.onmessage = ({ data }) => {
+        document.body.dataset.bsignalrWorkerOutcome = JSON.stringify(data);
+        document.body.dataset.bsignalrWorker = data.ok ? "ready" : "error";
+      };
+      worker.onerror = (event) => {
+        document.body.dataset.bsignalrWorkerOutcome = `failed: ${event.message}`;
+        document.body.dataset.bsignalrWorker = "error";
+      };
+      worker.postMessage({
+        wasmUrl: params.get("wasm") ?? "./bsignalr_cf.wasm",
+      });
+    </script>
+  </body>
+</html>
