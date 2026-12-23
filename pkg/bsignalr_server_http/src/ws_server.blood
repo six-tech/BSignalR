@@ -253,6 +253,14 @@ pub fn WsServer.send_text(mut s: WsServer, text: str) fails { WsServerError } {
     http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_TEXT, payload, .None)
 }
 
+/// Encodes an unmasked server text frame from pre-validated UTF-8 bytes into `s`'s outbound buffer.
+pub fn WsServer.send_text_bytes(mut s: WsServer, data: [u8]) fails { WsServerError } {
+    if s.phase != .Open {
+        fail .InvalidState
+    }
+    http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_TEXT, data, .None)
+}
+
 /// Encodes an unmasked server binary frame into `s`'s outbound buffer.
 pub fn WsServer.send_binary(mut s: WsServer, data: [u8]) fails { WsServerError } {
     if s.phase != .Open {

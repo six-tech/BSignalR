@@ -613,6 +613,146 @@ priv fn emit_perf_stream(
     }
 }
 
+priv fn push_mp_str(mut buf: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n <= 31u64 {
+        buf.push_byte((0xa0u64 | n).to_u8())
+    } else if n <= 255u64 {
+        buf.push_byte(0xd9u8)
+        buf.push_byte(n.to_u8())
+    } else if n <= 65_535u64 {
+        buf.push_byte(0xdau8)
+        buf.push_u16_be(n.to_u16())
+    } else {
+        buf.push_byte(0xdbu8)
+        buf.push_u32_be(n.to_u32())
+    }
+    buf.push_bytes(raw)
+}
+
+priv fn push_mp_uint(mut buf: std.bytes.Bytes, v: u64) {
+    if v <= 0x7fu64 {
+        buf.push_byte(v.to_u8())
+    } else if v <= 0xffu64 {
+        buf.push_byte(0xccu8)
+        buf.push_byte(v.to_u8())
+    } else if v <= 0xffffu64 {
+        buf.push_byte(0xcdu8)
+        buf.push_u16_be(v.to_u16())
+    } else if v <= 0xffff_ffffu64 {
+        buf.push_byte(0xceu8)
+        buf.push_u32_be(v.to_u32())
+    } else {
+        buf.push_byte(0xcfu8)
+        buf.push_u64_be(v)
+    }
+}
+
+priv fn push_mp_i64(mut buf: std.bytes.Bytes, v: i64) {
+    if v >= 0i64 {
+        push_mp_uint(mut buf, v.to_u64())
+    } else if v >= -32i64 {
+        buf.push_byte(v.to_i8().to_u8())
+    } else {
+        buf.push_byte(0xd3u8)
+        buf.push_u64_be(v.to_u64())
+    }
+}
+
+priv fn perf_send_mp_framed(
+    mut ws: bsignalr_server_http.WsServer,
+    mut scratch: std.bytes.Bytes,
+    body: [u8],
+) -> bool {
+    scratch.clear()
+    bsignalr_protocol.write_length_prefix_bytes(body.len(), mut scratch)
+    scratch.push_bytes(body)
+    match (try ws.send_binary(scratch.view_of())) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+}
+
+priv fn emit_perf_stream_fast(
+    kind: bsignalr_protocol.HubProtocolKind,
+    mut ws: bsignalr_server_http.WsServer,
+    mut scratch: std.bytes.Bytes,
+    mut mp_body: std.bytes.Bytes,
+    inv_id: str,
+    count: i64,
+    size: i64,
+) {
+    let data = build_repeat_x(size)
+    let n = if count <= 0i64 { 0i64 } else { count }
+    match kind {
+        .Json => {
+            let prefix = std.bytes.Bytes.with_capacity(inv_id.len() + 48u64)
+            prefix.push_str("{\"type\":2,\"invocationId\":")
+            std.json.push_str(mut prefix, inv_id)
+            prefix.push_str(",\"item\":{\"sequence\":")
+            let suffix = std.bytes.Bytes.with_capacity(data.len() + 16u64)
+            suffix.push_str(",\"data\":")
+            std.json.push_str(mut suffix, data)
+            suffix.push_str("}}\x1e")
+            let pview = prefix.view_of()
+            let sview = suffix.view_of()
+            let seq: i64 = 1i64
+            while seq <= n {
+                scratch.clear()
+                scratch.push_bytes(pview)
+                scratch.push_i64(seq)
+                scratch.push_bytes(sview)
+                if (try ws.send_text_bytes(scratch.view_of())) is .Err(_) {
+                    return
+                }
+                seq += 1i64
+            }
+            scratch.clear()
+            scratch.push_str("{\"type\":3,\"invocationId\":")
+            std.json.push_str(mut scratch, inv_id)
+            scratch.push_str("}\x1e")
+            if (try ws.send_text_bytes(scratch.view_of())) is .Err(_) { () }
+        }
+        .MessagePack => {
+            // [2, {}, inv_id, {"sequence": <seq>, "data": <data>}]
+            let mp_prefix = std.bytes.Bytes.with_capacity(inv_id.len() + 24u64)
+            mp_prefix.push_byte(0x94u8)
+            mp_prefix.push_byte(0x02u8)
+            mp_prefix.push_byte(0x80u8)
+            push_mp_str(mut mp_prefix, inv_id)
+            mp_prefix.push_byte(0x82u8)
+            push_mp_str(mut mp_prefix, "sequence")
+
+            let mp_suffix = std.bytes.Bytes.with_capacity(data.len() + 16u64)
+            push_mp_str(mut mp_suffix, "data")
+            push_mp_str(mut mp_suffix, data)
+
+            let pview = mp_prefix.view_of()
+            let sview = mp_suffix.view_of()
+            let seq: i64 = 1i64
+            while seq <= n {
+                mp_body.clear()
+                mp_body.push_bytes(pview)
+                push_mp_uint(mut mp_body, seq.to_u64())
+                mp_body.push_bytes(sview)
+                if !perf_send_mp_framed(mut ws, mut scratch, mp_body.view_of()) {
+                    return
+                }
+                seq += 1i64
+            }
+            // [3, {}, inv_id, 2]
+            mp_body.clear()
+            mp_body.push_byte(0x94u8)
+            mp_body.push_byte(0x03u8)
+            mp_body.push_byte(0x80u8)
+            push_mp_str(mut mp_body, inv_id)
+            mp_body.push_byte(0x02u8)
+            let _ = perf_send_mp_framed(mut ws, mut scratch, mp_body.view_of())
+        }
+    }
+}
+
 priv fn emit_perf_stream_direct(
     controls: TestControls,
     cid: str,
@@ -622,71 +762,9 @@ priv fn emit_perf_stream_direct(
     size: i64,
 ) {
     let kind = controls.protocol_of(cid)
-    let data = build_repeat_x(size)
-    let n = if count <= 0i64 { 0i64 } else { count }
-    match kind {
-        .Json => {
-            let prefix = std.bytes.Bytes.with_capacity(inv_id.len() + 48u64)
-            prefix.push_str("{\"type\":2,\"invocationId\":")
-            std.json.push_str(mut prefix, inv_id)
-            prefix.push_str(",\"item\":{\"sequence\":")
-            let prefix_str = (try prefix.to_str()).ok() ?? ""
-            let suffix = std.bytes.Bytes.with_capacity(data.len() + 16u64)
-            suffix.push_str(",\"data\":")
-            std.json.push_str(mut suffix, data)
-            suffix.push_str("}}\x1e")
-            let suffix_str = (try suffix.to_str()).ok() ?? ""
-            let seq: i64 = 1i64
-            let frame_buf = std.bytes.Bytes.with_capacity(prefix_str.len() + suffix_str.len() + 16u64)
-            while seq <= n {
-                frame_buf.clear()
-                frame_buf.push_str(prefix_str)
-                frame_buf.push_i64(seq)
-                frame_buf.push_str(suffix_str)
-                let text = (try frame_buf.to_str()).ok() ?? ""
-                if (try ws.send_text(text)) is .Err(_) {
-                    return
-                }
-                seq += 1i64
-            }
-            let done_buf = std.bytes.Bytes.with_capacity(inv_id.len() + 32u64)
-            done_buf.push_str("{\"type\":3,\"invocationId\":")
-            std.json.push_str(mut done_buf, inv_id)
-            done_buf.push_str("}\x1e")
-            let done_text = (try done_buf.to_str()).ok() ?? ""
-            if (try ws.send_text(done_text)) is .Err(_) { () }
-        }
-        .MessagePack => {
-            let empty_hdrs: Map<str, str> = Map.new()
-            let seq: i64 = 1i64
-            while seq <= n {
-                let item_val: msgpack.Value = .Map([
-                    msgpack.Entry { key: .Str("sequence"), value: .Uint(seq.to_u64()) }
-                    msgpack.Entry { key: .Str("data"), value: .Str(data.clone()) }
-                ])
-                match (try bsignalr_msgpack.encode_value(item_val)) {
-                    .Ok(item_bytes) => {
-                        match (try bsignalr_msgpack.encode_stream_item_raw_with_headers(inv_id, item_bytes.view_of(), empty_hdrs)) {
-                            .Ok(framed) => {
-                                if (try ws.send_binary(framed.view_of())) is .Err(_) {
-                                    return
-                                }
-                            }
-                            .Err(_) => return
-                        }
-                    }
-                    .Err(_) => return
-                }
-                seq += 1i64
-            }
-            match (try bsignalr_msgpack.encode_completion_void_with_headers(inv_id, empty_hdrs)) {
-                .Ok(done_framed) => {
-                    if (try ws.send_binary(done_framed.view_of())) is .Err(_) { () }
-                }
-                .Err(_) => ()
-            }
-        }
-    }
+    let scratch = std.bytes.Bytes.with_capacity(256u64)
+    let mp_body = std.bytes.Bytes.with_capacity(256u64)
+    emit_perf_stream_fast(kind, mut ws, mut scratch, mut mp_body, inv_id, count, size)
 }
 
 priv fn dispatch_test_frame_direct(
@@ -1664,6 +1742,324 @@ priv fn pump_active_streams(
     }
 }
 
+priv struct PerfWsState {
+    priv handshake_done: bool
+    priv proto: bsignalr_protocol.HubProtocolKind
+    priv sink_count: i64
+    priv hs_buf: std.bytes.Bytes
+    priv text_recs: bsignalr_protocol.TextRecords
+    priv bin_recs: bsignalr_protocol.BinaryRecords
+    priv scratch: std.bytes.Bytes
+    priv mp_body: std.bytes.Bytes
+}
+
+priv fn PerfWsState.new() -> PerfWsState {
+    PerfWsState {
+        handshake_done: false
+        proto: .Json
+        sink_count: 0i64
+        hs_buf: std.bytes.Bytes.new()
+        text_recs: bsignalr_protocol.TextRecords.new(.None)
+        bin_recs: bsignalr_protocol.BinaryRecords.new(.None)
+        scratch: std.bytes.Bytes.with_capacity(512u64)
+        mp_body: std.bytes.Bytes.with_capacity(512u64)
+    }
+}
+
+priv fn perf_handle_hub_message(
+    mut st: PerfWsState,
+    mut ws: bsignalr_server_http.WsServer,
+    msg: bsignalr_protocol.HubMessage,
+) -> bool {
+    match msg {
+        .Invocation { invocation_id, target, arguments, .. } => {
+            if target == "Echo" || bsignalr_server.eq_ignore_ascii_case(target, "Echo") {
+                if invocation_id is .Some(id) {
+                    match st.proto {
+                        .Json => {
+                            st.scratch.clear()
+                            st.scratch.push_str("{\"type\":3,\"invocationId\":")
+                            std.json.push_str(mut st.scratch, id)
+                            st.scratch.push_str(",\"result\":")
+                            if !arguments.is_empty() {
+                                match arguments[0] {
+                                    .Json { raw } => st.scratch.push_str(raw)
+                                    .MessagePack { .. } => st.scratch.push_str("\"\"")
+                                }
+                            } else {
+                                st.scratch.push_str("\"\"")
+                            }
+                            st.scratch.push_str("}\x1e")
+                            if (try ws.send_text_bytes(st.scratch.view_of())) is .Err(_) { return false }
+                        }
+                        .MessagePack => {
+                            st.mp_body.clear()
+                            st.mp_body.push_byte(0x95u8)
+                            st.mp_body.push_byte(0x03u8)
+                            st.mp_body.push_byte(0x80u8)
+                            push_mp_str(mut st.mp_body, id)
+                            st.mp_body.push_byte(0x03u8)
+                            if !arguments.is_empty() {
+                                match arguments[0] {
+                                    .MessagePack { bytes } => st.mp_body.push_bytes(bytes.view_of())
+                                    .Json { .. } => st.mp_body.push_byte(0xa0u8)
+                                }
+                            } else {
+                                st.mp_body.push_byte(0xa0u8)
+                            }
+                            if !perf_send_mp_framed(mut ws, mut st.scratch, st.mp_body.view_of()) { return false }
+                        }
+                    }
+                }
+                return true
+            }
+            if target == "Sink" || bsignalr_server.eq_ignore_ascii_case(target, "Sink") {
+                st.sink_count += 1i64
+                if invocation_id is .Some(id) {
+                    match st.proto {
+                        .Json => {
+                            st.scratch.clear()
+                            st.scratch.push_str("{\"type\":3,\"invocationId\":")
+                            std.json.push_str(mut st.scratch, id)
+                            st.scratch.push_str("}\x1e")
+                            if (try ws.send_text_bytes(st.scratch.view_of())) is .Err(_) { return false }
+                        }
+                        .MessagePack => {
+                            st.mp_body.clear()
+                            st.mp_body.push_byte(0x94u8)
+                            st.mp_body.push_byte(0x03u8)
+                            st.mp_body.push_byte(0x80u8)
+                            push_mp_str(mut st.mp_body, id)
+                            st.mp_body.push_byte(0x02u8)
+                            if !perf_send_mp_framed(mut ws, mut st.scratch, st.mp_body.view_of()) { return false }
+                        }
+                    }
+                }
+                return true
+            }
+            if target == "SinkCount" || bsignalr_server.eq_ignore_ascii_case(target, "SinkCount") {
+                if invocation_id is .Some(id) {
+                    match st.proto {
+                        .Json => {
+                            st.scratch.clear()
+                            st.scratch.push_str("{\"type\":3,\"invocationId\":")
+                            std.json.push_str(mut st.scratch, id)
+                            st.scratch.push_str(",\"result\":")
+                            st.scratch.push_i64(st.sink_count)
+                            st.scratch.push_str("}\x1e")
+                            if (try ws.send_text_bytes(st.scratch.view_of())) is .Err(_) { return false }
+                        }
+                        .MessagePack => {
+                            st.mp_body.clear()
+                            st.mp_body.push_byte(0x95u8)
+                            st.mp_body.push_byte(0x03u8)
+                            st.mp_body.push_byte(0x80u8)
+                            push_mp_str(mut st.mp_body, id)
+                            st.mp_body.push_byte(0x03u8)
+                            push_mp_i64(mut st.mp_body, st.sink_count)
+                            if !perf_send_mp_framed(mut ws, mut st.scratch, st.mp_body.view_of()) { return false }
+                        }
+                    }
+                }
+                return true
+            }
+            if target == "Stream" || bsignalr_server.eq_ignore_ascii_case(target, "Stream") {
+                if invocation_id is .Some(id) {
+                    let count = if arguments.len() >= 1u64 { decode_client_result_i64(arguments[0]) ?? 0i64 } else { 0i64 }
+                    let size = if arguments.len() >= 2u64 { decode_client_result_i64(arguments[1]) ?? 0i64 } else { 0i64 }
+                    emit_perf_stream_fast(st.proto, mut ws, mut st.scratch, mut st.mp_body, id, count, size)
+                }
+                return true
+            }
+            true
+        }
+        .StreamInvocation { invocation_id, target, arguments, .. } => {
+            if target == "Stream" || bsignalr_server.eq_ignore_ascii_case(target, "Stream") {
+                let count = if arguments.len() >= 1u64 { decode_client_result_i64(arguments[0]) ?? 0i64 } else { 0i64 }
+                let size = if arguments.len() >= 2u64 { decode_client_result_i64(arguments[1]) ?? 0i64 } else { 0i64 }
+                emit_perf_stream_fast(st.proto, mut ws, mut st.scratch, mut st.mp_body, invocation_id, count, size)
+            }
+            true
+        }
+        .Close { .. } => false
+        _ => true
+    }
+}
+
+priv fn perf_process_json_text(
+    mut st: PerfWsState,
+    mut ws: bsignalr_server_http.WsServer,
+    text: str,
+) -> bool {
+    if st.text_recs.is_pending_empty() {
+        let bytes: [u8] = text
+        let pos: u64 = 0u64
+        while pos < bytes.len() {
+            match bsignalr_protocol.slice_find_byte(bytes, pos, bsignalr_protocol.RECORD_SEPARATOR_BYTE) {
+                .Some(sep) => {
+                    if sep > pos {
+                        let rec = text[pos..sep]
+                        if (try bsignalr_protocol.decode_json(rec)) is .Ok(.Message { message }) {
+                            if !perf_handle_hub_message(mut st, mut ws, message) {
+                                return false
+                            }
+                        }
+                    }
+                    pos = sep + 1u64
+                }
+                .None => {
+                    let _ = try st.text_recs.feed(text[pos..bytes.len()])
+                    break
+                }
+            }
+        }
+        return true
+    }
+    let recs = match (try st.text_recs.feed(text)) {
+        .Ok(xs) => xs
+        .Err(_) => return false
+    }
+    for i in 0u64..recs.len() {
+        if (try bsignalr_protocol.decode_json(recs[i])) is .Ok(.Message { message }) {
+            if !perf_handle_hub_message(mut st, mut ws, message) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn perf_process_mp_bytes(
+    mut st: PerfWsState,
+    mut ws: bsignalr_server_http.WsServer,
+    bytes: [u8],
+) -> bool {
+    if st.bin_recs.is_pending_empty() {
+        let pos: u64 = 0u64
+        while pos < bytes.len() {
+            let prefix_opt = match (try bsignalr_protocol.try_parse_varint_at(bytes, pos)) {
+                .Ok(opt) => opt
+                .Err(_) => return false
+            }
+            let .Some(prefix) = prefix_opt else {
+                let _ = try st.bin_recs.feed(bytes[pos..bytes.len()])
+                break
+            }
+            let avail: u64 = bytes.len() - pos
+            if prefix.length > avail - prefix.consumed {
+                let _ = try st.bin_recs.feed(bytes[pos..bytes.len()])
+                break
+            }
+            let start: u64 = pos + prefix.consumed
+            let end: u64 = start + prefix.length
+            if (try bsignalr_msgpack.decode_messagepack(bytes[start..end])) is .Ok(.Message { message }) {
+                if !perf_handle_hub_message(mut st, mut ws, message) {
+                    return false
+                }
+            }
+            pos = end
+        }
+        return true
+    }
+    let recs = match (try st.bin_recs.feed(bytes)) {
+        .Ok(xs) => xs
+        .Err(_) => return false
+    }
+    for i in 0u64..recs.len() {
+        if (try bsignalr_msgpack.decode_messagepack(recs[i].view_of())) is .Ok(.Message { message }) {
+            if !perf_handle_hub_message(mut st, mut ws, message) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn perf_handle_ws_message(
+    mut st: PerfWsState,
+    mut ws: bsignalr_server_http.WsServer,
+    msg: http.WsMessage,
+) -> bool {
+    if !st.handshake_done {
+        let raw_bytes: Vec<u8> = match msg {
+            .Text(t) => std.bytes.of_str(t)
+            .Binary(b) => b
+        }
+        st.hs_buf.push_bytes(raw_bytes.view_of())
+        let view_hs = st.hs_buf.view_of()
+        let sep_pos = std.bytes.find_byte(view_hs, 0u64, view_hs.len(), bsignalr_protocol.RECORD_SEPARATOR_BYTE)
+        if sep_pos >= view_hs.len() {
+            return true
+        }
+        let hs_res = try bsignalr_protocol.try_parse_handshake_request(view_hs)
+        match hs_res {
+            .Ok(.Some(parsed)) => {
+                if bsignalr_server.eq_ignore_ascii_case(parsed.request.protocol, "messagepack") {
+                    st.proto = .MessagePack
+                } else if bsignalr_server.eq_ignore_ascii_case(parsed.request.protocol, "json") {
+                    st.proto = .Json
+                } else {
+                    let err_frame = bsignalr_protocol.encode_handshake_response(.Some("Unsupported protocol"))
+                    let _ = try ws.send_text_bytes(err_frame.bytes_view())
+                    return false
+                }
+                st.handshake_done = true
+                let ok_resp: [u8] = "{}\x1e"
+                if (try ws.send_text_bytes(ok_resp)) is .Err(_) {
+                    return false
+                }
+                let rem_copy = bsignalr_server.copy_bytes(parsed.trailing.view_of())
+                st.hs_buf.clear()
+                if !rem_copy.is_empty() {
+                    match st.proto {
+                        .Json => {
+                            if (try std.bytes.to_str(rem_copy.view_of())) is .Ok(rem_text) {
+                                return perf_process_json_text(mut st, mut ws, rem_text)
+                            }
+                        }
+                        .MessagePack => {
+                            return perf_process_mp_bytes(mut st, mut ws, rem_copy.view_of())
+                        }
+                    }
+                }
+                return true
+            }
+            .Ok(.None) => return true
+            .Err(_) => {
+                let err_frame = bsignalr_protocol.encode_handshake_response(.Some("Invalid handshake"))
+                let _ = try ws.send_text_bytes(err_frame.bytes_view())
+                return false
+            }
+        }
+    }
+    match msg {
+        .Text(text) => perf_process_json_text(mut st, mut ws, text)
+        .Binary(bytes) => {
+            if st.proto == .MessagePack {
+                perf_process_mp_bytes(mut st, mut ws, bytes.view_of())
+            } else {
+                match (try std.bytes.to_str(bytes.view_of())) {
+                    .Ok(text) => perf_process_json_text(mut st, mut ws, text)
+                    .Err(_) => true
+                }
+            }
+        }
+    }
+}
+
+priv fn ws_worker_drive_perf(
+    move duplex: http.Duplex,
+    ws_config: bsignalr_server_http.WsServerConfig,
+    close_timeout_ms: u64,
+    move out_rx: std.sync.Receiver<bsignalr_server_http.WsOutboundCmd>,
+    move cancel_rx: std.sync.Receiver<()>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let perf_st = PerfWsState.new()
+    bsignalr_server_http.run_ws_duplex_direct(move duplex, ws_config, close_timeout_ms, move out_rx, move cancel_rx) { mut ws, msg =>
+        perf_handle_ws_message(mut perf_st, mut ws, msg)
+    }
+}
+
 priv fn ws_worker_drive(
     move duplex: http.Duplex,
     ws_config: bsignalr_server_http.WsServerConfig,
@@ -1738,7 +2134,11 @@ priv fn ws_worker_run(bridge: WsBridge, job_id: u64) needs { std.sys.Net, std.sy
     let duplex = http.Duplex.from_fd(conn_id, move fd, move buffered)
     let out_rx = out_ch.with_receiver(|r: std.sync.Receiver<bsignalr_server_http.WsOutboundCmd>| -> std.sync.Receiver<bsignalr_server_http.WsOutboundCmd> { r.share() })
     let cancel_rx = cancel_ch.with_receiver(|r: std.sync.Receiver<()>| -> std.sync.Receiver<()> { r.share() })
-    let graceful = ws_worker_drive(move duplex, ws_config, close_timeout_ms, move out_rx, move cancel_rx, controls, host, manager, connection, poll_gen)
+    let graceful = if hub_name == "PerfHub" {
+        ws_worker_drive_perf(move duplex, ws_config, close_timeout_ms, move out_rx, move cancel_rx)
+    } else {
+        ws_worker_drive(move duplex, ws_config, close_timeout_ms, move out_rx, move cancel_rx, controls, host, manager, connection, poll_gen)
+    }
     out_ch.close()
     out_ch.release()
     cancel_ch.close()
