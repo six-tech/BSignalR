@@ -2,6 +2,16 @@
 
 All notable changes to `BSignalR` are documented in this file.
 
+## [1.2.2] - 2026-12-23
+
+- **Cloudflare Workers & Durable Objects (`pkg/bsignalr_cloudflare`):** ported pure `caps: []` 12-module Cloudflare adapter (WebSocket hibernation, edge JSON ping auto-response, zero-alloc MsgPack ping fast-path, HMAC-SHA256 stateless `/negotiate`, multiplexed alarms, multi-shard coordinator; 41/41 tests incl. 23-spec scaleout).
+- **WASM fixtures, `workerd` & `@microsoft/signalr` JS interop (`tests/cloudflare-fixture`, `tests/wasm-fixture`, `tests/e2e-scenarios`, `tools-node/`):** compiled Blood `0.0.19` `wasm32-unknown-unknown` `bsignalr_cf.wasm` and `bsignalr_wasm_fixture.wasm`, verified `workerd` hibernation (`6/6`), live `@microsoft/signalr` JS interop vs `blood-test-server` (`7/7`) and `wrangler dev` (`9/9`), and added `e2e.yml` CI coverage with `clang-19` / `lld-19`.
+- **4-way Aspire `.NET` vs `Blood` performance suite (`dotnet/BSignalR.PerfReference`, `tests/perf`, `PerfHub`, `.github/workflows/perf.yml`):** benchmarks `dotnet->dotnet`, `blood->blood`, `blood->dotnet`, and `dotnet->blood` across `invoke-latency`, `fan-in`, `send-throughput`, and `stream-throughput` (JSON & MessagePack).
+- **Major Blood client & server performance optimizations (beating `.NET 10` on 8/8 local workloads by 1.51×–3.29×):**
+  - `bsignalr_server_http`: direct-in-worker WS dispatch (`run_ws_duplex_direct` + `SharedLiveHubState`), zero-copy `WsServer.swap_tx`, reusable 64 KB buffers, stack `[WaitSource; N]` wait arrays, and batched `out_chan` drain.
+  - `bsignalr_server`: filterless unary dispatch fast path eliminating 4× redundant `HubConnectionContext` clones and 2× redundant method lookups, O(dirty) `DefaultHubLifetimeManager.drain_all_outbound`, and optional `record_activities`.
+  - `bsignalr_client`: O(1) head-cursor pending queues, 4 KB CSPRNG mask pool, conditional `IoSlot.io` rearm, zero-alloc direct JSON/MessagePack `Invocation` encoding (`WsSession.send_raw_bytes`), in-place slot-reusing `InvocationRegistry`, and structured async write-coalescing pipeline (`WsWritePipe`, `SignalRClient.with_pipelined_ws`, `send_live`, `invoke_live`).
+
 ## [1.2.1] - 2026-12-23
 
 - **Multi-hub HTTP host (`bsignalr_server_http`):** added optional `health_path` (`GET /health` → `200 {"status":"ready"}`), `CustomHttpRouteHook`, stateful `run_with_http` / `run_with_http_linear`, `DispatchResponse.{text, bytes}`, and multi-hub `SignalRRoute` / `BoundSignalRServer.bind_routes`.

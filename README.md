@@ -52,6 +52,6 @@ aspire run
 ```blood
 Dep {
     name: "bsignalr_client"
-    source: .Git { url: "https://github.com/six-tech/BSignalR", tag: "v1.2.1", path: "pkg/bsignalr_client" }
+    source: .Git { url: "https://github.com/six-tech/BSignalR", tag: "v1.2.2", path: "pkg/bsignalr_client" }
 }
 ```

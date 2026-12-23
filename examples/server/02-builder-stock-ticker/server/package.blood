@@ -1,7 +1,7 @@
 /// BSignalR example server 02: hand-written HubBuilder stock ticker with ServerStream.
 Package {
     name: "ex_server_02_server"
-    version: "1.2.1"
+    version: "1.2.2"
     entry: "ex_server_02_server.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

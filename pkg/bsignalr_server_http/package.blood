@@ -1,7 +1,7 @@
 /// BSignalR native HTTP/1.1 SignalR server host over Blood `pkg/http`.
 Package {
     name: "bsignalr_server_http"
-    version: "1.2.1"
+    version: "1.2.2"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Fs, .Env, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

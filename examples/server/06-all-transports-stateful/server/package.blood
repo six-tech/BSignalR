@@ -1,7 +1,7 @@
 /// BSignalR example server 06: WebSockets, SSE, Long Polling, and Stateful Reconnect (HTTP/1.1).
 Package {
     name: "ex_server_06_server"
-    version: "1.2.1"
+    version: "1.2.2"
     entry: "ex_server_06_server.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

@@ -1,7 +1,7 @@
 /// BSignalR client example 05 server: Bearer/Basic auth, refresh, custom headers, and direct WS hub.
 Package {
     name: "ex_client_05_server"
-    version: "1.2.1"
+    version: "1.2.2"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "bsignalr_protocol" }
