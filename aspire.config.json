@@ -1,0 +1,5 @@
+{
+  "appHost": {
+    "path": "dotnet/BSignalR.AppHost/BSignalR.AppHost.csproj"
+  }
+}

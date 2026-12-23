@@ -1,0 +1,8 @@
+<Solution>
+    <Folder Name="/Testing/">
+        <Project Path="dotnet/BSignalR.AppHost/BSignalR.AppHost.csproj"/>
+        <Project Path="dotnet/BSignalR.E2E.Tests/BSignalR.E2E.Tests.csproj"/>
+        <Project Path="dotnet/BSignalR.TestProxy/BSignalR.TestProxy.csproj"/>
+        <Project Path="dotnet/BSignalR.TestService/BSignalR.TestService.csproj"/>
+    </Folder>
+</Solution>

@@ -6,3 +6,8 @@ target/
 docs/dist/
 docs/node_modules/
 artifacts-temp/
+bin/
+obj/
+*.user
+.vs/
+.idea/
