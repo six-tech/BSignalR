@@ -12,14 +12,14 @@ Every package in BSignalR is verified through the native `blood` CLI without ext
 | Layer | Location | What it proves |
 | --- | --- | --- |
 | Wire protocol & parity | `pkg/bsignalr_protocol/tests/`, `pkg/bsignalr_msgpack/tests/` | All 35 upstream unit tests, 80 ASP.NET Core parity vectors (including Base64 MessagePack vectors and 100k-deep array skipping), and deterministic SplitMix64 chunk-split property suites (`96` + `29` = `125` tests). |
-| Sans-I/O server suites | `pkg/bsignalr_server/tests/` | Deterministic `Tasks.Deterministic` + `SimClock` + `test_support` tests covering `ConnectionMachine`, hubs, groups, streaming, client results, filters, auth refresh, stateful reconnect, `HubLifetimeManager`, `ScaleoutHubLifetimeManager`, and the vendored parity manifest (`360` tests). |
+| Sans-I/O server suites | `pkg/bsignalr_server/tests/` | Deterministic `Tasks.Deterministic` + `SimClock` + `test_support` tests covering `ConnectionMachine`, hubs, groups, streaming, client results, filters, auth refresh, stateful reconnect, `HubLifetimeManager`, `ScaleoutHubLifetimeManager`, and the vendored parity manifest (`361` tests). |
 | Codegen & drift checks | `pkg/bsignalr_gen/tests/` | Positive `*_gen.blood` generation, `--check` drift detection, negative validation diagnostics (generics, case-insensitive overloads), and macro runtime / typed-client parity suites (`47` tests). |
-| HTTP/1.1 host suites | `pkg/bsignalr_server_http/tests/` | `HttpConnectionDispatcher`, `HttpConnectionManager`, `/negotiate`, `/refresh`, WebSockets, SSE, Long Polling (`DELETE` -> `202 Accepted`, active poll cancellation -> `204 No Content`), and functional loopback tests (`312` tests). |
-| Client unit & transport tests | `pkg/bsignalr_client/tests/` | Closed `ConnectionStatus` lifecycle + generation gating, `ClientHandler` / `EventStream` (`Channel<HubEvent>`), auth headers/tokens/cookies, reconnect policies, and WS/SSE/LP framing (`36` tests). |
+| HTTP/1.1 host suites | `pkg/bsignalr_server_http/tests/` | `HttpConnectionDispatcher`, `HttpConnectionManager`, `/negotiate`, `/refresh`, WebSockets, SSE, Long Polling (`DELETE` -> `202 Accepted`, active poll cancellation -> `204 No Content`), and functional loopback tests (`313` tests). |
+| Client unit & transport tests | `pkg/bsignalr_client/tests/` | Closed `ConnectionStatus` lifecycle + generation gating, `ClientHandler` / `EventStream` (`Channel<HubEvent>`), auth headers/tokens/cookies, reconnect policies, and WS/SSE/LP framing (`187` tests). |
 | Live full-stack loopback E2E | `pkg/bsignalr_client/tests/live_e2e_tests.blood` | `15` real TCP loopback client-to-server scenarios across WebSockets/SSE/Long Polling × JSON/MessagePack, S->C and C->S streaming, callbacks, client results, `/negotiate` v0/v1 + redirect Bearer swap, `/refresh`, stateful replay/dedup, and `bsignalr_gen` hubs. |
 | Docs & link integrity | `docs/scripts/check-links.mjs` | Astro 7 static build, Pagefind search index generation, Shiki `blood` highlighting, Mermaid container rendering, and internal link/anchor verification. |
 
-Total Blood tests at `HEAD`: **`895`** (`96` + `29` + `360` + `47` + `312` + `36` + `15`).
+Total Blood tests at `HEAD`: **`1,048`** (`96` + `29` + `361` + `47` + `313` + `187` + `15`).
 
 ## Standard Blood commands
 
