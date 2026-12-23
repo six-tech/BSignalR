@@ -124,6 +124,47 @@ pub fn WsPipeShared.release(move s: WsPipeShared) {
     std.sync.Shared.release_atomic<u64>(move pending)
 }
 
+priv fn ws_pipe_push_frame(pipe: WsWritePipe, opcode: u8, data: [u8], mask: [u8; 4]) fails { Error } {
+    loop {
+        let cur = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(pipe.pending_bytes, |a: std.sync.Atomic<u64>| -> u64 {
+            a.load(.Acquire)
+        })
+        if cur < WS_PIPE_HIGH_WATER {
+            break
+        }
+        let err_opt: Option<str> = std.sync.Shared.with_mutex<WsPipeState, Option<str>>(pipe.state, |mut st: WsPipeState| -> Option<str> {
+            match st.err {
+                .Some(e) => .Some(e.clone())
+                .None => if st.closed { .Some("write pipe closed") } else { .None }
+            }
+        })
+        if err_opt is .Some(msg) {
+            fail Error.transport_failure(.Some(.WebSockets), msg)
+        }
+        let _ = pipe.wake.signal()
+    }
+    let (was_empty, err_opt, new_len): (bool, Option<str>, u64) = std.sync.Shared.with_mutex<WsPipeState, (bool, Option<str>, u64)>(pipe.state, |mut st: WsPipeState| -> (bool, Option<str>, u64) {
+        if st.err is .Some(e) {
+            return (false, .Some(e.clone()), 0u64)
+        }
+        if st.closed {
+            return (false, .Some("write pipe closed"), 0u64)
+        }
+        let empty_before = st.buf.is_empty()
+        http.ws_encode_frame_into(mut st.buf, true, opcode, data, .Some(mask))
+        (empty_before, .None, st.buf.len())
+    })
+    if err_opt is .Some(msg) {
+        fail Error.transport_failure(.Some(.WebSockets), msg)
+    }
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(pipe.pending_bytes, |a: std.sync.Atomic<u64>| {
+        a.store(new_len, .Release)
+    })
+    if was_empty {
+        let _ = pipe.wake.signal()
+    }
+}
+
 priv fn ws_pipe_push_bytes(pipe: WsWritePipe, data: [u8]) fails { Error } {
     if data.is_empty() {
         return
@@ -975,9 +1016,7 @@ pub fn WsSession.send_raw_bytes(mut s: WsSession, is_text: bool, data: [u8])
     let mask = ws_next_mask(mut s.mask_pool, mut s.mask_pos)?
     let opcode = if is_text { http.WS_OPCODE_TEXT } else { http.WS_OPCODE_BINARY }
     if s.write_pipe is .Some(pipe) {
-        s.tx_scratch.clear()
-        http.ws_encode_frame_into(mut s.tx_scratch, true, opcode, data, .Some(mask))
-        ws_pipe_push_bytes(pipe, s.tx_scratch.view_of())?
+        ws_pipe_push_frame(pipe, opcode, data, mask)?
         return
     }
     let fast_direct = !s.client.has_tx() && !s.client.has_pending_reply() && s.client.phase() is http.WsPhase.Open
@@ -1016,20 +1055,14 @@ pub fn WsSession.send(mut s: WsSession, frame: TransportFrame)
         match frame {
             .Text { text } => {
                 let raw: [u8] = text
-                s.tx_scratch.clear()
-                http.ws_encode_frame_into(mut s.tx_scratch, true, http.WS_OPCODE_TEXT, raw, .Some(mask))
-                ws_pipe_push_bytes(pipe, s.tx_scratch.view_of())?
+                ws_pipe_push_frame(pipe, http.WS_OPCODE_TEXT, raw, mask)?
             }
             .Binary { bytes } => {
-                s.tx_scratch.clear()
-                http.ws_encode_frame_into(mut s.tx_scratch, true, http.WS_OPCODE_BINARY, bytes.view_of(), .Some(mask))
-                ws_pipe_push_bytes(pipe, s.tx_scratch.view_of())?
+                ws_pipe_push_frame(pipe, http.WS_OPCODE_BINARY, bytes.view_of(), mask)?
             }
             .Closed { .. } => {
                 let close_payload: [u8; 2] = [0x03u8, 0xe8u8]
-                s.tx_scratch.clear()
-                http.ws_encode_frame_into(mut s.tx_scratch, true, http.WS_OPCODE_CLOSE, close_payload, .Some(mask))
-                ws_pipe_push_bytes(pipe, s.tx_scratch.view_of())?
+                ws_pipe_push_frame(pipe, http.WS_OPCODE_CLOSE, close_payload, mask)?
                 s.closed = true
             }
         }

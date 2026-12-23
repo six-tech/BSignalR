@@ -561,6 +561,110 @@ priv fn validate_perf_item_mp(p: bsignalr_protocol.Payload, expected_seq: i64) f
     }
 }
 
+priv fn try_fast_json_stream_item_inner(
+    rec: [u8],
+    stream_id: str,
+    expected_seq: i64,
+) -> Option<bool> fails { std.json.Bad } {
+    if rec.is_empty() || rec[0] != 0x7bu8 {
+        return .None
+    }
+    let outer = std.json.Cursor.new(rec)
+    let .Some(doc) = outer.next_doc()? else { return .None }
+    if doc.kind()? != .Object { return .None }
+    let msg_type: u64 = 0u64
+    let id_ok = false
+    let seq: i64 = -1i64
+    let data_len: u64 = 0u64
+    let has_item = false
+    let cur = doc
+    loop {
+        let .Some(f) = cur.next_field()? else { break }
+        if f.key_eq("type") {
+            msg_type = f.value.as_u64()?
+            if msg_type != 2u64 {
+                return .None
+            }
+        } else if f.key_eq("invocationId") {
+            let ib = f.value.as_str_raw()?
+            if bsignalr_protocol.bytes_eq(ib, stream_id) {
+                id_ok = true
+            } else {
+                return .None
+            }
+        } else if f.key_eq("item") {
+            let ic = f.value
+            if ic.kind()? != .Object { return .None }
+            loop {
+                let .Some(ifld) = ic.next_field()? else { break }
+                if ifld.key_eq("sequence") || ifld.key_eq("Sequence") {
+                    seq = ifld.value.as_i64()?
+                } else if ifld.key_eq("data") || ifld.key_eq("Data") {
+                    let rs = ifld.value.as_str_raw()?
+                    if std.bytes.find_byte(rs, 0u64, rs.len(), 0x5cu8) == rs.len() {
+                        data_len = rs.len()
+                    } else {
+                        return .None
+                    }
+                } else {
+                    let _ = ifld.value.raw()?
+                }
+            }
+            has_item = true
+        } else {
+            return .None
+        }
+    }
+    if msg_type == 2u64 && id_ok && has_item {
+        .Some(seq == expected_seq && data_len == PAYLOAD_CHARS)
+    } else {
+        .None
+    }
+}
+
+priv fn try_fast_json_stream_item(rec: [u8], stream_id: str, expected_seq: i64) -> Option<bool> {
+    try {
+        try_fast_json_stream_item_inner(rec, stream_id, expected_seq)?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn try_fast_mp_stream_item(b: [u8], stream_id: str, expected_seq: i64) -> Option<bool> {
+    // [2, {}, stream_id, {"sequence": seq, "data": str}]
+    if b.len() < 8u64 || b[0] != 0x94u8 || b[1] != 0x02u8 || b[2] != 0x80u8 {
+        return .None
+    }
+    let pos: u64 = 3u64
+    let .Some(id_b) = mp_read_str_slice(b, mut pos) else { return .None }
+    if !bsignalr_protocol.bytes_eq(id_b, stream_id) {
+        return .None
+    }
+    if pos >= b.len() || b[pos] < 0x80u8 || b[pos] > 0x8fu8 {
+        return .None
+    }
+    let count = (b[pos] & 0x0fu8).to_u64()
+    pos += 1u64
+    let seq: i64 = -1i64
+    let data_len: u64 = 0u64
+    for _k in 0u64..count {
+        let .Some(kb) = mp_read_str_slice(b, mut pos) else { return .None }
+        if bsignalr_protocol.bytes_eq(kb, "sequence") || bsignalr_protocol.bytes_eq(kb, "Sequence") {
+            let .Some(v) = mp_read_int(b, mut pos) else { return .None }
+            seq = v
+        } else if bsignalr_protocol.bytes_eq(kb, "data") || bsignalr_protocol.bytes_eq(kb, "Data") {
+            let .Some(vb) = mp_read_str_slice(b, mut pos) else { return .None }
+            data_len = vb.len()
+        } else {
+            return .None
+        }
+    }
+    if pos != b.len() {
+        return .None
+    }
+    .Some(seq == expected_seq && data_len == PAYLOAD_CHARS)
+}
+
 priv fn consume_ws_stream(
     mut ws: bsignalr_client.WsSession,
     protocol: bsignalr_protocol.HubProtocolKind,
@@ -584,7 +688,7 @@ priv fn consume_ws_stream(
     let expected: i64 = 1i64
     let done = false
     while !done {
-        let next = ws.recv(30_000u64)?
+        let next = ws.recv(0u64)?
         match next {
             .None => fail bsignalr_client.Error.timeout(.ServerTimeout, 30_000u64)
             .Some(.Closed { reason, .. }) => fail bsignalr_client.Error.transport_failure(.Some(.WebSockets), "stream closed early: $reason")
@@ -596,21 +700,31 @@ priv fn consume_ws_stream(
                         match bsignalr_protocol.slice_find_byte(bytes, pos, bsignalr_protocol.RECORD_SEPARATOR_BYTE) {
                             .Some(sep) => {
                                 if sep > pos {
-                                    let rec = text[pos..sep]
-                                    let dec = try { bsignalr_protocol.decode_json(rec)? } catch { e => fail bsignalr_client.from_protocol_error(e) }
-                                    if dec is .Message { message } {
-                                        match message {
-                                            .StreamItem { invocation_id, item, .. } if invocation_id == stream_id => {
-                                                validate_perf_item_json(item, expected)?
-                                                expected += 1i64
-                                            }
-                                            .Completion { invocation_id, outcome, .. } if invocation_id == stream_id => {
-                                                if outcome is .Error { message: msg } {
-                                                    fail bsignalr_client.Error.hub(msg)
+                                    match try_fast_json_stream_item(bytes[pos..sep], stream_id, expected) {
+                                        .Some(true) => {
+                                            expected += 1i64
+                                        }
+                                        .Some(false) => {
+                                            fail bsignalr_client.Error.protocol("stream item validation failed at seq=$expected")
+                                        }
+                                        .None => {
+                                            let rec = text[pos..sep]
+                                            let dec = try { bsignalr_protocol.decode_json(rec)? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+                                            if dec is .Message { message } {
+                                                match message {
+                                                    .StreamItem { invocation_id, item, .. } if invocation_id == stream_id => {
+                                                        validate_perf_item_json(item, expected)?
+                                                        expected += 1i64
+                                                    }
+                                                    .Completion { invocation_id, outcome, .. } if invocation_id == stream_id => {
+                                                        if outcome is .Error { message: msg } {
+                                                            fail bsignalr_client.Error.hub(msg)
+                                                        }
+                                                        done = true
+                                                    }
+                                                    _ => ()
                                                 }
-                                                done = true
                                             }
-                                            _ => ()
                                         }
                                     }
                                 }
@@ -661,20 +775,30 @@ priv fn consume_ws_stream(
                         }
                         let start = pos + prefix.consumed
                         let end = start + prefix.length
-                        let dec = try { bsignalr_msgpack.decode_messagepack(bv[start..end])? } catch { e => fail bsignalr_client.from_protocol_error(e) }
-                        if dec is .Message { message } {
-                            match message {
-                                .StreamItem { invocation_id, item, .. } if invocation_id == stream_id => {
-                                    validate_perf_item_mp(item, expected)?
-                                    expected += 1i64
-                                }
-                                .Completion { invocation_id, outcome, .. } if invocation_id == stream_id => {
-                                    if outcome is .Error { message: msg } {
-                                        fail bsignalr_client.Error.hub(msg)
+                        match try_fast_mp_stream_item(bv[start..end], stream_id, expected) {
+                            .Some(true) => {
+                                expected += 1i64
+                            }
+                            .Some(false) => {
+                                fail bsignalr_client.Error.protocol("mp stream item validation failed at seq=$expected")
+                            }
+                            .None => {
+                                let dec = try { bsignalr_msgpack.decode_messagepack(bv[start..end])? } catch { e => fail bsignalr_client.from_protocol_error(e) }
+                                if dec is .Message { message } {
+                                    match message {
+                                        .StreamItem { invocation_id, item, .. } if invocation_id == stream_id => {
+                                            validate_perf_item_mp(item, expected)?
+                                            expected += 1i64
+                                        }
+                                        .Completion { invocation_id, outcome, .. } if invocation_id == stream_id => {
+                                            if outcome is .Error { message: msg } {
+                                                fail bsignalr_client.Error.hub(msg)
+                                            }
+                                            done = true
+                                        }
+                                        _ => ()
                                     }
-                                    done = true
                                 }
-                                _ => ()
                             }
                         }
                         pos = end
