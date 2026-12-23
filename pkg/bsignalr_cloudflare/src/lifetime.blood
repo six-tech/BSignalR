@@ -1,0 +1,635 @@
+namespace bsignalr_cloudflare
+
+// Hibernation-first single-shard Durable Object lifetime manager (`DoLocalLifetimeManager`).
+// All durable connection discovery uses immutable WebSocket tags (`cid:<id>`, `uid:<uid>`),
+// per-socket attachments (`ConnectionAttachment` wrapping `ConnectionSnapshot`), and SQLite
+// `signalr_groups`. Broadcasts serialize each message at most once per active hub protocol
+// via `bsignalr_server.SerializedHubMessage`, lazily warming an ephemeral protocol cache from
+// attachments after hibernation wakeups and isolating per-socket send failures.
+
+/// Single-shard Durable Object lifetime manager backed directly by `DoState` hibernatable
+/// WebSockets, immutable `cid:`/`uid:` tags, attachments, and `SqliteHubStore`.
+pub struct DoLocalLifetimeManager {
+    pub store: SqliteHubStore
+    pub client_results: bsignalr_server.ClientResultsManager
+    priv protocol_cache: std.SecureMap<str, bsignalr_protocol.HubProtocolKind>
+    priv next_invocation_id: u64
+    priv spill_threshold_bytes: u64
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates a new `DoLocalLifetimeManager` using the deterministic fallback `SipKey`.
+pub fn DoLocalLifetimeManager.new(store: SqliteHubStore) -> DoLocalLifetimeManager {
+    DoLocalLifetimeManager.with_sip_key(store, bsignalr_server.default_sip_key())
+}
+
+/// Creates a new `DoLocalLifetimeManager` with an explicit `SipKey`.
+pub fn DoLocalLifetimeManager.with_sip_key(
+    store: SqliteHubStore,
+    sip_key: std.crypto.SipKey,
+) -> DoLocalLifetimeManager {
+    DoLocalLifetimeManager {
+        store
+        client_results: bsignalr_server.ClientResultsManager.with_sip_key(sip_key)
+        protocol_cache: std.SecureMap.with_key(sip_key)
+        next_invocation_id: 1
+        spill_threshold_bytes: DEFAULT_ATTACHMENT_SPILL_THRESHOLD_BYTES
+        sip_key
+    }
+}
+
+/// Sets the attachment spill threshold in bytes.
+pub fn DoLocalLifetimeManager.set_spill_threshold(
+    mut m: DoLocalLifetimeManager,
+    bytes: u64,
+) {
+    m.spill_threshold_bytes = bytes
+}
+
+/// Generates a shard-scoped unique server-to-client invocation ID.
+pub fn DoLocalLifetimeManager.next_invocation_id(
+    mut m: DoLocalLifetimeManager,
+) -> str needs { DoState } {
+    let id = "${DoState.shard_id()}-${m.next_invocation_id}"
+    m.next_invocation_id += 1
+    id
+}
+
+/// Records `conn_id`'s negotiated protocol in the ephemeral cache.
+pub fn DoLocalLifetimeManager.cache_protocol(
+    mut m: DoLocalLifetimeManager,
+    conn_id: str,
+    protocol: bsignalr_protocol.HubProtocolKind,
+) {
+    m.protocol_cache.insert(conn_id.clone(), protocol)
+}
+
+/// Evicts `conn_id` from the ephemeral protocol cache.
+pub fn DoLocalLifetimeManager.evict_protocol(mut m: DoLocalLifetimeManager, conn_id: str) {
+    let _ = m.protocol_cache.remove(conn_id)
+}
+
+/// Returns `true` if `conn_id` is currently hosted on this shard (`O(1)` tag lookup).
+pub fn DoLocalLifetimeManager.has_connection(
+    m: DoLocalLifetimeManager,
+    conn_id: str,
+) -> bool needs { DoState } {
+    let _ = m
+    !DoState.list_websocket_ids_with_tag(connection_tag(conn_id)).is_empty()
+}
+
+/// Returns how many local open sockets currently belong to `user_id` (`O(1)` tag lookup).
+pub fn DoLocalLifetimeManager.local_user_connection_count(
+    m: DoLocalLifetimeManager,
+    user_id: str,
+) -> u64 needs { DoState } {
+    let _ = m
+    DoState.list_websocket_ids_with_tag(user_tag(user_id)).len()
+}
+
+/// Looks up the single hibernatable socket ID for `conn_id`, if hosted on this shard.
+pub fn DoLocalLifetimeManager.find_socket_id(
+    m: DoLocalLifetimeManager,
+    conn_id: str,
+) -> Option<str> needs { DoState } {
+    let _ = m
+    let ids = DoState.list_websocket_ids_with_tag(connection_tag(conn_id))
+    if ids.is_empty() { .None } else { .Some(ids[0].clone()) }
+}
+
+/// Resolves a socket's connection ID from its immutable `cid:<id>` tag, falling back to `socket_id`.
+pub fn DoLocalLifetimeManager.socket_connection_id(
+    m: DoLocalLifetimeManager,
+    socket_id: str,
+) -> Option<str> needs { DoState } {
+    let _ = m
+    let tags = DoState.get_tags(socket_id)
+    if connection_id_from_tags(tags.view_of()) is .Some(cid) {
+        return .Some(cid)
+    }
+    if !socket_id.is_empty() {
+        return .Some(socket_id.clone())
+    }
+    .None
+}
+
+/// Resolves the active `HubProtocolKind` for `socket_id`, lazily warming the ephemeral cache
+/// from the WebSocket attachment after hibernation wakeups.
+/// Returns `.None` if the socket has not completed the SignalR handshake yet.
+pub fn DoLocalLifetimeManager.resolve_protocol(
+    mut m: DoLocalLifetimeManager,
+    conn_id: str,
+    socket_id: str,
+) -> Option<bsignalr_protocol.HubProtocolKind> needs { DoState, DoSqlStorage } {
+    if m.protocol_cache.get_view_str(conn_id.clone()) is .Some(kind) {
+        let owned: bsignalr_protocol.HubProtocolKind = match kind {
+            .Json => .Json
+            .MessagePack => .MessagePack
+        }
+        return .Some(owned)
+    }
+    let att_res: Result<Option<ConnectionAttachment>, CloudflareError> = try {
+        Result.Ok(load_connection_snapshot(socket_id, m.store)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let .Ok(.Some(att)) = att_res else {
+        return .None
+    }
+    if !att.snapshot.handshake_completed() {
+        return .None
+    }
+    let proto = att.snapshot.protocol ?? .Json
+    m.cache_protocol(conn_id, proto)
+    .Some(proto)
+}
+
+/// Sends a pre-wrapped `SerializedHubMessage` to `socket_id`, encoding at most once per active
+/// protocol across a broadcast batch.
+pub fn DoLocalLifetimeManager.send_serialized_to_socket(
+    mut m: DoLocalLifetimeManager,
+    conn_id: str,
+    socket_id: str,
+    mut serialized: bsignalr_server.SerializedHubMessage,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let .Some(kind) = m.resolve_protocol(conn_id, socket_id) else {
+        return
+    }
+    let bytes = try {
+        serialized.get_serialized_message(kind)?
+    } catch {
+        e => fail from_server_err(e)
+    }
+    match kind {
+        .Json => {
+            let text = try {
+                std.text.from_utf8_slice(bytes.view_of())?
+            } catch {
+                std.Malformed { .. } => fail .Serialization { message: "non-UTF-8 JSON frame" }
+            }
+            DoState.socket_send_text(socket_id, text)?
+        }
+        .MessagePack => DoState.socket_send_bytes(socket_id, bytes.view_of())?
+    }
+}
+
+/// Broadcasts `method(args)` to `socket_ids`, skipping `excluded` connection IDs, deduplicating
+/// recipients, encoding at most once per protocol, and isolating per-socket send failures.
+pub fn DoLocalLifetimeManager.broadcast_to_sockets(
+    mut m: DoLocalLifetimeManager,
+    socket_ids: [str],
+    excluded: [str],
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoState, DoSqlStorage } {
+    if socket_ids.is_empty() {
+        return
+    }
+    let serialized = bsignalr_server.SerializedHubMessage.from_message(.Invocation {
+        invocation_id: .None
+        target: method.clone()
+        arguments: bsignalr_server.clone_encoded_args(args)
+    })
+    let delivered: std.SecureMap<str, bool> = std.SecureMap.with_key(m.sip_key)
+    for i in 0..socket_ids.len() {
+        let sid = socket_ids[i].clone()
+        let .Some(cid) = m.socket_connection_id(sid) else {
+            continue
+        }
+        if bsignalr_server.str_vec_contains(excluded, cid) {
+            continue
+        }
+        if delivered.contains_str(cid) {
+            continue
+        }
+        delivered.insert(cid.clone(), true)
+        // Per-recipient fault isolation: one failing socket must never abort the broadcast.
+        let send_res: Result<(), CloudflareError> = try {
+            m.send_serialized_to_socket(cid, sid, mut serialized)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        let _ = send_res
+    }
+}
+
+/// Sends a server-to-client invocation with `invocation_id` directly to a local `conn_id`.
+/// Returns `true` if `conn_id` existed locally and the frame was written, `false` otherwise.
+pub fn DoLocalLifetimeManager.send_local_client_invocation(
+    mut m: DoLocalLifetimeManager,
+    conn_id: str,
+    invocation_id: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) -> bool needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let .Some(socket_id) = m.find_socket_id(conn_id) else {
+        return false
+    }
+    let serialized = bsignalr_server.SerializedHubMessage.from_message(.Invocation {
+        invocation_id: .Some(invocation_id.clone())
+        target: method.clone()
+        arguments: bsignalr_server.clone_encoded_args(args)
+    })
+    m.send_serialized_to_socket(conn_id, socket_id, mut serialized)?
+    true
+}
+
+/// Adds a local connection to `group` in SQLite, returning the `GroupTransition` (`0 -> 1`).
+/// If `conn_id` is not hosted on this shard, performs no write and returns `.None`.
+pub fn DoLocalLifetimeManager.add_local_to_group(
+    m: DoLocalLifetimeManager,
+    conn_id: str,
+    group: str,
+) -> Option<GroupTransition> needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    if !m.has_connection(conn_id) {
+        return .None
+    }
+    .Some(m.store.add_to_group(group, conn_id)?)
+}
+
+/// Removes a local connection from `group` in SQLite, returning the `GroupTransition` (`1 -> 0`).
+/// If `conn_id` is not hosted on this shard, performs no write and returns `.None`.
+pub fn DoLocalLifetimeManager.remove_local_from_group(
+    m: DoLocalLifetimeManager,
+    conn_id: str,
+    group: str,
+) -> Option<GroupTransition> needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    if !m.has_connection(conn_id) {
+        return .None
+    }
+    .Some(m.store.remove_from_group(group, conn_id)?)
+}
+
+/// Registers a `bsignalr_server.HubConnectionContext` into `DoState` if not already accepted as
+/// a hibernatable WebSocket (enables `Scaleout` & `CloudflareHubContext` specs seamlessly).
+pub fn DoLocalLifetimeManager.ensure_registered_in_state(
+    mut m: DoLocalLifetimeManager,
+    conn: bsignalr_server.HubConnectionContext,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let cid = conn.connection_id.clone()
+    let proto = conn.protocol ?? .Json
+    m.cache_protocol(cid, proto)
+    if m.has_connection(cid) {
+        return
+    }
+    let tags = build_immutable_tags(cid, conn.user_identifier)?
+    DoState.accept_websocket_with_tags(cid, tags.view_of())?
+    let now_ms = DoState.now_epoch_ms()
+    let snap = conn.to_snapshot(now_ms, now_ms)
+    snap.protocol = .Some(proto)
+    snap.protocol_version = bsignalr_protocol.hub_protocol_version(proto)
+    snap.phase = .Active
+    let att = ConnectionAttachment.new(snap, false)
+    let _ = save_connection_snapshot(cid, m.store, mut att, m.spill_threshold_bytes)?
+}
+
+/// Cleans up a disconnected connection from ephemeral caches, local `ClientResultsManager`,
+/// SQLite tables, and closes the socket if still open. Returns `(emptied_groups, pending_origins)`.
+pub fn DoLocalLifetimeManager.cleanup_disconnected(
+    mut m: DoLocalLifetimeManager,
+    conn_id: str,
+) -> (Vec<str>, Vec<str>) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    m.evict_protocol(conn_id)
+    m.client_results.abort_connection(conn_id)
+    if m.find_socket_id(conn_id) is .Some(sid) {
+        if !DoState.is_socket_closed(sid) {
+            let close_res: Result<(), CloudflareError> = try {
+                DoState.socket_close(sid, .Some(1000), .None)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = close_res
+        }
+    }
+    m.store.cleanup_connection(conn_id)?
+}
+
+/// Registers a connected `HubConnectionContext`.
+pub fn DoLocalLifetimeManager.on_connected(
+    mut m: DoLocalLifetimeManager,
+    conn: bsignalr_server.HubConnectionContext,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    m.ensure_registered_in_state(conn)?
+}
+
+/// Disconnects and cleans up `conn_id`.
+pub fn DoLocalLifetimeManager.on_disconnected(
+    mut m: DoLocalLifetimeManager,
+    conn_id: str,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let _ = m.cleanup_disconnected(conn_id)?
+}
+
+/// Broadcasts `method(args)` to all open sockets on this shard.
+pub fn DoLocalLifetimeManager.send_all(
+    mut m: DoLocalLifetimeManager,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoState, DoSqlStorage } {
+    let sockets = DoState.list_websocket_ids()
+    m.broadcast_to_sockets(sockets.view_of(), [], method, args)
+}
+
+/// Broadcasts `method(args)` to all open sockets on this shard except `excluded`.
+pub fn DoLocalLifetimeManager.send_all_except(
+    mut m: DoLocalLifetimeManager,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+    excluded: [str],
+) needs { DoState, DoSqlStorage } {
+    let sockets = DoState.list_websocket_ids()
+    m.broadcast_to_sockets(sockets.view_of(), excluded, method, args)
+}
+
+/// Sends `method(args)` to a single connection on this shard.
+pub fn DoLocalLifetimeManager.send_connection(
+    mut m: DoLocalLifetimeManager,
+    conn_id: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoState, DoSqlStorage } {
+    let sockets = DoState.list_websocket_ids_with_tag(connection_tag(conn_id))
+    m.broadcast_to_sockets(sockets.view_of(), [], method, args)
+}
+
+/// Sends `method(args)` to multiple connections on this shard.
+pub fn DoLocalLifetimeManager.send_connections(
+    mut m: DoLocalLifetimeManager,
+    conn_ids: [str],
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoState, DoSqlStorage } {
+    let sockets: Vec<str> = []
+    for i in 0..conn_ids.len() {
+        let found = DoState.list_websocket_ids_with_tag(connection_tag(conn_ids[i]))
+        for j in 0..found.len() {
+            sockets.push(found[j].clone())
+        }
+    }
+    m.broadcast_to_sockets(sockets.view_of(), [], method, args)
+}
+
+/// Sends `method(args)` to all members of `group` on this shard (via SQLite `signalr_groups`).
+pub fn DoLocalLifetimeManager.send_group(
+    mut m: DoLocalLifetimeManager,
+    group: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let members = m.store.group_members(group)?
+    let sockets: Vec<str> = []
+    for i in 0..members.len() {
+        let found = DoState.list_websocket_ids_with_tag(connection_tag(members[i]))
+        for j in 0..found.len() {
+            sockets.push(found[j].clone())
+        }
+    }
+    m.broadcast_to_sockets(sockets.view_of(), [], method, args)
+}
+
+/// Sends `method(args)` to all members of `group` on this shard except `excluded`.
+pub fn DoLocalLifetimeManager.send_group_except(
+    mut m: DoLocalLifetimeManager,
+    group: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+    excluded: [str],
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let members = m.store.group_members(group)?
+    let sockets: Vec<str> = []
+    for i in 0..members.len() {
+        let cid = members[i].clone()
+        if !bsignalr_server.str_vec_contains(excluded, cid) {
+            let found = DoState.list_websocket_ids_with_tag(connection_tag(cid))
+            for j in 0..found.len() {
+                sockets.push(found[j].clone())
+            }
+        }
+    }
+    m.broadcast_to_sockets(sockets.view_of(), excluded, method, args)
+}
+
+/// Sends `method(args)` to all members of any of `groups` on this shard.
+pub fn DoLocalLifetimeManager.send_groups(
+    mut m: DoLocalLifetimeManager,
+    groups: [str],
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let sockets: Vec<str> = []
+    for gi in 0..groups.len() {
+        let members = m.store.group_members(groups[gi])?
+        for mi in 0..members.len() {
+            let found = DoState.list_websocket_ids_with_tag(connection_tag(members[mi]))
+            for j in 0..found.len() {
+                sockets.push(found[j].clone())
+            }
+        }
+    }
+    m.broadcast_to_sockets(sockets.view_of(), [], method, args)
+}
+
+/// Sends `method(args)` to all local sockets tagged with `uid:<user_id>`.
+pub fn DoLocalLifetimeManager.send_user(
+    mut m: DoLocalLifetimeManager,
+    user_id: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoState, DoSqlStorage } {
+    let sockets = DoState.list_websocket_ids_with_tag(user_tag(user_id))
+    m.broadcast_to_sockets(sockets.view_of(), [], method, args)
+}
+
+/// Sends `method(args)` to all local sockets belonging to any of `user_ids`.
+pub fn DoLocalLifetimeManager.send_users(
+    mut m: DoLocalLifetimeManager,
+    user_ids: [str],
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoState, DoSqlStorage } {
+    let sockets: Vec<str> = []
+    for i in 0..user_ids.len() {
+        let found = DoState.list_websocket_ids_with_tag(user_tag(user_ids[i]))
+        for j in 0..found.len() {
+            sockets.push(found[j].clone())
+        }
+    }
+    m.broadcast_to_sockets(sockets.view_of(), [], method, args)
+}
+
+/// Adds `conn_id` to `group` if hosted locally.
+pub fn DoLocalLifetimeManager.add_to_group(
+    m: DoLocalLifetimeManager,
+    conn_id: str,
+    group: str,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let _ = m.add_local_to_group(conn_id, group)?
+}
+
+/// Removes `conn_id` from `group` if hosted locally.
+pub fn DoLocalLifetimeManager.remove_from_group(
+    m: DoLocalLifetimeManager,
+    conn_id: str,
+    group: str,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let _ = m.remove_local_from_group(conn_id, group)?
+}
+
+/// Starts a server-to-client invocation expecting a result on a local connection.
+pub fn DoLocalLifetimeManager.start_invoke_connection(
+    mut m: DoLocalLifetimeManager,
+    conn_id: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+    cancel: bsignalr_server.CancellationToken,
+) -> str needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    if cancel.is_cancelled() {
+        fail from_server_err(.Cancelled)
+    }
+    if !m.has_connection(conn_id) {
+        fail from_server_err(.ConnectionNotFound { connection_id: conn_id.clone() })
+    }
+    let inv_id = m.next_invocation_id()
+    m.client_results.add_invocation(
+        conn_id,
+        inv_id,
+        bsignalr_server.ReturnTypeDescriptor.of("Payload"),
+        cancel,
+    )
+    let send_res: Result<bool, CloudflareError> = try {
+        Result.Ok(m.send_local_client_invocation(conn_id, inv_id, method, args)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match send_res {
+        .Ok(true) => inv_id
+        .Ok(false) => {
+            m.client_results.remove_invocation(inv_id)
+            fail from_server_err(.ConnectionNotFound { connection_id: conn_id.clone() })
+        }
+        .Err(err) => {
+            m.client_results.remove_invocation(inv_id)
+            fail err.duplicate()
+        }
+    }
+}
+
+/// Delivers a client's `CompletionOutcome` for a pending local invocation.
+pub fn DoLocalLifetimeManager.set_connection_result(
+    mut m: DoLocalLifetimeManager,
+    conn_id: str,
+    invocation_id: str,
+    outcome: bsignalr_protocol.CompletionOutcome,
+) fails { CloudflareError } {
+    let _ = m.store
+    try {
+        m.client_results.try_complete_result(conn_id, invocation_id, outcome)?
+    } catch {
+        e => fail from_server_err(e)
+    }
+}
+
+/// Retrieves and removes a completed client-result outcome, if resolved.
+pub fn DoLocalLifetimeManager.take_invocation_result(
+    mut m: DoLocalLifetimeManager,
+    invocation_id: str,
+) -> Option<Result<bsignalr_protocol.Payload, bsignalr_server.ServerError>> {
+    m.client_results.take_result(invocation_id)
+}
+
+/// Looks up the expected `ReturnTypeDescriptor` for an active invocation.
+pub fn DoLocalLifetimeManager.try_get_return_type(
+    m: DoLocalLifetimeManager,
+    invocation_id: str,
+) -> Option<bsignalr_server.ReturnTypeDescriptor> {
+    m.client_results.try_get_return_type(invocation_id)
+}
+
+/// Executes an internal `/__dispatch` command directly on a single-shard `DoLocalLifetimeManager`.
+pub fn handle_local_internal_dispatch(
+    mut m: DoLocalLifetimeManager,
+    command: HubControlCommand,
+) -> HubControlResponse needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    match command {
+        .SendAll { method, args } => {
+            m.send_all(method, args.view_of())
+            .Ok
+        }
+        .SendAllExcept { method, args, excluded } => {
+            m.send_all_except(method, args.view_of(), excluded.view_of())
+            .Ok
+        }
+        .SendConnection { conn_id, method, args } => {
+            m.send_connection(conn_id, method, args.view_of())
+            .Ok
+        }
+        .SendConnections { conn_ids, method, args } => {
+            m.send_connections(conn_ids.view_of(), method, args.view_of())
+            .Ok
+        }
+        .SendGroup { group, method, args } => {
+            let _: Result<(), CloudflareError> = try { m.send_group(group, method, args.view_of())?; Result.Ok(()) } catch { e => Result.Err(e) }
+            .Ok
+        }
+        .SendGroupExcept { group, method, args, excluded } => {
+            let _: Result<(), CloudflareError> = try { m.send_group_except(group, method, args.view_of(), excluded.view_of())?; Result.Ok(()) } catch { e => Result.Err(e) }
+            .Ok
+        }
+        .SendGroups { groups, method, args } => {
+            let _: Result<(), CloudflareError> = try { m.send_groups(groups.view_of(), method, args.view_of())?; Result.Ok(()) } catch { e => Result.Err(e) }
+            .Ok
+        }
+        .SendUser { user_id, method, args } => {
+            m.send_user(user_id, method, args.view_of())
+            .Ok
+        }
+        .SendUsers { user_ids, method, args } => {
+            m.send_users(user_ids.view_of(), method, args.view_of())
+            .Ok
+        }
+        .AddToGroup { conn_id, group } => {
+            match m.add_local_to_group(conn_id, group)? {
+                .Some(t) => .GroupUpdated {
+                    became_non_empty: t.became_non_empty
+                    became_empty: t.became_empty
+                }
+                .None => .ConnectionNotFound
+            }
+        }
+        .RemoveFromGroup { conn_id, group } => {
+            match m.remove_local_from_group(conn_id, group)? {
+                .Some(t) => .GroupUpdated {
+                    became_non_empty: t.became_non_empty
+                    became_empty: t.became_empty
+                }
+                .None => .ConnectionNotFound
+            }
+        }
+        .InvokeConnection { conn_id, invocation_id, method, args, .. } => {
+            if m.send_local_client_invocation(conn_id, invocation_id, method, args.view_of())? {
+                .Delivered
+            } else {
+                .ConnectionNotFound
+            }
+        }
+        .DeliverClientResult { conn_id, invocation_id, outcome } => {
+            let owned = outcome.into_owned()?
+            let res: Result<(), bsignalr_server.ServerError> = try {
+                m.client_results.try_complete_result(conn_id, invocation_id, owned)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            match res {
+                .Ok(()) => .Ok
+                .Err(err) => .Error { message: bsignalr_server.server_error_message(err) }
+            }
+        }
+        .AbortClientResults { conn_id } => {
+            m.client_results.abort_connection(conn_id)
+            .Ok
+        }
+    }
+}

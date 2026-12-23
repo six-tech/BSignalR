@@ -1,0 +1,212 @@
+namespace bsignalr_cloudflare
+
+// Single-DO-Alarm multiplexer backed by SQLite `signalr_timers`.
+// Cloudflare Durable Objects expose exactly one alarm slot per object instance. This module
+// multiplexes handshake timeouts (15s), client-result timeouts, orphan-reconciliation sweeps,
+// and custom timers through `signalr_timers`, always scheduling the DO alarm for `MIN(fire_at_ms)`.
+
+/// Logical category of a multiplexed Durable Object timer.
+@derive(Eq, Show)
+pub enum TimerKind {
+    /// Initial SignalR handshake timeout (`HubOptions.handshake_timeout_ms`, default 15s).
+    HandshakeTimeout
+    /// Server-to-client invocation result timeout.
+    ClientResultTimeout
+    /// Periodic orphan reconciliation sweep against live WebSockets.
+    OrphanSweep
+    /// Application or custom timer.
+    Custom { name: str }
+}
+
+/// Encodes `TimerKind` for SQLite storage.
+pub fn TimerKind.as_str(k: TimerKind) -> str {
+    match k {
+        .HandshakeTimeout => "handshake_timeout"
+        .ClientResultTimeout => "client_result_timeout"
+        .OrphanSweep => "orphan_sweep"
+        .Custom { name } => name.clone()
+    }
+}
+
+/// Parses a `TimerKind` from SQLite storage.
+pub fn TimerKind.parse(raw: str) -> TimerKind {
+    if raw == "handshake_timeout" {
+        .HandshakeTimeout
+    } else if raw == "client_result_timeout" {
+        .ClientResultTimeout
+    } else if raw == "orphan_sweep" {
+        .OrphanSweep
+    } else {
+        .Custom { name: raw.clone() }
+    }
+}
+
+/// A single timer entry stored in `signalr_timers`.
+@derive(Eq, Show)
+pub struct ScheduledTimer {
+    /// Unique timer identifier.
+    pub timer_id: str
+    /// Logical timer category.
+    pub kind: TimerKind
+    /// Associated SignalR connection ID (empty string for shard-wide timers like `OrphanSweep`).
+    pub connection_id: str
+    /// Absolute Unix epoch millisecond deadline.
+    pub fire_at_ms: i64
+    /// Optional opaque payload bytes.
+    pub payload: Vec<u8>
+}
+
+/// Multiplexes arbitrary timers onto a Durable Object's single alarm slot via `signalr_timers`.
+@derive(Copy, Eq, Show)
+pub struct MultiplexedAlarmScheduler {
+    priv active: bool
+}
+
+/// Creates a `MultiplexedAlarmScheduler`.
+pub fn MultiplexedAlarmScheduler.new() -> MultiplexedAlarmScheduler {
+    MultiplexedAlarmScheduler { active: true }
+}
+
+/// Schedules or replaces a typed timer and updates the single DO alarm to `MIN(fire_at_ms)`.
+pub fn MultiplexedAlarmScheduler.schedule_typed(
+    s: MultiplexedAlarmScheduler,
+    timer_id: str,
+    kind: TimerKind,
+    connection_id: str,
+    fire_at_ms: i64,
+    payload: Vec<u8>,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let _ = DoSqlStorage.exec(
+        "INSERT OR REPLACE INTO signalr_timers (timer_id, kind, connection_id, fire_at_ms, payload) VALUES (?, ?, ?, ?, ?)",
+        [
+            .Text { value: timer_id.clone() },
+            .Text { value: kind.as_str() },
+            .Text { value: connection_id.clone() },
+            .Integer { value: fire_at_ms },
+            .Blob { bytes: bsignalr_protocol.slice_to_vec(payload.view_of()) },
+        ],
+    )?
+    s.sync_next_alarm()?
+}
+
+/// Cancels `timer_id` and updates or deletes the DO alarm accordingly.
+pub fn MultiplexedAlarmScheduler.cancel_timer(
+    s: MultiplexedAlarmScheduler,
+    timer_id: str,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let _ = DoSqlStorage.exec(
+        "DELETE FROM signalr_timers WHERE timer_id = ?",
+        [.Text { value: timer_id.clone() }],
+    )?
+    s.sync_next_alarm()?
+}
+
+/// Cancels all timers associated with `connection_id` and resyncs the DO alarm.
+pub fn MultiplexedAlarmScheduler.cancel_for_connection(
+    s: MultiplexedAlarmScheduler,
+    connection_id: str,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let _ = DoSqlStorage.exec(
+        "DELETE FROM signalr_timers WHERE connection_id = ?",
+        [.Text { value: connection_id.clone() }],
+    )?
+    s.sync_next_alarm()?
+}
+
+/// Atomically fetches and deletes all timers with `fire_at_ms <= now_ms`, then reschedules
+/// the single DO alarm for the next remaining `MIN(fire_at_ms)` (or deletes it if none remain).
+pub fn MultiplexedAlarmScheduler.take_due_timers(
+    s: MultiplexedAlarmScheduler,
+    now_ms: i64,
+) -> Vec<ScheduledTimer> needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let rows = DoSqlStorage.exec(
+        "SELECT timer_id, kind, connection_id, fire_at_ms, payload FROM signalr_timers WHERE fire_at_ms <= ? ORDER BY fire_at_ms ASC",
+        [.Integer { value: now_ms }],
+    )?
+    let due: Vec<ScheduledTimer> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let r = rows[i]
+        match (r.get(0), r.get(1), r.get(2), r.get(3)) {
+            (
+                .Some(.Text { value: tid }),
+                .Some(.Text { value: kind_raw }),
+                .Some(.Text { value: cid }),
+                .Some(.Integer { value: ts }),
+            ) => {
+                let payload: Vec<u8> = match r.get(4) {
+                    .Some(.Blob { bytes }) => bsignalr_protocol.slice_to_vec(bytes.view_of())
+                    _ => []
+                }
+                due.push(ScheduledTimer {
+                    timer_id: tid
+                    kind: TimerKind.parse(kind_raw)
+                    connection_id: cid
+                    fire_at_ms: ts
+                    payload
+                })
+            }
+            _ => {}
+        }
+    }
+    if !due.is_empty() {
+        let _ = DoSqlStorage.exec(
+            "DELETE FROM signalr_timers WHERE fire_at_ms <= ?",
+            [.Integer { value: now_ms }],
+        )?
+    }
+    s.sync_next_alarm()?
+    due
+}
+
+/// Returns the earliest `fire_at_ms` currently pending in `signalr_timers`, if any.
+pub fn MultiplexedAlarmScheduler.next_deadline_ms(
+    s: MultiplexedAlarmScheduler,
+) -> Option<i64> needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = s
+    let rows = DoSqlStorage.exec("SELECT MIN(fire_at_ms) FROM signalr_timers", [])?
+    if rows.is_empty() {
+        return .None
+    }
+    match rows[0].first() {
+        .Some(.Integer { value }) => .Some(value)
+        _ => .None
+    }
+}
+
+/// Recomputes `MIN(fire_at_ms)` from `signalr_timers` and updates or clears the DO alarm.
+pub fn MultiplexedAlarmScheduler.sync_next_alarm(
+    s: MultiplexedAlarmScheduler,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    match s.next_deadline_ms()? {
+        .Some(min_ts) => DoState.set_alarm(min_ts)?
+        .None => DoState.delete_alarm()?
+    }
+}
+
+/// `bsignalr_server.TimerScheduler` layer backed by `MultiplexedAlarmScheduler`.
+pub layer MultiplexedTimerScheduler: bsignalr_server.TimerScheduler needs { DoState, DoSqlStorage } {
+    fn schedule(
+        timer_id: str,
+        fire_at_ms: i64,
+        payload: Vec<u8>,
+    ) fails { bsignalr_server.ServerError } {
+        try {
+            MultiplexedAlarmScheduler.new().schedule_typed(
+                timer_id,
+                .Custom { name: "generic" },
+                "",
+                fire_at_ms,
+                payload,
+            )?
+        } catch {
+            e => fail to_server_err(e)
+        }
+    }
+    fn cancel(timer_id: str) fails { bsignalr_server.ServerError } {
+        try {
+            MultiplexedAlarmScheduler.new().cancel_timer(timer_id)?
+        } catch {
+            e => fail to_server_err(e)
+        }
+    }
+}

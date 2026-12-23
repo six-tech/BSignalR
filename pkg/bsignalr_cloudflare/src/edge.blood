@@ -1,0 +1,1235 @@
+namespace bsignalr_cloudflare
+
+// Stateless Edge Worker router: CORS preflight, JWT/Bearer/`?access_token` auth, header
+// sanitization, pluggable shard routing (`SingleShardRouter`, `PathPartitionShardRouter`,
+// `StickyPoolShardRouter`), stateless `/negotiate` (zero DO wake, WebSockets-only), WebSocket
+// upgrade routing, and strict `403 Forbidden` blocking of internal `/__dispatch` & `/__coordinator`.
+//
+// Security note: Blood `std.crypto` (`hmac_sha256`, `hmac_sha256_verify`, `ct_eq`) is pre-alpha
+// and unaudited — do not deploy to production without an independent cryptographic audit.
+
+/// Trusted internal header carrying the verified SignalR connection ID from Edge Worker to DO.
+pub const HEADER_CONNECTION_ID: str = "x-signalr-connection-id"
+/// Trusted internal header carrying the resolved Durable Object shard ID.
+pub const HEADER_SHARD_ID: str = "x-signalr-shard-id"
+/// Trusted internal header carrying the verified user ID.
+pub const HEADER_USER_ID: str = "x-signalr-user-id"
+/// Trusted internal header carrying the verified authentication scheme/type.
+pub const HEADER_AUTH_TYPE: str = "x-signalr-auth-type"
+/// Trusted internal header carrying JSON-encoded verified `(claim_type, claim_value)` pairs.
+pub const HEADER_CLAIMS: str = "x-signalr-claims"
+/// Trusted internal header carrying the normalized hub path.
+pub const HEADER_HUB_PATH: str = "x-signalr-hub-path"
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == 0x2f {
+        end -= 1
+    }
+    if end == s.len() { s.clone() } else { s[0..end].clone() }
+}
+
+priv fn split_path_and_query(
+    path_and_query: str,
+    sip_key: std.crypto.SipKey,
+) -> (str, std.SecureMap<str, str>) {
+    let query: std.SecureMap<str, str> = std.SecureMap.with_key(sip_key)
+    let q_opt: Option<u64> = try {
+        Option.Some(path_and_query.find("?")?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    let .Some(q_pos) = q_opt else {
+        return (path_and_query.clone(), query)
+    }
+    let path = path_and_query[0..q_pos].clone()
+    let qs = path_and_query[q_pos + 1..path_and_query.len()].clone()
+    let pairs = qs.split("&")
+    for i in 0..pairs.len() {
+        let pair = pairs[i]
+        if pair.is_empty() {
+            continue
+        }
+        let eq_opt: Option<u64> = try {
+            Option.Some(pair.find("=")? )
+        } catch {
+            std.NotFound { .. } => Option.None
+        }
+        match eq_opt {
+            .Some(eq_pos) => {
+                let raw_k = pair[0..eq_pos].clone()
+                let raw_v = pair[eq_pos + 1..pair.len()].clone()
+                let dk: str = ""
+                let dv: str = ""
+                std.enc.push_percent_decode_form_lossy(mut dk, raw_k)
+                std.enc.push_percent_decode_form_lossy(mut dv, raw_v)
+                query.insert(dk, dv)
+            }
+            .None => {
+                let dk: str = ""
+                std.enc.push_percent_decode_form_lossy(mut dk, pair)
+                query.insert(dk, "")
+            }
+        }
+    }
+    (path, query)
+}
+
+/// Returns keys of a `std.SecureMap<str, str>` sorted lexicographically.
+pub fn sorted_secure_map_keys(m: std.SecureMap<str, str>) -> Vec<str> {
+    let keys = bsignalr_protocol.clone_str_vec(m.keys_view())
+    keys.sort()
+    keys
+}
+
+/// Returns keys of a `std.SecureMap<str, bool>` sorted lexicographically.
+pub fn sorted_secure_set_keys(m: std.SecureMap<str, bool>) -> Vec<str> {
+    let keys = bsignalr_protocol.clone_str_vec(m.keys_view())
+    keys.sort()
+    keys
+}
+
+/// Runtime-agnostic HTTP request representation processed by `EdgeWorkerRouter`.
+/// Stores untrusted headers and query parameters in `std.SecureMap` keyed by `SipKey`.
+pub struct EdgeHttpRequest {
+    /// Uppercase HTTP method (`"GET"`, `"POST"`, `"OPTIONS"`, etc.).
+    pub method: str
+    /// Request path without query string (e.g. `"/test/negotiate"`).
+    pub path: str
+    /// Parsed query string key/value pairs.
+    pub query: std.SecureMap<str, str>
+    /// Case-insensitive HTTP headers normalized to lowercase keys.
+    pub headers: std.SecureMap<str, str>
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates a new `EdgeHttpRequest` using the deterministic fallback `SipKey`.
+pub fn EdgeHttpRequest.new(method: str, path_and_query: str) -> EdgeHttpRequest {
+    EdgeHttpRequest.with_sip_key(method, path_and_query, bsignalr_server.default_sip_key())
+}
+
+/// Creates a new `EdgeHttpRequest` with an explicit `SipKey`.
+pub fn EdgeHttpRequest.with_sip_key(
+    method: str,
+    path_and_query: str,
+    sip_key: std.crypto.SipKey,
+) -> EdgeHttpRequest {
+    let pair = split_path_and_query(path_and_query, sip_key)
+    let upper_method = bsignalr_protocol.fold_lower(method)
+    let method_norm: str = match upper_method {
+        "get" => "GET"
+        "post" => "POST"
+        "options" => "OPTIONS"
+        "put" => "PUT"
+        "delete" => "DELETE"
+        "head" => "HEAD"
+        "patch" => "PATCH"
+        other => other.clone()
+    }
+    EdgeHttpRequest {
+        method: method_norm
+        path: pair.0
+        query: pair.1
+        headers: std.SecureMap.with_key(sip_key)
+        sip_key
+    }
+}
+
+/// Clones an `EdgeHttpRequest`.
+pub fn EdgeHttpRequest.duplicate(req: EdgeHttpRequest) -> EdgeHttpRequest {
+    EdgeHttpRequest {
+        method: req.method.clone()
+        path: req.path.clone()
+        query: bsignalr_server.clone_secure_str_map(req.query, req.sip_key)
+        headers: bsignalr_server.clone_secure_str_map(req.headers, req.sip_key)
+        sip_key: req.sip_key
+    }
+}
+
+/// Returns a copy with header `(name, value)` inserted (lowercase normalized).
+pub fn EdgeHttpRequest.with_header(
+    req: EdgeHttpRequest,
+    name: str,
+    value: str,
+) -> EdgeHttpRequest {
+    let out = req.duplicate()
+    out.headers.insert(bsignalr_protocol.fold_lower(name), value.clone())
+    out
+}
+
+/// Reads a header case-insensitively.
+pub fn EdgeHttpRequest.header(req: EdgeHttpRequest, name: str) -> Option<str> {
+    req.headers.get_cloned_str(bsignalr_protocol.fold_lower(name))
+}
+
+/// Reads a query parameter by key.
+pub fn EdgeHttpRequest.query_param(req: EdgeHttpRequest, key: str) -> Option<str> {
+    req.query.get_cloned_str(key)
+}
+
+/// Runtime-agnostic HTTP response returned directly by `EdgeWorkerRouter`.
+pub struct EdgeHttpResponse {
+    /// HTTP status code.
+    pub status: u16
+    /// Response headers (lowercase keys).
+    pub headers: std.SecureMap<str, str>
+    /// Response body bytes.
+    pub body: Vec<u8>
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Constructs a JSON response with `application/json; charset=utf-8` content type.
+pub fn EdgeHttpResponse.json(status: u16, body: Vec<u8>, sip_key: std.crypto.SipKey) -> EdgeHttpResponse {
+    let headers: std.SecureMap<str, str> = std.SecureMap.with_key(sip_key)
+    headers.insert("content-type", "application/json; charset=utf-8")
+    EdgeHttpResponse {
+        status
+        headers
+        body: bsignalr_protocol.slice_to_vec(body.view_of())
+        sip_key
+    }
+}
+
+/// Constructs a plain-text response.
+pub fn EdgeHttpResponse.text(status: u16, body: str, sip_key: std.crypto.SipKey) -> EdgeHttpResponse {
+    let headers: std.SecureMap<str, str> = std.SecureMap.with_key(sip_key)
+    headers.insert("content-type", "text/plain; charset=utf-8")
+    EdgeHttpResponse {
+        status
+        headers
+        body: std.bytes.of_str(body)
+        sip_key
+    }
+}
+
+/// Constructs an empty response with status code.
+pub fn EdgeHttpResponse.empty(status: u16, sip_key: std.crypto.SipKey) -> EdgeHttpResponse {
+    EdgeHttpResponse {
+        status
+        headers: std.SecureMap.with_key(sip_key)
+        body: []
+        sip_key
+    }
+}
+
+/// Reads a response header case-insensitively.
+pub fn EdgeHttpResponse.header(resp: EdgeHttpResponse, name: str) -> Option<str> {
+    resp.headers.get_cloned_str(bsignalr_protocol.fold_lower(name))
+}
+
+/// Returns the response body as UTF-8 text, if valid UTF-8.
+pub fn EdgeHttpResponse.body_str(resp: EdgeHttpResponse) -> Option<str> {
+    try {
+        Option.Some(std.text.from_utf8_slice(resp.body.view_of())?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+}
+
+/// Result of routing an incoming Edge Worker HTTP request.
+pub enum EdgeRouteAction {
+    /// Respond immediately at the Edge without waking any Durable Object.
+    Respond { response: EdgeHttpResponse }
+    /// Forward the validated WebSocket upgrade request to the resolved Durable Object shard.
+    ForwardWebSocketToDo {
+        /// Target Durable Object shard identifier.
+        shard_id: str
+        /// Verified SignalR connection identifier.
+        connection_id: str
+        /// Verified user identifier, if authenticated.
+        user_id: Option<str>
+        /// Verified authentication type/scheme.
+        auth_type: Option<str>
+        /// Verified `(claim_type, claim_value)` pairs.
+        claims: Vec<(str, str)>
+        /// Normalized hub path.
+        hub_path: str
+        /// Sanitized headers with untrusted client `X-SignalR-*` stripped and verified internal
+        /// headers injected.
+        sanitized_headers: std.SecureMap<str, str>
+    }
+}
+
+/// CORS configuration applied to SignalR Edge Worker responses and `OPTIONS` preflight requests.
+@derive(Eq, Show)
+pub struct CorsConfig {
+    /// Allowed `Origin` values (empty = reflect incoming `Origin`).
+    pub allowed_origins: Vec<str>
+    /// Whether to emit `Access-Control-Allow-Credentials: true`.
+    pub allow_credentials: bool
+    /// `Access-Control-Allow-Headers` value.
+    pub allow_headers: str
+    /// `Access-Control-Allow-Methods` value.
+    pub allow_methods: str
+    /// Optional `Access-Control-Max-Age` seconds.
+    pub max_age_seconds: Option<u32>
+}
+
+/// Returns default SignalR-compatible `CorsConfig`.
+pub fn CorsConfig.default() -> CorsConfig {
+    CorsConfig {
+        allowed_origins: []
+        allow_credentials: true
+        allow_headers: "x-requested-with, x-signalr-user-agent, authorization, content-type"
+        allow_methods: "GET, POST, OPTIONS"
+        max_age_seconds: .Some(86400)
+    }
+}
+
+/// Clones a `CorsConfig`.
+pub fn CorsConfig.duplicate(c: CorsConfig) -> CorsConfig {
+    CorsConfig {
+        allowed_origins: bsignalr_protocol.clone_str_vec(c.allowed_origins.view_of())
+        allow_credentials: c.allow_credentials
+        allow_headers: c.allow_headers.clone()
+        allow_methods: c.allow_methods.clone()
+        max_age_seconds: c.max_age_seconds
+    }
+}
+
+/// Applies CORS headers to `resp` based on `req`'s `Origin` header.
+pub fn CorsConfig.apply(c: CorsConfig, req: EdgeHttpRequest, mut resp: EdgeHttpResponse) {
+    let .Some(origin) = req.header("origin") else {
+        return
+    }
+    let allowed: bool = if c.allowed_origins.is_empty() {
+        true
+    } else {
+        for i in 0..c.allowed_origins.len() {
+            let o = c.allowed_origins[i]
+            if o == "*" || bsignalr_protocol.eq_ignore_case(o, origin) {
+                break true
+            }
+        } else {
+            false
+        }
+    }
+    if !allowed {
+        return
+    }
+    resp.headers.insert("access-control-allow-origin", origin)
+    resp.headers.insert("vary", "Origin")
+    if c.allow_credentials {
+        resp.headers.insert("access-control-allow-credentials", "true")
+    }
+    resp.headers.insert("access-control-allow-headers", c.allow_headers.clone())
+    resp.headers.insert("access-control-allow-methods", c.allow_methods.clone())
+    if c.max_age_seconds is .Some(max_age) {
+        let s: str = ""
+        std.text.push_u64(mut s, max_age.to_u64())
+        resp.headers.insert("access-control-max-age", s)
+    }
+}
+
+/// Result of authenticating an incoming Edge Worker request before waking any Durable Object.
+@derive(Eq, Show)
+pub enum AuthOutcome {
+    /// Request authenticated with verified user identity and claims.
+    Authenticated {
+        user_id: str
+        auth_type: str
+        claims: Vec<(str, str)>
+    }
+    /// Request is anonymous (allowed only when `require_auth` is `false`).
+    Anonymous
+    /// Request credentials are invalid or missing (`401 Unauthorized`).
+    Rejected { reason: str }
+}
+
+/// Service seam for custom ambient Edge authentication validators.
+pub service EdgeAuthValidator {
+    fn authenticate(req: EdgeHttpRequest, now_ms: i64) -> AuthOutcome
+}
+
+/// Validates a static Bearer token (`Authorization: Bearer <tok>` or `?access_token=<tok>`).
+@derive(Eq, Show)
+pub struct StaticBearerValidator {
+    priv expected_token: str
+    priv user_id: str
+}
+
+/// Creates a `StaticBearerValidator` accepting `expected_token` as `user_id`.
+pub fn StaticBearerValidator.new(expected_token: str, user_id: str) -> StaticBearerValidator {
+    StaticBearerValidator {
+        expected_token: expected_token.clone()
+        user_id: user_id.clone()
+    }
+}
+
+/// Clones a `StaticBearerValidator`.
+pub fn StaticBearerValidator.duplicate(v: StaticBearerValidator) -> StaticBearerValidator {
+    StaticBearerValidator {
+        expected_token: v.expected_token.clone()
+        user_id: v.user_id.clone()
+    }
+}
+
+/// Authenticates `req` in constant time using `std.crypto.ct_eq`.
+pub fn StaticBearerValidator.authenticate(
+    v: StaticBearerValidator,
+    req: EdgeHttpRequest,
+    now_ms: i64,
+) -> AuthOutcome {
+    let _ = now_ms
+    match extract_bearer_or_query_token(req) {
+        .Some(pair) => {
+            let tok_bytes = std.bytes.of_str(pair.0)
+            let exp_bytes = std.bytes.of_str(v.expected_token)
+            if std.crypto.ct_eq(tok_bytes.view_of(), exp_bytes.view_of()) {
+                .Authenticated {
+                    user_id: v.user_id.clone()
+                    auth_type: "Bearer"
+                    claims: [("name", v.user_id.clone()), ("auth_source", pair.1)]
+                }
+            } else {
+                .Rejected { reason: "invalid bearer token" }
+            }
+        }
+        .None => .Rejected { reason: "missing bearer token" }
+    }
+}
+
+/// Validates standard HS256 JWTs (`Authorization: Bearer <jwt>` or `?access_token=<jwt>`).
+/// Uses `std.crypto.hmac_sha256` and `hmac_sha256_verify` (pre-alpha / unaudited in Blood `0.0.19`).
+pub struct JwtHs256Validator {
+    priv secret: Vec<u8>
+    priv require_auth: bool
+}
+
+/// Creates an HS256 JWT validator with `secret`.
+pub fn JwtHs256Validator.new(secret: [u8], require_auth: bool) -> JwtHs256Validator {
+    JwtHs256Validator {
+        secret: bsignalr_protocol.slice_to_vec(secret)
+        require_auth
+    }
+}
+
+/// Clones a `JwtHs256Validator`.
+pub fn JwtHs256Validator.duplicate(v: JwtHs256Validator) -> JwtHs256Validator {
+    JwtHs256Validator {
+        secret: bsignalr_protocol.slice_to_vec(v.secret.view_of())
+        require_auth: v.require_auth
+    }
+}
+
+/// Mints an HS256 JWT from a raw JSON claims object string (for testing or tooling).
+pub fn sign_hs256_jwt(secret: [u8], claims_json: str) -> str {
+    let header_bytes = std.bytes.of_str("{\"alg\":\"HS256\",\"typ\":\"JWT\"}")
+    let header = std.enc.base64_str(header_bytes.view_of(), .UrlNoPad)
+    let payload_bytes = std.bytes.of_str(claims_json)
+    let payload = std.enc.base64_str(payload_bytes.view_of(), .UrlNoPad)
+    let signing_input = "${header}.${payload}"
+    let input_bytes = std.bytes.of_str(signing_input)
+    let sig: [u8; 32] = std.crypto.hmac_sha256(secret, input_bytes.view_of())
+    let encoded_sig = std.enc.base64_str(sig, .UrlNoPad)
+    "${signing_input}.${encoded_sig}"
+}
+
+/// Authenticates an HS256 JWT from `Authorization: Bearer <jwt>` or `?access_token=<jwt>`.
+pub fn JwtHs256Validator.authenticate(
+    v: JwtHs256Validator,
+    req: EdgeHttpRequest,
+    now_ms: i64,
+) -> AuthOutcome {
+    let .Some(pair) = extract_bearer_or_query_token(req) else {
+        return if v.require_auth {
+            .Rejected { reason: "missing JWT bearer token" }
+        } else {
+            .Anonymous
+        }
+    }
+    let token = pair.0
+    let source = pair.1
+    let parts = token.split(".")
+    if parts.len() != 3 {
+        return .Rejected { reason: "malformed JWT" }
+    }
+    let signing_input = "${parts[0]}.${parts[1]}"
+    let sig_b64 = std.bytes.of_str(parts[2])
+    let sig_res: Result<Vec<u8>, std.Malformed> = try {
+        Result.Ok(std.enc.base64_decode_vec_with(sig_b64.view_of(), .UrlNoPad, .Strict)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let .Ok(sig_bytes) = sig_res else {
+        return .Rejected { reason: "invalid JWT signature encoding" }
+    }
+    let input_bytes = std.bytes.of_str(signing_input)
+    if !std.crypto.hmac_sha256_verify(v.secret.view_of(), input_bytes.view_of(), sig_bytes.view_of()) {
+        return .Rejected { reason: "JWT signature verification failed" }
+    }
+    let pay_b64 = std.bytes.of_str(parts[1])
+    let pay_res: Result<Vec<u8>, std.Malformed> = try {
+        Result.Ok(std.enc.base64_decode_vec_with(pay_b64.view_of(), .UrlNoPad, .Strict)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let .Ok(payload_bytes) = pay_res else {
+        return .Rejected { reason: "invalid JWT payload encoding" }
+    }
+    let outer = std.json.Cursor.new(payload_bytes.view_of())
+    let doc_opt: Option<std.json.Cursor> = try {
+        outer.next_doc()?
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let .Some(doc) = doc_opt else {
+        return .Rejected { reason: "invalid JWT JSON payload" }
+    }
+    let dk: Option<std.json.Kind> = try {
+        Option.Some(doc.kind()?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    if dk != .Some(.Object) {
+        return .Rejected { reason: "JWT payload must be a JSON object" }
+    }
+    let sub: Option<str> = .None
+    let name: Option<str> = .None
+    let exp_secs: Option<i64> = .None
+    let claims: Vec<(str, str)> = []
+    let cur = doc
+    while true {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Rejected { reason: "invalid JWT JSON payload" }
+        }
+        let .Some(f) = next else { break }
+        let key: str = try {
+            std.json.key_str(f.key_raw)?
+        } catch {
+            std.json.Bad { .. } => return .Rejected { reason: "invalid JWT claim key" }
+        }
+        let vk: std.json.Kind = try {
+            f.value.kind()?
+        } catch {
+            std.json.Bad { .. } => return .Rejected { reason: "invalid JWT claim value" }
+        }
+        match vk {
+            .Str => {
+                let s: str = try {
+                    f.value.as_str()?
+                } catch {
+                    std.json.Bad { .. } => return .Rejected { reason: "invalid JWT string claim" }
+                }
+                if key == "sub" {
+                    sub = .Some(s.clone())
+                } else if key == "name" {
+                    name = .Some(s.clone())
+                }
+                claims.push((key, s))
+            }
+            .Number => {
+                let raw_res: Result<str, bsignalr_protocol.ProtocolError> = try {
+                    let rb = f.value.raw()?
+                    Result.Ok(std.text.from_utf8_slice(rb)?)
+                } catch {
+                    std.json.Bad { .. } => Result.Err(bsignalr_protocol.protocol_err("bad num"))
+                    std.Malformed { .. } => Result.Err(bsignalr_protocol.protocol_err("bad utf8"))
+                }
+                if raw_res is .Ok(raw_s) {
+                    if key == "exp" {
+                        let parsed: Option<i64> = try {
+                            Option.Some(f.value.as_i64()?)
+                        } catch {
+                            std.json.Bad { .. } => Option.None
+                        }
+                        exp_secs = parsed
+                    }
+                    claims.push((key, raw_s))
+                }
+            }
+            .Bool => {
+                let b: bool = try {
+                    f.value.as_bool()?
+                } catch {
+                    std.json.Bad { .. } => false
+                }
+                claims.push((key, if b { "true" } else { "false" }))
+            }
+            _ => {}
+        }
+    }
+    if exp_secs is .Some(exp) {
+        let now_secs: i64 = now_ms / 1000
+        if now_secs > exp {
+            return .Rejected { reason: "JWT has expired" }
+        }
+    }
+    let user_id: str = match sub {
+        .Some(s) => s
+        .None => match name {
+            .Some(n) => n
+            .None => "jwt-user"
+        }
+    }
+    claims.push(("auth_source", source))
+    .Authenticated { user_id, auth_type: "Bearer", claims }
+}
+
+/// Defunctionalized Edge authentication strategy (zero `dyn Trait`, zero stored closures).
+pub enum EdgeAuthStrategy {
+    /// Permits all requests anonymously.
+    AllowAnonymous
+    /// Validates a static Bearer token in constant time.
+    StaticBearer { validator: StaticBearerValidator }
+    /// Validates HS256 JWT tokens.
+    JwtHs256 { validator: JwtHs256Validator }
+}
+
+/// Evaluates `strategy` against `req` and `now_ms`.
+pub fn EdgeAuthStrategy.duplicate(s: EdgeAuthStrategy) -> EdgeAuthStrategy {
+    match s {
+        .AllowAnonymous => .AllowAnonymous
+        .StaticBearer { validator } => .StaticBearer { validator: validator.duplicate() }
+        .JwtHs256 { validator } => .JwtHs256 { validator: validator.duplicate() }
+    }
+}
+
+/// Evaluates `strategy` against `req` and `now_ms`.
+pub fn EdgeAuthStrategy.authenticate(
+    strategy: EdgeAuthStrategy,
+    req: EdgeHttpRequest,
+    now_ms: i64,
+) -> AuthOutcome {
+    match strategy {
+        .AllowAnonymous => .Anonymous
+        .StaticBearer { validator } => validator.authenticate(req, now_ms)
+        .JwtHs256 { validator } => validator.authenticate(req, now_ms)
+    }
+}
+
+/// Service seam for custom ambient Durable Object shard routing.
+pub service ShardRouter {
+    fn resolve_shard(hub_path: str, req: EdgeHttpRequest) -> str
+}
+
+/// Routes all connections for a hub to a single named Durable Object instance.
+@derive(Eq, Show)
+pub struct SingleShardRouter {
+    priv shard_id: str
+}
+
+/// Creates a `SingleShardRouter` targeting `shard_id`.
+pub fn SingleShardRouter.new(shard_id: str) -> SingleShardRouter {
+    SingleShardRouter { shard_id: shard_id.clone() }
+}
+
+/// Resolves the fixed shard ID.
+pub fn SingleShardRouter.resolve_shard(
+    r: SingleShardRouter,
+    hub_path: str,
+    req: EdgeHttpRequest,
+) -> str {
+    let _ = hub_path
+    let _ = req
+    r.shard_id.clone()
+}
+
+/// Routes connections by path partition segment (e.g. `/hubs/sharded/{shard}` -> `"{shard}"`)
+/// or optional query parameter fallback (`?shard=` / `?room=` / `?tenant=`).
+@derive(Eq, Show)
+pub struct PathPartitionShardRouter {
+    priv prefix: str
+    priv default_shard: str
+}
+
+/// Creates a `PathPartitionShardRouter` extracting the segment immediately after `prefix`.
+pub fn PathPartitionShardRouter.new(prefix: str, default_shard: str) -> PathPartitionShardRouter {
+    let norm: str = prefix.clone()
+    if !norm.ends_with("/") {
+        norm.push("/")
+    }
+    PathPartitionShardRouter {
+        prefix: norm
+        default_shard: default_shard.clone()
+    }
+}
+
+/// Resolves the partition shard ID from `hub_path` or query string, falling back to default.
+pub fn PathPartitionShardRouter.resolve_shard(
+    r: PathPartitionShardRouter,
+    hub_path: str,
+    req: EdgeHttpRequest,
+) -> str {
+    if hub_path.starts_with(r.prefix) {
+        let rest = hub_path[r.prefix.len()..hub_path.len()].clone()
+        let slash_opt: Option<u64> = try {
+            Option.Some(rest.find("/")?)
+        } catch {
+            std.NotFound { .. } => Option.None
+        }
+        let seg: str = match slash_opt {
+            .Some(pos) => rest[0..pos].clone()
+            .None => rest
+        }
+        if !seg.is_empty() {
+            return seg
+        }
+    }
+    if req.query_param("shard") is .Some(q) && !q.is_empty() {
+        return q
+    }
+    if req.query_param("room") is .Some(q) && !q.is_empty() {
+        return q
+    }
+    if req.query_param("tenant") is .Some(q) && !q.is_empty() {
+        return q
+    }
+    r.default_shard.clone()
+}
+
+/// Distributes connections round-robin across a fixed pool of `pool_size` DO shards during
+/// `/negotiate`, keeping the subsequent WebSocket upgrade sticky via signed `connectionToken`.
+@derive(Eq, Show)
+pub struct StickyPoolShardRouter {
+    priv prefix: str
+    priv pool_size: u64
+    priv next: u64
+}
+
+/// Creates a `StickyPoolShardRouter` cycling across `{prefix}-0` .. `{prefix}-{pool_size-1}`.
+pub fn StickyPoolShardRouter.new(prefix: str, pool_size: u64) -> StickyPoolShardRouter {
+    let clamped: u64 = if pool_size < 1 { 1 } else { pool_size }
+    StickyPoolShardRouter {
+        prefix: prefix.clone()
+        pool_size: clamped
+        next: 0
+    }
+}
+
+/// Selects the next shard in the pool and advances the round-robin index.
+pub fn StickyPoolShardRouter.resolve_shard(
+    mut r: StickyPoolShardRouter,
+    hub_path: str,
+    req: EdgeHttpRequest,
+) -> str {
+    let _ = hub_path
+    let _ = req
+    let idx: u64 = r.next % r.pool_size
+    r.next += 1
+    "${r.prefix}-$idx"
+}
+
+/// Defunctionalized shard routing strategy (zero `dyn Trait`, zero atomics).
+@derive(Eq, Show)
+pub enum ShardStrategy {
+    Single { router: SingleShardRouter }
+    PathPartition { router: PathPartitionShardRouter }
+    StickyPool { router: StickyPoolShardRouter }
+}
+
+/// Clones a `ShardStrategy`.
+pub fn ShardStrategy.duplicate(s: ShardStrategy) -> ShardStrategy {
+    match s {
+        .Single { router } => .Single { router: SingleShardRouter { shard_id: router.shard_id.clone() } }
+        .PathPartition { router } => .PathPartition {
+            router: PathPartitionShardRouter {
+                prefix: router.prefix.clone()
+                default_shard: router.default_shard.clone()
+            }
+        }
+        .StickyPool { router } => .StickyPool {
+            router: StickyPoolShardRouter {
+                prefix: router.prefix.clone()
+                pool_size: router.pool_size
+                next: router.next
+            }
+        }
+    }
+}
+
+/// Resolves the shard ID and advances any internal round-robin state.
+pub fn ShardStrategy.resolve_shard(
+    mut s: ShardStrategy,
+    hub_path: str,
+    req: EdgeHttpRequest,
+) -> str {
+    match s {
+        .Single { router } => router.resolve_shard(hub_path, req)
+        .PathPartition { router } => router.resolve_shard(hub_path, req)
+        .StickyPool { router } => {
+            let next_router = StickyPoolShardRouter {
+                prefix: router.prefix.clone()
+                pool_size: router.pool_size
+                next: router.next
+            }
+            let id = next_router.resolve_shard(hub_path, req)
+            s = .StickyPool { router: next_router }
+            id
+        }
+    }
+}
+
+/// Stateless Edge Worker router implementing SignalR `/negotiate` (zero DO wake, WebSockets-only),
+/// CORS preflight, JWT/Bearer/`?access_token` auth, header sanitization, WebSocket upgrade routing,
+/// and strict `403 Forbidden` blocking of internal `/__dispatch` & `/__coordinator`.
+pub struct EdgeWorkerRouter {
+    priv signer: ConnectionTokenSigner
+    priv shard_router: ShardStrategy
+    priv auth_validator: EdgeAuthStrategy
+    priv cors: CorsConfig
+    priv require_auth: bool
+    priv next_conn_seq: u64
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates a new `EdgeWorkerRouter` with `signer` and `shard_router`.
+pub fn EdgeWorkerRouter.new(
+    signer: ConnectionTokenSigner,
+    shard_router: ShardStrategy,
+) -> EdgeWorkerRouter {
+    EdgeWorkerRouter {
+        signer: signer.duplicate()
+        shard_router: shard_router.duplicate()
+        auth_validator: .AllowAnonymous
+        cors: CorsConfig.default()
+        require_auth: false
+        next_conn_seq: 1
+        sip_key: bsignalr_server.default_sip_key()
+    }
+}
+
+/// Clones an `EdgeWorkerRouter`.
+pub fn EdgeWorkerRouter.duplicate(r: EdgeWorkerRouter) -> EdgeWorkerRouter {
+    EdgeWorkerRouter {
+        signer: r.signer.duplicate()
+        shard_router: r.shard_router.duplicate()
+        auth_validator: r.auth_validator.duplicate()
+        cors: r.cors.duplicate()
+        require_auth: r.require_auth
+        next_conn_seq: r.next_conn_seq
+        sip_key: r.sip_key
+    }
+}
+
+/// Configures an explicit `SipKey` for `std.SecureMap` and connection ID generation.
+pub fn EdgeWorkerRouter.with_sip_key(
+    r: EdgeWorkerRouter,
+    sip_key: std.crypto.SipKey,
+) -> EdgeWorkerRouter {
+    let out = r.duplicate()
+    out.sip_key = sip_key
+    out
+}
+
+/// Configures an `EdgeAuthStrategy` and whether anonymous connections are rejected.
+pub fn EdgeWorkerRouter.with_auth(
+    r: EdgeWorkerRouter,
+    validator: EdgeAuthStrategy,
+    require_auth: bool,
+) -> EdgeWorkerRouter {
+    let out = r.duplicate()
+    out.auth_validator = validator.duplicate()
+    out.require_auth = require_auth
+    out
+}
+
+/// Overrides the default `CorsConfig`.
+pub fn EdgeWorkerRouter.with_cors(r: EdgeWorkerRouter, cors: CorsConfig) -> EdgeWorkerRouter {
+    let out = r.duplicate()
+    out.cors = cors.duplicate()
+    out
+}
+
+/// Returns a copy of the token signer.
+pub fn EdgeWorkerRouter.signer(r: EdgeWorkerRouter) -> ConnectionTokenSigner {
+    r.signer.duplicate()
+}
+
+priv fn EdgeWorkerRouter.next_connection_id(mut r: EdgeWorkerRouter, now_ms: i64) -> str {
+    let seq = r.next_conn_seq
+    r.next_conn_seq += 1
+    generate_connection_id(now_ms, seq, r.sip_key)
+}
+
+/// Routes an incoming Edge Worker HTTP request against `now_ms`.
+pub fn EdgeWorkerRouter.route(
+    mut r: EdgeWorkerRouter,
+    req: EdgeHttpRequest,
+    now_ms: i64,
+) -> EdgeRouteAction {
+    // 1. Strictly block public access to internal DO dispatch / coordinator routes.
+    if is_internal_dispatch_path(req.path) {
+        let resp = EdgeHttpResponse.text(403, "Forbidden: internal dispatch endpoint", r.sip_key)
+        r.cors.apply(req, mut resp)
+        return .Respond { response: resp }
+    }
+
+    // 2. Handle CORS preflight without waking any Durable Object.
+    if req.method == "OPTIONS" {
+        let resp = EdgeHttpResponse.empty(204, r.sip_key)
+        r.cors.apply(req, mut resp)
+        return .Respond { response: resp }
+    }
+
+    // 3. Stateless `POST /{hub}/negotiate` (zero DO wake, WebSockets-only).
+    if req.method == "POST" && is_negotiate_path(req.path) {
+        let resp = r.handle_negotiate(req, now_ms)
+        r.cors.apply(req, mut resp)
+        return .Respond { response: resp }
+    }
+
+    // 4. WebSocket upgrade `GET /{hub}` (negotiated `?id=` or `skipNegotiation`).
+    if req.method == "GET" && is_websocket_upgrade(req) {
+        return r.handle_websocket_upgrade(req, now_ms)
+    }
+
+    let resp = EdgeHttpResponse.text(404, "Not Found", r.sip_key)
+    r.cors.apply(req, mut resp)
+    .Respond { response: resp }
+}
+
+priv fn EdgeWorkerRouter.handle_negotiate(
+    mut r: EdgeWorkerRouter,
+    req: EdgeHttpRequest,
+    now_ms: i64,
+) -> EdgeHttpResponse {
+    let auth = r.auth_validator.authenticate(req, now_ms)
+    let user_id: Option<str> = .None
+    let auth_type: Option<str> = .None
+    let claims: Vec<(str, str)> = []
+    match auth {
+        .Authenticated { user_id: u, auth_type: at, claims: cs } => {
+            user_id = .Some(u)
+            auth_type = .Some(at)
+            claims = cs
+        }
+        .Anonymous => {
+            if r.require_auth {
+                return EdgeHttpResponse.text(401, "Unauthorized", r.sip_key)
+            }
+        }
+        .Rejected { reason } => {
+            return EdgeHttpResponse.text(401, "Unauthorized: $reason", r.sip_key)
+        }
+    }
+
+    let version: u8 = match req.query_param("negotiateVersion") {
+        .None => 0
+        .Some(raw) => {
+            let parsed: Option<u64> = try {
+                Option.Some(std.num.parse_u64(raw)?)
+            } catch {
+                std.Malformed { .. } => Option.None
+                std.Overflow { .. } => Option.None
+            }
+            match parsed {
+                .Some(0) => 0
+                .Some(1) => 1
+                _ => {
+                    let err_payload: bsignalr_protocol.NegotiatePayload = .Error {
+                        error: bsignalr_protocol.NegotiateError {
+                            error: "The client requested version '$raw', but the server does not support this version."
+                        }
+                    }
+                    let bytes = bsignalr_protocol.write_negotiate_response(err_payload)
+                    return EdgeHttpResponse.json(400, bytes, r.sip_key)
+                }
+            }
+        }
+    }
+
+    let hub_path = strip_negotiate_suffix(req.path)
+    let shard_id = r.shard_router.resolve_shard(hub_path, req)
+    let conn_id = r.next_connection_id(now_ms)
+    let token_payload = ConnectionTokenPayload {
+        shard_id
+        conn_id: conn_id.clone()
+        user_id
+        auth_type
+        claims
+        exp_ms: sat_add_i64(now_ms, r.signer.ttl_ms())
+        hub_path
+    }
+    let connection_token = r.signer.sign(token_payload)
+
+    // Cloudflare Durable Objects advertise WebSockets ONLY so open SSE/LongPolling requests
+    // never pin a DO awake and break WebSocket hibernation.
+    let available_transports: Vec<bsignalr_protocol.TransportSpec> = [
+        bsignalr_protocol.TransportSpec {
+            transport: "WebSockets"
+            transfer_formats: ["Text", "Binary"]
+        }
+    ]
+
+    let payload: bsignalr_protocol.NegotiatePayload = if version == 0 {
+        .V0 {
+            response: bsignalr_protocol.NegotiateResponseV0 {
+                connection_id: connection_token
+                negotiate_version: 0
+                available_transports
+                use_stateful_reconnect: false
+                token_lifetime_seconds: .None
+            }
+        }
+    } else {
+        .V1 {
+            response: bsignalr_protocol.NegotiateResponseV1 {
+                connection_id: conn_id
+                connection_token
+                negotiate_version: 1
+                available_transports
+                use_stateful_reconnect: false
+                token_lifetime_seconds: .None
+            }
+        }
+    }
+    let body = bsignalr_protocol.write_negotiate_response(payload)
+    EdgeHttpResponse.json(200, body, r.sip_key)
+}
+
+priv fn EdgeWorkerRouter.handle_websocket_upgrade(
+    mut r: EdgeWorkerRouter,
+    req: EdgeHttpRequest,
+    now_ms: i64,
+) -> EdgeRouteAction {
+    let hub_path = normalize_hub_path(req.path)
+    let shard_id: str = ""
+    let connection_id: str = ""
+    let user_id: Option<str> = .None
+    let auth_type: Option<str> = .None
+    let claims: Vec<(str, str)> = []
+
+    match req.query_param("id") {
+        .Some(raw_token) => {
+            let tok_res: Result<ConnectionTokenPayload, CloudflareError> = try {
+                Result.Ok(r.signer.verify(raw_token, now_ms)?)
+            } catch {
+                e => Result.Err(e)
+            }
+            let token = match tok_res {
+                .Ok(t) => t
+                .Err(err) => {
+                    let resp = EdgeHttpResponse.text(401, cloudflare_error_message(err), r.sip_key)
+                    r.cors.apply(req, mut resp)
+                    return .Respond { response: resp }
+                }
+            }
+            if token.hub_path != hub_path {
+                let resp = EdgeHttpResponse.text(403, "Connection token hub path mismatch", r.sip_key)
+                r.cors.apply(req, mut resp)
+                return .Respond { response: resp }
+            }
+            let has_explicit_creds = req.header("authorization").is_some()
+                || req.query_param("access_token").is_some()
+            shard_id = token.shard_id
+            connection_id = token.conn_id
+            if has_explicit_creds {
+                match r.auth_validator.authenticate(req, now_ms) {
+                    .Authenticated { user_id: u, auth_type: at, claims: cs } => {
+                        user_id = .Some(u)
+                        auth_type = .Some(at)
+                        claims = cs
+                    }
+                    .Anonymous => {
+                        user_id = token.user_id
+                        auth_type = token.auth_type
+                        claims = token.claims
+                    }
+                    .Rejected { reason } => {
+                        let resp = EdgeHttpResponse.text(401, "Unauthorized: $reason", r.sip_key)
+                        r.cors.apply(req, mut resp)
+                        return .Respond { response: resp }
+                    }
+                }
+            } else if r.require_auth && token.user_id.is_none() {
+                let resp = EdgeHttpResponse.text(401, "Unauthorized", r.sip_key)
+                r.cors.apply(req, mut resp)
+                return .Respond { response: resp }
+            } else {
+                user_id = token.user_id
+                auth_type = token.auth_type
+                claims = token.claims
+            }
+        }
+        .None => {
+            match r.auth_validator.authenticate(req, now_ms) {
+                .Authenticated { user_id: u, auth_type: at, claims: cs } => {
+                    user_id = .Some(u)
+                    auth_type = .Some(at)
+                    claims = cs
+                }
+                .Anonymous => {
+                    if r.require_auth {
+                        let resp = EdgeHttpResponse.text(401, "Unauthorized", r.sip_key)
+                        r.cors.apply(req, mut resp)
+                        return .Respond { response: resp }
+                    }
+                }
+                .Rejected { reason } => {
+                    let resp = EdgeHttpResponse.text(401, "Unauthorized: $reason", r.sip_key)
+                    r.cors.apply(req, mut resp)
+                    return .Respond { response: resp }
+                }
+            }
+            shard_id = r.shard_router.resolve_shard(hub_path, req)
+            connection_id = r.next_connection_id(now_ms)
+        }
+    }
+
+    let sanitized_headers = sanitize_and_inject_headers(
+        req.headers,
+        connection_id,
+        shard_id,
+        user_id,
+        auth_type,
+        claims.view_of(),
+        hub_path,
+        r.sip_key,
+    )
+
+    .ForwardWebSocketToDo {
+        shard_id
+        connection_id
+        user_id
+        auth_type
+        claims
+        hub_path
+        sanitized_headers
+    }
+}
+
+/// Encodes `(claim_type, claim_value)` pairs as compact JSON.
+pub fn encode_claim_pairs_json(claims: [(str, str)]) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_array()
+    for i in 0..claims.len() {
+        w.begin_array()
+        w.str(claims[i].0)
+        w.str(claims[i].1)
+        w.end_array()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Decodes `(claim_type, claim_value)` pairs from compact JSON.
+pub fn decode_claim_pairs_json(raw: str) -> Vec<(str, str)> fails { CloudflareError } {
+    let bytes = std.bytes.of_str(raw)
+    let outer = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        outer.next_doc()?
+    } catch {
+        e => fail .Serialization { message: "invalid claims JSON: ${e.format()}" }
+    }
+    let .Some(doc) = doc_opt else {
+        return []
+    }
+    let out: Vec<(str, str)> = []
+    let cur = doc
+    while true {
+        let eo = try { cur.next_elem()? } catch { e => fail .Serialization { message: e.format() } }
+        let .Some(elem) = eo else { break }
+        let pc = elem
+        let ko = try { pc.next_elem()? } catch { e => fail .Serialization { message: e.format() } }
+        let .Some(kc) = ko else {
+            fail .Serialization { message: "invalid claim pair in header" }
+        }
+        let k = try { kc.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        let vo = try { pc.next_elem()? } catch { e => fail .Serialization { message: e.format() } }
+        let .Some(vc) = vo else {
+            fail .Serialization { message: "invalid claim pair in header" }
+        }
+        let v = try { vc.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        out.push((k, v))
+    }
+    out
+}
+
+/// Strips all untrusted client `X-SignalR-*` headers (preventing header spoofing) and injects
+/// verified internal SignalR metadata headers before forwarding to a Durable Object.
+pub fn sanitize_and_inject_headers(
+    incoming: std.SecureMap<str, str>,
+    connection_id: str,
+    shard_id: str,
+    user_id: Option<str>,
+    auth_type: Option<str>,
+    claims: [(str, str)],
+    hub_path: str,
+    sip_key: std.crypto.SipKey,
+) -> std.SecureMap<str, str> {
+    let sanitized: std.SecureMap<str, str> = std.SecureMap.with_key(sip_key)
+    let keys = incoming.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let lower = bsignalr_protocol.fold_lower(k)
+        if lower.starts_with("x-signalr-") {
+            continue
+        }
+        let v: str = incoming.get_cloned_str(k) ?? ""
+        sanitized.insert(lower, v)
+    }
+    sanitized.insert(HEADER_CONNECTION_ID.clone(), connection_id.clone())
+    sanitized.insert(HEADER_SHARD_ID.clone(), shard_id.clone())
+    sanitized.insert(HEADER_HUB_PATH.clone(), hub_path.clone())
+    if user_id is .Some(uid) {
+        sanitized.insert(HEADER_USER_ID.clone(), uid.clone())
+    }
+    if auth_type is .Some(at) {
+        sanitized.insert(HEADER_AUTH_TYPE.clone(), at.clone())
+    }
+    if !claims.is_empty() {
+        sanitized.insert(HEADER_CLAIMS.clone(), encode_claim_pairs_json(claims))
+    }
+    sanitized
+}
+
+/// Returns `true` if `path` targets an internal-only Durable Object dispatch route
+/// (`/__dispatch` or `/__coordinator`).
+pub fn is_internal_dispatch_path(path: str) -> bool {
+    let normalized = trim_trailing_slashes(path)
+    normalized == "/__dispatch"
+        || normalized.starts_with("/__dispatch/")
+        || normalized.ends_with("/__dispatch")
+        || normalized == "/__coordinator"
+        || normalized.starts_with("/__coordinator/")
+        || normalized.ends_with("/__coordinator")
+}
+
+priv fn is_negotiate_path(path: str) -> bool {
+    let trimmed = trim_trailing_slashes(path)
+    trimmed == "/negotiate" || trimmed.ends_with("/negotiate")
+}
+
+priv fn strip_negotiate_suffix(path: str) -> str {
+    let trimmed = trim_trailing_slashes(path)
+    let base: str = if trimmed.ends_with("/negotiate") {
+        trimmed[0..trimmed.len() - 10].clone()
+    } else {
+        trimmed
+    }
+    normalize_hub_path(base)
+}
+
+priv fn normalize_hub_path(path: str) -> str {
+    let trimmed = trim_trailing_slashes(path)
+    if trimmed.is_empty() { "/" } else { trimmed }
+}
+
+priv fn is_websocket_upgrade(req: EdgeHttpRequest) -> bool {
+    match req.header("upgrade") {
+        .Some(v) => bsignalr_protocol.eq_ignore_case(v, "websocket")
+        .None => false
+    }
+}
+
+/// Extracts a Bearer token from `Authorization: Bearer <tok>` or `?access_token=<tok>`, returning
+/// `(token, source)` where `source` is `"header"` or `"access_token"`.
+pub fn extract_bearer_or_query_token(req: EdgeHttpRequest) -> Option<(str, str)> {
+    if req.header("authorization") is .Some(auth) {
+        if auth.starts_with("Bearer ") || auth.starts_with("bearer ") {
+            let trimmed = auth[7..auth.len()].trim()
+            if !trimmed.is_empty() {
+                return .Some((trimmed, "header"))
+            }
+        }
+    }
+    if req.query_param("access_token") is .Some(tok) {
+        if !tok.is_empty() {
+            return .Some((tok, "access_token"))
+        }
+    }
+    .None
+}

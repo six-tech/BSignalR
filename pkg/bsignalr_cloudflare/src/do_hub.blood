@@ -1,0 +1,1204 @@
+namespace bsignalr_cloudflare
+
+// Hibernation-first `SignalRHubDO` runtime engine (`SignalRHubDoCore`).
+// Bridges Cloudflare Durable Objects WebSocket Hibernation (`accept_websocket`, `websocket_message`,
+// `websocket_close`, `websocket_error`, `alarm`, and internal `/__dispatch`) directly into
+// `bsignalr_server`'s Sans-I/O state machine (`step_connection`), `SerializedHubMessage`,
+// `StreamTracker`, and `HubDescriptor`.
+
+/// Configuration for `SignalRHubDoCore` on Cloudflare Durable Objects.
+@derive(Eq, Show)
+pub struct CloudflareHubOptions {
+    /// Core ASP.NET Core SignalR `HubOptions`.
+    pub hub_options: bsignalr_server.HubOptions
+    /// Maximum serialized attachment size in bytes before `Items` spill to SQLite (capped at 16 KiB).
+    pub attachment_spill_threshold_bytes: u64
+    /// Optional interval in milliseconds for periodic orphan reconciliation sweep alarms.
+    pub orphan_sweep_interval_ms: Option<i64>
+    /// Timeout in milliseconds for pending cross-shard client results.
+    pub client_result_timeout_ms: i64
+    /// When `true`, client-to-server upload stream items are mirrored into `signalr_upload_streams`.
+    pub durable_upload_streams: bool
+}
+
+/// Returns default `CloudflareHubOptions`.
+pub fn CloudflareHubOptions.default() -> CloudflareHubOptions {
+    CloudflareHubOptions {
+        hub_options: bsignalr_server.HubOptions.new()
+        attachment_spill_threshold_bytes: DEFAULT_ATTACHMENT_SPILL_THRESHOLD_BYTES
+        orphan_sweep_interval_ms: .None
+        client_result_timeout_ms: DEFAULT_CROSS_SHARD_RESULT_TTL_MS
+        durable_upload_streams: false
+    }
+}
+
+/// Clones `CloudflareHubOptions`.
+pub fn CloudflareHubOptions.duplicate(o: CloudflareHubOptions) -> CloudflareHubOptions {
+    CloudflareHubOptions {
+        hub_options: o.hub_options.duplicate()
+        attachment_spill_threshold_bytes: o.attachment_spill_threshold_bytes
+        orphan_sweep_interval_ms: o.orphan_sweep_interval_ms
+        client_result_timeout_ms: o.client_result_timeout_ms
+        durable_upload_streams: o.durable_upload_streams
+    }
+}
+
+/// Verified metadata extracted from sanitized Edge Worker headers when accepting a WebSocket
+/// upgrade inside a Durable Object.
+pub struct UpgradeMetadata {
+    pub connection_id: str
+    pub user_id: Option<str>
+    pub auth_type: Option<str>
+    pub claims: Vec<(str, str)>
+    pub hub_path: str
+    pub headers: std.SecureMap<str, str>
+    pub query: std.SecureMap<str, str>
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates `UpgradeMetadata` with empty headers/query.
+pub fn UpgradeMetadata.new(
+    connection_id: str,
+    user_id: Option<str>,
+    hub_path: str,
+    sip_key: std.crypto.SipKey,
+) -> UpgradeMetadata {
+    UpgradeMetadata {
+        connection_id: connection_id.clone()
+        user_id: user_id.clone()
+        auth_type: match user_id { .Some(_) => .Some("Bearer"), .None => .None }
+        claims: []
+        hub_path: hub_path.clone()
+        headers: std.SecureMap.with_key(sip_key)
+        query: std.SecureMap.with_key(sip_key)
+        sip_key
+    }
+}
+
+/// Builds `UpgradeMetadata` from sanitized headers injected by `EdgeWorkerRouter`.
+pub fn UpgradeMetadata.from_headers(
+    headers: std.SecureMap<str, str>,
+    query: std.SecureMap<str, str>,
+    sip_key: std.crypto.SipKey,
+) -> UpgradeMetadata fails { CloudflareError } {
+    let cid_opt = headers.get_cloned_str(HEADER_CONNECTION_ID)
+    let .Some(connection_id) = cid_opt else {
+        fail .Unauthorized { message: "missing trusted $HEADER_CONNECTION_ID" }
+    }
+    if connection_id.is_empty() {
+        fail .Unauthorized { message: "missing trusted $HEADER_CONNECTION_ID" }
+    }
+    let user_id: Option<str> = match headers.get_cloned_str(HEADER_USER_ID) {
+        .Some(u) if !u.is_empty() => .Some(u)
+        _ => .None
+    }
+    let auth_type: Option<str> = match headers.get_cloned_str(HEADER_AUTH_TYPE) {
+        .Some(at) if !at.is_empty() => .Some(at)
+        _ => .None
+    }
+    let claims: Vec<(str, str)> = match headers.get_cloned_str(HEADER_CLAIMS) {
+        .Some(raw) if !raw.is_empty() => decode_claim_pairs_json(raw)?
+        _ => []
+    }
+    let hub_path: str = headers.get_cloned_str(HEADER_HUB_PATH) ?? "/"
+    UpgradeMetadata {
+        connection_id
+        user_id
+        auth_type
+        claims
+        hub_path
+        headers: bsignalr_server.clone_secure_str_map(headers, sip_key)
+        query: bsignalr_server.clone_secure_str_map(query, sip_key)
+        sip_key
+    }
+}
+
+priv struct DoPendingUpload {
+    invocation_id: Option<str>
+    target: str
+    arguments: Vec<bsignalr_protocol.Payload>
+    stream_ids: Vec<str>
+}
+
+priv fn clone_payload_vec(xs: [bsignalr_protocol.Payload]) -> Vec<bsignalr_protocol.Payload> {
+    let out: Vec<bsignalr_protocol.Payload> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i].duplicate())
+    }
+    out
+}
+
+priv fn handshake_timer_id(conn_id: str) -> str {
+    "handshake:$conn_id"
+}
+
+priv fn collect_live_connection_ids() -> Vec<str> needs { DoState } {
+    let out: Vec<str> = []
+    let sockets = DoState.list_websocket_ids()
+    for i in 0..sockets.len() {
+        let sid = sockets[i].clone()
+        let tags = DoState.get_tags(sid)
+        match connection_id_from_tags(tags.view_of()) {
+            .Some(cid) => out.push(cid)
+            .None => {
+                if !sid.is_empty() {
+                    out.push(sid)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn encode_payload_for_sql(payload: bsignalr_protocol.Payload) -> Vec<u8> {
+    match payload {
+        .Json { raw } => std.bytes.of_str(raw)
+        .MessagePack { bytes } => bsignalr_protocol.slice_to_vec(bytes.view_of())
+    }
+}
+
+priv fn payload_to_encoded_args(
+    args: [bsignalr_protocol.Payload],
+) -> Vec<bsignalr_server.EncodedArg> fails { CloudflareError } {
+    let out: Vec<bsignalr_server.EncodedArg> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        let ea = try {
+            bsignalr_server.EncodedArg.from_payload(args[i].duplicate())?
+        } catch {
+            e => fail from_server_err(e)
+        }
+        out.push(ea)
+    }
+    out
+}
+
+priv fn snapshot_from_items(
+    snap: bsignalr_server.ConnectionSnapshot,
+    items: Map<str, str>,
+) -> bsignalr_server.ConnectionSnapshot {
+    let keys = bsignalr_protocol.sorted_map_keys(items)
+    let out: Vec<bsignalr_server.SnapshotItem> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let v: str = items.lookup(k.clone()) ?? "null"
+        out.push(bsignalr_server.SnapshotItem { key: k, value_json: v })
+    }
+    let updated = snap.duplicate()
+    updated.items = move out
+    updated
+}
+
+/// Hibernation-first SignalR Durable Object runtime engine.
+/// Safe to drop and reconstruct across Durable Object hibernation cycles: all durable state lives
+/// strictly in WebSocket immutable tags (`cid:`/`uid:`), WebSocket attachments
+/// (`ConnectionAttachment`), and SQLite (`signalr_groups`, `signalr_connection_items`,
+/// `signalr_timers`, `signalr_upload_streams`, `signalr_pending_results`).
+pub struct SignalRHubDoCore {
+    pub store: SqliteHubStore
+    pub alarms: MultiplexedAlarmScheduler
+    pub local_lifetime: DoLocalLifetimeManager
+    pub descriptor: bsignalr_server.HubDescriptor
+    pub services: bsignalr_server.ServiceProvider
+    pub options: CloudflareHubOptions
+    priv multi_shard: bool
+    priv result_ttl_ms: i64
+    priv upload_trackers: std.SecureMap<str, bsignalr_server.StreamTracker>
+    priv pending_uploads: std.SecureMap<str, Vec<DoPendingUpload>>
+    priv completed_uploads: std.SecureMap<str, std.SecureMap<str, bsignalr_server.ClientStreamReceiver>>
+    priv active_upload_stream_ids: std.SecureMap<str, Vec<str>>
+    priv cancelled_streams: std.SecureMap<str, Vec<str>>
+    priv http_features: std.SecureMap<str, bsignalr_server.HttpContextFeature>
+    priv cold_start_reconcile: OrphanReconcileReport
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Constructs a single-shard `SignalRHubDoCore`, initializes SQLite tables, configures zero-wake
+/// edge JSON ping auto-response (`{"type":6}\x1e`), and reconciles orphaned SQLite rows against
+/// `DoState.list_websocket_ids()`.
+pub fn SignalRHubDoCore.new(
+    move descriptor: bsignalr_server.HubDescriptor,
+    services: bsignalr_server.ServiceProvider,
+    options: CloudflareHubOptions,
+) -> SignalRHubDoCore needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    SignalRHubDoCore.build(
+        move descriptor,
+        services,
+        options,
+        false,
+        bsignalr_server.default_sip_key(),
+    )?
+}
+
+/// Constructs a multi-shard `SignalRHubDoCore` backed by `SignalRCoordinatorDO` via `DoShardClient`.
+pub fn SignalRHubDoCore.with_multi_shard(
+    move descriptor: bsignalr_server.HubDescriptor,
+    services: bsignalr_server.ServiceProvider,
+    options: CloudflareHubOptions,
+    sip_key: std.crypto.SipKey,
+) -> SignalRHubDoCore needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    SignalRHubDoCore.build(move descriptor, services, options, true, sip_key)?
+}
+
+/// Constructs a single-shard `SignalRHubDoCore` with an explicit `SipKey`.
+pub fn SignalRHubDoCore.with_sip_key(
+    move descriptor: bsignalr_server.HubDescriptor,
+    services: bsignalr_server.ServiceProvider,
+    options: CloudflareHubOptions,
+    sip_key: std.crypto.SipKey,
+) -> SignalRHubDoCore needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    SignalRHubDoCore.build(move descriptor, services, options, false, sip_key)?
+}
+
+priv fn SignalRHubDoCore.build(
+    move descriptor: bsignalr_server.HubDescriptor,
+    services: bsignalr_server.ServiceProvider,
+    options: CloudflareHubOptions,
+    multi_shard: bool,
+    sip_key: std.crypto.SipKey,
+) -> SignalRHubDoCore needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let store = SqliteHubStore.new()?
+
+    // Configure zero-wake edge JSON ping auto-response (0 DO wake / 0 GB-s idle).
+    DoState.set_websocket_auto_response(JSON_PING_PAYLOAD, JSON_PING_PAYLOAD)?
+
+    // Reconcile orphaned SQLite rows against live hibernated sockets.
+    let live_ids = collect_live_connection_ids()
+    let cold_start_reconcile = store.reconcile_orphans(live_ids.view_of(), sip_key)?
+
+    let alarms = MultiplexedAlarmScheduler.new()
+    let local_lifetime = DoLocalLifetimeManager.with_sip_key(store, sip_key)
+    local_lifetime.set_spill_threshold(options.attachment_spill_threshold_bytes)
+
+    SignalRHubDoCore {
+        store
+        alarms
+        local_lifetime
+        descriptor
+        services: services.duplicate()
+        options: options.duplicate()
+        multi_shard
+        result_ttl_ms: options.client_result_timeout_ms
+        upload_trackers: std.SecureMap.with_key(sip_key)
+        pending_uploads: std.SecureMap.with_key(sip_key)
+        completed_uploads: std.SecureMap.with_key(sip_key)
+        active_upload_stream_ids: std.SecureMap.with_key(sip_key)
+        cancelled_streams: std.SecureMap.with_key(sip_key)
+        http_features: std.SecureMap.with_key(sip_key)
+        cold_start_reconcile
+        sip_key
+    }
+}
+
+/// Returns a copy of the `OrphanReconcileReport` produced during DO cold start.
+pub fn SignalRHubDoCore.cold_start_reconcile_report(
+    c: SignalRHubDoCore,
+) -> OrphanReconcileReport {
+    c.cold_start_reconcile.duplicate()
+}
+
+/// Returns the number of deferred client-to-server upload invocations awaiting stream completion.
+pub fn SignalRHubDoCore.pending_upload_count(c: SignalRHubDoCore, conn_id: str) -> u64 {
+    match c.pending_uploads.get_view_str(conn_id) {
+        .Some(xs) => xs.len()
+        .None => 0
+    }
+}
+
+/// Accepts a hibernatable WebSocket with immutable `cid:` / `uid:` tags, persists the initial
+/// pre-handshake attachment, and schedules the SignalR handshake timeout alarm.
+pub fn SignalRHubDoCore.accept_websocket(
+    mut c: SignalRHubDoCore,
+    socket_id: str,
+    meta: UpgradeMetadata,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let tags = build_immutable_tags(meta.connection_id, meta.user_id)?
+    DoState.accept_websocket_with_tags(socket_id, tags.view_of())?
+    c.initialize_accepted_websocket(socket_id, meta)?
+}
+
+/// Initializes snapshot attachment and handshake timeout alarm for an already-accepted WebSocket.
+pub fn SignalRHubDoCore.initialize_accepted_websocket(
+    mut c: SignalRHubDoCore,
+    socket_id: str,
+    meta: UpgradeMetadata,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let now_ms = DoState.now_epoch_ms()
+    let snap = bsignalr_server.ConnectionSnapshot.new(meta.connection_id, now_ms)
+    snap.user_id = meta.user_id.clone()
+    let claims: Vec<bsignalr_server.SnapshotClaim> = []
+    for i in 0..meta.claims.len() {
+        claims.push(bsignalr_server.SnapshotClaim {
+            claim_type: meta.claims[i].0.clone()
+            value: meta.claims[i].1.clone()
+        })
+    }
+    if meta.auth_type is .Some(at) {
+        claims.push(bsignalr_server.SnapshotClaim {
+            claim_type: "__auth_type"
+            value: at.clone()
+        })
+    }
+    snap.claims = move claims
+
+    let att = ConnectionAttachment.new(snap, false)
+    let _ = save_connection_snapshot(
+        socket_id,
+        c.store,
+        mut att,
+        c.options.attachment_spill_threshold_bytes,
+    )?
+
+    c.http_features.insert(
+        meta.connection_id.clone(),
+        bsignalr_server.HttpContextFeature {
+            path: meta.hub_path.clone()
+            query: bsignalr_server.map_from_secure_map(meta.query)
+            headers: bsignalr_server.map_from_secure_map(meta.headers)
+            remote_addr: .None
+            scheme: .Some("https")
+        },
+    )
+
+    if c.options.hub_options.handshake_timeout_ms is .Some(timeout_ms) {
+        let delta: i64 = if timeout_ms > std.i64.MAX.to_u64() { 15000 } else { timeout_ms.to_i64() }
+        let deadline = sat_add_i64(now_ms, delta)
+        c.alarms.schedule_typed(
+            handshake_timer_id(meta.connection_id),
+            .HandshakeTimeout,
+            meta.connection_id,
+            deadline,
+            [],
+        )?
+    }
+}
+
+priv fn SignalRHubDoCore.build_connection_context(
+    c: SignalRHubDoCore,
+    snap: bsignalr_server.ConnectionSnapshot,
+) -> bsignalr_server.HubConnectionContext {
+    let conn = bsignalr_server.HubConnectionContext.with_sip_key(
+        snap.connection_id,
+        c.options.hub_options.to_connection_options(),
+        c.sip_key,
+    )
+    if snap.protocol is .Some(kind) {
+        conn.set_protocol(kind)
+    }
+    conn.set_user_identifier(snap.user_id)
+    let auth_type: Option<str> = .None
+    let claims: Vec<bsignalr_server.Claim> = []
+    for i in 0..snap.claims.len() {
+        let sc = snap.claims[i]
+        if sc.claim_type == "__auth_type" {
+            auth_type = .Some(sc.value.clone())
+        } else {
+            claims.push(bsignalr_server.Claim.new(sc.claim_type, sc.value))
+        }
+    }
+    if snap.user_id is .Some(uid) {
+        let has_name_id = false
+        let has_name = false
+        for i in 0..claims.len() {
+            if claims[i].claim_type == bsignalr_server.CLAIM_NAME_IDENTIFIER {
+                has_name_id = true
+            }
+            if claims[i].claim_type == bsignalr_server.CLAIM_NAME {
+                has_name = true
+            }
+        }
+        if !has_name_id {
+            claims.push(bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME_IDENTIFIER, uid))
+        }
+        if !has_name {
+            claims.push(bsignalr_server.Claim.new(bsignalr_server.CLAIM_NAME, uid))
+        }
+        conn.set_user(bsignalr_server.ClaimsPrincipal.authenticated(
+            auth_type ?? "Bearer",
+            claims,
+        ))
+    }
+    for i in 0..snap.items.len() {
+        conn.set_item(snap.items[i].key, snap.items[i].value_json)
+    }
+    if c.http_features.get_view_str(snap.connection_id) is .Some(http) {
+        conn.features.http_context = .Some(http.duplicate())
+    }
+    conn
+}
+
+priv fn SignalRHubDoCore.sync_items_to_snapshot(
+    c: SignalRHubDoCore,
+    socket_id: str,
+    hub_conn: bsignalr_server.HubConnectionContext,
+    mut att: ConnectionAttachment,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let latest = hub_conn.items_snapshot()
+    let updated = snapshot_from_items(att.snapshot.duplicate(), latest)
+    if updated.items != att.snapshot.items {
+        att.snapshot = updated
+        let _ = save_connection_snapshot(
+            socket_id,
+            c.store,
+            mut att,
+            c.options.attachment_spill_threshold_bytes,
+        )?
+    }
+}
+
+priv fn SignalRHubDoCore.is_active_upload_stream(
+    c: SignalRHubDoCore,
+    conn_id: str,
+    stream_id: str,
+) -> bool {
+    match c.active_upload_stream_ids.get_view_str(conn_id) {
+        .Some(ids) => bsignalr_server.str_vec_contains(ids.view_of(), stream_id)
+        .None => false
+    }
+}
+
+priv fn SignalRHubDoCore.record_active_upload_streams(
+    mut c: SignalRHubDoCore,
+    conn_id: str,
+    stream_ids: [str],
+) {
+    let existing: Vec<str> = match c.active_upload_stream_ids.remove(conn_id.clone()) {
+        .Some(xs) => xs
+        .None => []
+    }
+    for i in 0..stream_ids.len() {
+        let sid = stream_ids[i].clone()
+        if !bsignalr_server.str_vec_contains(existing.view_of(), sid) {
+            existing.push(sid)
+        }
+    }
+    c.active_upload_stream_ids.insert(conn_id.clone(), existing)
+}
+
+priv fn SignalRHubDoCore.remove_active_upload_stream(
+    mut c: SignalRHubDoCore,
+    conn_id: str,
+    stream_id: str,
+) {
+    if c.active_upload_stream_ids.remove(conn_id.clone()) is .Some(xs) {
+        let kept: Vec<str> = []
+        for i in 0..xs.len() {
+            if xs[i] != stream_id {
+                kept.push(xs[i].clone())
+            }
+        }
+        if !kept.is_empty() {
+            c.active_upload_stream_ids.insert(conn_id.clone(), kept)
+        }
+    }
+}
+
+priv fn SignalRHubDoCore.send_server_message(
+    mut c: SignalRHubDoCore,
+    conn_id: str,
+    socket_id: str,
+    msg: bsignalr_server.ServerHubMessage,
+) needs { DoState, DoSqlStorage } {
+    let serialized = bsignalr_server.SerializedHubMessage.from_message(msg)
+    let res: Result<(), CloudflareError> = try {
+        c.local_lifetime.send_serialized_to_socket(conn_id, socket_id, mut serialized)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    let _ = res
+}
+
+priv fn SignalRHubDoCore.flush_method_context(
+    mut c: SignalRHubDoCore,
+    mut mctx: bsignalr_server.HubMethodContext,
+) needs { DoState, DoSqlStorage } {
+    let gcmds = mctx.groups.drain()
+    for i in 0..gcmds.len() {
+        match gcmds[i] {
+            .Add { connection_id, group_name } => {
+                let res: Result<(), CloudflareError> = try {
+                    c.local_lifetime.add_to_group(connection_id, group_name)?
+                    Result.Ok(())
+                } catch {
+                    e => Result.Err(e)
+                }
+                let _ = res
+            }
+            .Remove { connection_id, group_name } => {
+                let res: Result<(), CloudflareError> = try {
+                    c.local_lifetime.remove_from_group(connection_id, group_name)?
+                    Result.Ok(())
+                } catch {
+                    e => Result.Err(e)
+                }
+                let _ = res
+            }
+        }
+    }
+    let ccmds = mctx.client_commands.drain()
+    for i in 0..ccmds.len() {
+        let cmd = ccmds[i]
+        let args = cmd.args.view_of()
+        let method = cmd.method.clone()
+        match cmd.target {
+            .All => c.local_lifetime.send_all(method, args)
+            .AllExcept { excluded } => c.local_lifetime.send_all_except(method, args, excluded.view_of())
+            .Single { connection_id } => c.local_lifetime.send_connection(connection_id, method, args)
+            .Multiple { connection_ids } => c.local_lifetime.send_connections(connection_ids.view_of(), method, args)
+            .Group { group_name } => {
+                let res: Result<(), CloudflareError> = try {
+                    c.local_lifetime.send_group(group_name, method, args)?
+                    Result.Ok(())
+                } catch {
+                    e => Result.Err(e)
+                }
+                let _ = res
+            }
+            .GroupExcept { group_name, excluded } => {
+                let res: Result<(), CloudflareError> = try {
+                    c.local_lifetime.send_group_except(group_name, method, args, excluded.view_of())?
+                    Result.Ok(())
+                } catch {
+                    e => Result.Err(e)
+                }
+                let _ = res
+            }
+            .Groups { group_names } => {
+                let res: Result<(), CloudflareError> = try {
+                    c.local_lifetime.send_groups(group_names.view_of(), method, args)?
+                    Result.Ok(())
+                } catch {
+                    e => Result.Err(e)
+                }
+                let _ = res
+            }
+            .User { user_id } => c.local_lifetime.send_user(user_id, method, args)
+            .Users { user_ids } => c.local_lifetime.send_users(user_ids.view_of(), method, args)
+        }
+    }
+}
+
+priv fn SignalRHubDoCore.execute_unary_invocation(
+    mut c: SignalRHubDoCore,
+    socket_id: str,
+    mut hub_conn: bsignalr_server.HubConnectionContext,
+    mut att: ConnectionAttachment,
+    invocation_id: Option<str>,
+    target: str,
+    arguments: [bsignalr_protocol.Payload],
+    mut receivers: Vec<bsignalr_server.ClientStreamReceiver>,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let conn_id = hub_conn.connection_id.clone()
+    let .Some(method) = c.descriptor.get_method(target.clone()) else {
+        if invocation_id is .Some(inv_id) {
+            let err: bsignalr_server.ServerError = .MethodNotFound { name: target.clone() }
+            c.send_server_message(conn_id, socket_id, .Completion {
+                invocation_id: inv_id.clone()
+                outcome: .Error { message: err.wire_message(c.options.hub_options.detailed_errors_enabled()) }
+            })
+        }
+        return
+    }
+    let enc_args = payload_to_encoded_args(arguments)?
+    let mctx = bsignalr_server.HubMethodContext.new(hub_conn.duplicate(), c.services.duplicate())
+    let call_res: Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> = try {
+        Result.Ok(method.invoke_unary(mut mctx, enc_args.view_of(), mut receivers)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    c.flush_method_context(mut mctx)
+    hub_conn = mctx.context.connection()
+    c.sync_items_to_snapshot(socket_id, hub_conn.duplicate(), mut att)?
+    if invocation_id is .Some(inv_id) {
+        let outcome: bsignalr_server.ServerCompletionOutcome = match call_res {
+            .Ok(.Some(v)) => .Value { value: v }
+            .Ok(.None) => .Void
+            .Err(err) => .Error { message: err.wire_message(c.options.hub_options.detailed_errors_enabled()) }
+        }
+        c.send_server_message(conn_id, socket_id, .Completion { invocation_id: inv_id.clone(), outcome })
+    }
+}
+
+priv fn SignalRHubDoCore.execute_server_stream(
+    mut c: SignalRHubDoCore,
+    socket_id: str,
+    hub_conn: bsignalr_server.HubConnectionContext,
+    mut att: ConnectionAttachment,
+    invocation_id: str,
+    target: str,
+    arguments: [bsignalr_protocol.Payload],
+    mut receivers: Vec<bsignalr_server.ClientStreamReceiver>,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let conn_id = hub_conn.connection_id.clone()
+    let .Some(method) = c.descriptor.get_method(target.clone()) else {
+        let err: bsignalr_server.ServerError = .MethodNotFound { name: target.clone() }
+        c.send_server_message(conn_id, socket_id, .Completion {
+            invocation_id: invocation_id.clone()
+            outcome: .Error { message: err.wire_message(c.options.hub_options.detailed_errors_enabled()) }
+        })
+        return
+    }
+    let enc_args = payload_to_encoded_args(arguments)?
+    let mctx = bsignalr_server.HubMethodContext.new(hub_conn.duplicate(), c.services.duplicate())
+    let stream_res: Result<Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>>, bsignalr_server.ServerError> = try {
+        Result.Ok(method.invoke_stream(mut mctx, enc_args.view_of(), mut receivers)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    c.flush_method_context(mut mctx)
+    c.sync_items_to_snapshot(socket_id, mctx.context.connection(), mut att)?
+    let final_err: Option<bsignalr_server.ServerError> = .None
+    match stream_res {
+        .Err(err) => final_err = .Some(err)
+        .Ok(items) => {
+            let cancel_list: Vec<str> = match c.cancelled_streams.get_view_str(conn_id) {
+                .Some(xs) => bsignalr_protocol.clone_str_vec(xs.view_of())
+                .None => []
+            }
+            for i in 0..items.len() {
+                if bsignalr_server.str_vec_contains(cancel_list.view_of(), invocation_id) {
+                    break
+                }
+                match items[i] {
+                    .Ok(item) => {
+                        c.send_server_message(conn_id, socket_id, .StreamItem {
+                            invocation_id: invocation_id.clone()
+                            item: item.duplicate()
+                        })
+                    }
+                    .Err(err) => {
+                        final_err = .Some(err.clone())
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let comp_outcome: bsignalr_server.ServerCompletionOutcome = match final_err {
+        .Some(err) => .Error { message: err.wire_message(c.options.hub_options.detailed_errors_enabled()) }
+        .None => .Void
+    }
+    c.send_server_message(conn_id, socket_id, .Completion { invocation_id: invocation_id.clone(), outcome: comp_outcome })
+}
+
+priv fn SignalRHubDoCore.ensure_upload_tracker(mut c: SignalRHubDoCore, conn_id: str) {
+    if !c.upload_trackers.contains_str(conn_id.clone()) {
+        let cap = c.options.hub_options.stream_buffer_capacity
+            ?? bsignalr_server.DEFAULT_STREAM_BUFFER_CAPACITY
+        c.upload_trackers.insert(
+            conn_id.clone(),
+            bsignalr_server.StreamTracker.with_sip_key(cap, c.sip_key),
+        )
+    }
+}
+
+priv fn SignalRHubDoCore.flush_ready_uploads(
+    mut c: SignalRHubDoCore,
+    socket_id: str,
+    mut hub_conn: bsignalr_server.HubConnectionContext,
+    mut att: ConnectionAttachment,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let conn_id = hub_conn.connection_id.clone()
+    let .Some(pending_list) = c.pending_uploads.remove(conn_id.clone()) else {
+        return
+    }
+    let comp_map: std.SecureMap<str, bsignalr_server.ClientStreamReceiver> = match c.completed_uploads.remove(conn_id.clone()) {
+        .Some(m) => m
+        .None => std.SecureMap.with_key(c.sip_key)
+    }
+    let still_pending: Vec<DoPendingUpload> = []
+    let ready_indices: Vec<u64> = []
+    for i in 0..pending_list.len() {
+        let sids = pending_list[i].stream_ids.view_of()
+        let all_done = for j in 0..sids.len() {
+            if !comp_map.contains_str(sids[j]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_done {
+            ready_indices.push(i)
+        }
+    }
+    let ready_list: Vec<DoPendingUpload> = []
+    for i in 0..pending_list.len() {
+        let is_ready = for ri in 0..ready_indices.len() {
+            if ready_indices[ri] == i {
+                break true
+            }
+        } else {
+            false
+        }
+        let item = DoPendingUpload {
+            invocation_id: pending_list[i].invocation_id.clone()
+            target: pending_list[i].target.clone()
+            arguments: clone_payload_vec(pending_list[i].arguments.view_of())
+            stream_ids: bsignalr_protocol.clone_str_vec(pending_list[i].stream_ids.view_of())
+        }
+        if is_ready {
+            ready_list.push(item)
+        } else {
+            still_pending.push(item)
+        }
+    }
+    if !still_pending.is_empty() {
+        c.pending_uploads.insert(conn_id.clone(), still_pending)
+    }
+    let ready_receivers: Vec<Vec<bsignalr_server.ClientStreamReceiver>> = []
+    for i in 0..ready_list.len() {
+        let rxs: Vec<bsignalr_server.ClientStreamReceiver> = []
+        let sids = ready_list[i].stream_ids.view_of()
+        for j in 0..sids.len() {
+            let sid = sids[j].clone()
+            match comp_map.remove(sid.clone()) {
+                .Some(rx) => rxs.push(move rx)
+                .None => rxs.push(bsignalr_server.ClientStreamReceiver.new(sid))
+            }
+        }
+        ready_receivers.push(move rxs)
+    }
+    if !comp_map.is_empty() {
+        c.completed_uploads.insert(conn_id, move comp_map)
+    }
+    for i in 0..ready_list.len() {
+        let p = ready_list[i]
+        let rxs = std.mem.replace(mut ready_receivers[i], [])
+        c.execute_unary_invocation(
+            socket_id,
+            mut hub_conn,
+            mut att,
+            p.invocation_id,
+            p.target,
+            p.arguments.view_of(),
+            mut rxs,
+        )?
+    }
+}
+
+/// Handles an inbound WebSocket message from Cloudflare Hibernation (`websocket_message`).
+/// Binary MessagePack pings (`[0x02, 0x91, 0x06]`) hit the zero-allocation fast-path BEFORE
+/// touching attachments or SQLite!
+pub fn SignalRHubDoCore.websocket_message(
+    mut c: SignalRHubDoCore,
+    socket_id: str,
+    frame: bsignalr_server.RawFrame,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    // Zero-allocation MessagePack binary ping fast-path: reply `[0x02, 0x91, 0x06]`
+    // immediately before touching attachments or SQLite!
+    if frame is .Binary { bytes } {
+        if is_msgpack_ping(bytes.view_of()) {
+            DoState.socket_send_bytes(socket_id, MSGPACK_PING_BYTES)?
+            return
+        }
+    }
+
+    let .Some(att) = load_connection_snapshot(socket_id, c.store)? else {
+        let _: Result<(), CloudflareError> = try {
+            DoState.socket_close(socket_id, .Some(1008), .Some("Missing connection snapshot"))?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        return
+    }
+
+    let was_handshaked = att.snapshot.handshake_completed()
+    let now_ms = DoState.now_epoch_ms()
+    let snap = att.snapshot.duplicate()
+    let actions = bsignalr_server.step_connection(
+        mut snap,
+        c.options.hub_options.duplicate(),
+        frame,
+        now_ms,
+    )
+    att.snapshot = snap
+    let just_completed_handshake = !was_handshaked && att.snapshot.handshake_completed()
+    let conn_id = att.snapshot.connection_id.clone()
+    let hub_conn = c.build_connection_context(att.snapshot.duplicate())
+
+    // Execute pre-handshake / handshake frames first so client receives `{}\x1e` before any
+    // coalesced invocation replies!
+    let deferred: Vec<bsignalr_server.ServerAction> = []
+    let saw_persist = false
+    let closed = for i in 0..actions.len() {
+        let action = std.mem.replace(mut actions[i], .PersistSnapshot)
+        match action {
+            .SendFrame { frame: out } => send_raw_frame_to_socket(socket_id, out)?
+            .PersistSnapshot => saw_persist = true
+            .CloseConnection { error, send_close_frame, .. } => {
+                if send_close_frame is .Some(cf) {
+                    let _: Result<(), CloudflareError> = try { send_raw_frame_to_socket(socket_id, cf)?; Result.Ok(()) } catch { e => Result.Err(e) }
+                }
+                hub_conn.abort()
+                let code: u16 = if error.is_some() { 1011 } else { 1000 }
+                let _: Result<(), CloudflareError> = try { DoState.socket_close(socket_id, .Some(code), error)?; Result.Ok(()) } catch { e => Result.Err(e) }
+                c.cleanup_closed_connection(conn_id)
+                break true
+            }
+            other => deferred.push(move other)
+        }
+    } else {
+        false
+    }
+    if closed {
+        return
+    }
+
+    if just_completed_handshake || saw_persist {
+        let _ = save_connection_snapshot(
+            socket_id,
+            c.store,
+            mut att,
+            c.options.attachment_spill_threshold_bytes,
+        )?
+    }
+
+    if just_completed_handshake {
+        let proto = att.snapshot.protocol ?? .Json
+        c.local_lifetime.cache_protocol(conn_id, proto)
+        let _: Result<(), CloudflareError> = try {
+            c.alarms.cancel_timer(handshake_timer_id(conn_id))?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        c.local_lifetime.on_connected(hub_conn.duplicate())?
+        c.sync_items_to_snapshot(socket_id, hub_conn.duplicate(), mut att)?
+    }
+
+    for i in 0..deferred.len() {
+        let action = std.mem.replace(mut deferred[i], .PersistSnapshot)
+        c.dispatch_deferred_action(socket_id, conn_id, mut hub_conn, mut att, move action)?
+    }
+}
+
+priv fn SignalRHubDoCore.complete_client_stream(
+    mut c: SignalRHubDoCore,
+    socket_id: str,
+    conn_id: str,
+    mut hub_conn: bsignalr_server.HubConnectionContext,
+    mut att: ConnectionAttachment,
+    stream_id: str,
+    error: Option<str>,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    c.remove_active_upload_stream(conn_id, stream_id)
+    if c.options.durable_upload_streams {
+        let _: Result<(), CloudflareError> = try {
+            let _ = c.store.take_upload_stream_items(conn_id, stream_id)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    c.ensure_upload_tracker(conn_id)
+    let rx_opt: Option<bsignalr_server.ClientStreamReceiver> = match c.upload_trackers.remove(conn_id.clone()) {
+        .Some(tracker) => {
+            let cr: Result<bsignalr_server.ClientStreamReceiver, bsignalr_server.ServerError> = try {
+                Result.Ok(tracker.complete(stream_id, error)?)
+            } catch {
+                e => Result.Err(e)
+            }
+            c.upload_trackers.insert(conn_id.clone(), move tracker)
+            match cr {
+                .Ok(rx) => .Some(move rx)
+                .Err(_) => .None
+            }
+        }
+        .None => .None
+    }
+    match rx_opt {
+        .Some(rx) => {
+            let cm: std.SecureMap<str, bsignalr_server.ClientStreamReceiver> = match c.completed_uploads.remove(conn_id.clone()) {
+                .Some(m) => m
+                .None => std.SecureMap.with_key(c.sip_key)
+            }
+            cm.insert(stream_id.clone(), move rx)
+            c.completed_uploads.insert(conn_id.clone(), move cm)
+        }
+        .None => {}
+    }
+    c.flush_ready_uploads(socket_id, mut hub_conn, mut att)?
+}
+
+priv fn SignalRHubDoCore.enqueue_upload_invocation(
+    mut c: SignalRHubDoCore,
+    conn_id: str,
+    invocation_id: Option<str>,
+    target: str,
+    arguments: [bsignalr_protocol.Payload],
+    stream_ids: [str],
+) {
+    c.record_active_upload_streams(conn_id, stream_ids)
+    c.ensure_upload_tracker(conn_id)
+    match c.upload_trackers.remove(conn_id.clone()) {
+        .Some(tracker) => {
+            for si in 0..stream_ids.len() {
+                let sid = stream_ids[si]
+                let _: Result<(), bsignalr_server.ServerError> = try {
+                    tracker.add_stream(
+                        sid,
+                        bsignalr_server.StreamItemDescriptor.new("Payload", "ChannelReader"),
+                    )?
+                    Result.Ok(())
+                } catch {
+                    e => Result.Err(e)
+                }
+            }
+            c.upload_trackers.insert(conn_id.clone(), move tracker)
+        }
+        .None => {}
+    }
+    let entry = DoPendingUpload {
+        invocation_id: invocation_id.clone()
+        target: target.clone()
+        arguments: clone_payload_vec(arguments)
+        stream_ids: bsignalr_protocol.clone_str_vec(stream_ids)
+    }
+    let pend: Vec<DoPendingUpload> = match c.pending_uploads.remove(conn_id.clone()) {
+        .Some(prev) => prev
+        .None => []
+    }
+    pend.push(move entry)
+    c.pending_uploads.insert(conn_id.clone(), move pend)
+}
+
+priv fn SignalRHubDoCore.dispatch_deferred_action(
+    mut c: SignalRHubDoCore,
+    socket_id: str,
+    conn_id: str,
+    mut hub_conn: bsignalr_server.HubConnectionContext,
+    mut att: ConnectionAttachment,
+    move action: bsignalr_server.ServerAction,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    match action {
+        .InvokeHub { invocation_id, target, arguments, stream_ids, .. } => {
+            if !stream_ids.is_empty() {
+                c.enqueue_upload_invocation(
+                    conn_id,
+                    invocation_id,
+                    target,
+                    arguments.view_of(),
+                    stream_ids.view_of(),
+                )
+            } else {
+                let empty_rxs: Vec<bsignalr_server.ClientStreamReceiver> = []
+                c.execute_unary_invocation(
+                    socket_id,
+                    mut hub_conn,
+                    mut att,
+                    invocation_id,
+                    target,
+                    arguments.view_of(),
+                    mut empty_rxs,
+                )?
+            }
+        }
+        .StartServerStream { invocation_id, target, arguments, stream_ids, .. } => {
+            if !stream_ids.is_empty() {
+                c.record_active_upload_streams(conn_id, stream_ids.view_of())
+            }
+            let empty_rxs: Vec<bsignalr_server.ClientStreamReceiver> = []
+            c.execute_server_stream(
+                socket_id,
+                hub_conn.duplicate(),
+                mut att,
+                invocation_id,
+                target,
+                arguments.view_of(),
+                mut empty_rxs,
+            )?
+        }
+        .PushClientStreamItem { stream_id, item } => {
+            if c.options.durable_upload_streams {
+                let sql_bytes = encode_payload_for_sql(item.duplicate())
+                let _: Result<(), CloudflareError> = try {
+                    let _ = c.store.append_upload_stream_item(
+                        conn_id,
+                        stream_id,
+                        sql_bytes.view_of(),
+                    )?
+                    Result.Ok(())
+                } catch {
+                    e => Result.Err(e)
+                }
+            }
+            c.ensure_upload_tracker(conn_id)
+            match c.upload_trackers.remove(conn_id.clone()) {
+                .Some(tracker) => {
+                    let _: Result<(), bsignalr_server.ServerError> = try {
+                        tracker.write_item(stream_id, item)?
+                        Result.Ok(())
+                    } catch {
+                        e => Result.Err(e)
+                    }
+                    c.upload_trackers.insert(conn_id.clone(), move tracker)
+                }
+                .None => {}
+            }
+        }
+        .CompleteClientStream { stream_id, error } => {
+            c.complete_client_stream(socket_id, conn_id, mut hub_conn, mut att, stream_id, error)?
+        }
+        .CancelInvocation { invocation_id } => {
+            let xs: Vec<str> = match c.cancelled_streams.remove(conn_id.clone()) {
+                .Some(prev) => prev
+                .None => []
+            }
+            xs.push(invocation_id)
+            c.cancelled_streams.insert(conn_id.clone(), xs)
+        }
+        .ResolveClientResult { invocation_id, outcome } => {
+            if c.is_active_upload_stream(conn_id, invocation_id) {
+                let err_opt: Option<str> = match outcome {
+                    .Error { message } => .Some(message)
+                    _ => .None
+                }
+                c.complete_client_stream(socket_id, conn_id, mut hub_conn, mut att, invocation_id, err_opt)?
+            } else {
+                let _: Result<(), CloudflareError> = try {
+                    c.local_lifetime.set_connection_result(conn_id, invocation_id, outcome)?
+                    Result.Ok(())
+                } catch {
+                    e => Result.Err(e)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Handles a WebSocket close event from Cloudflare Hibernation (`websocket_close`).
+pub fn SignalRHubDoCore.websocket_close(
+    mut c: SignalRHubDoCore,
+    socket_id: str,
+    code: u16,
+    reason: str,
+    was_clean: bool,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let _ = code
+    let _ = reason
+    let _ = was_clean
+    let att_opt = load_connection_snapshot(socket_id, c.store)?
+    let conn_id: str = match att_opt {
+        .Some(att) => att.snapshot.connection_id
+        .None => {
+            let tags = DoState.get_tags(socket_id)
+            connection_id_from_tags(tags.view_of()) ?? socket_id
+        }
+    }
+    c.cleanup_closed_connection(conn_id)
+}
+
+/// Handles a WebSocket error event from Cloudflare Hibernation (`websocket_error`).
+pub fn SignalRHubDoCore.websocket_error(
+    mut c: SignalRHubDoCore,
+    socket_id: str,
+    error: str,
+) needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let _ = error
+    let att_opt = load_connection_snapshot(socket_id, c.store)?
+    let conn_id: str = match att_opt {
+        .Some(att) => att.snapshot.connection_id
+        .None => socket_id
+    }
+    c.cleanup_closed_connection(conn_id)
+}
+
+/// Handles the Durable Object's single multiplexed `alarm()` callback, returning the count of
+/// due timers processed.
+pub fn SignalRHubDoCore.alarm(
+    mut c: SignalRHubDoCore,
+) -> u64 needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let now_ms = DoState.now_epoch_ms()
+    let due = c.alarms.take_due_timers(now_ms)?
+    let count = due.len()
+    for i in 0..due.len() {
+        let timer = due[i]
+        match timer.kind {
+            .HandshakeTimeout => {
+                if c.local_lifetime.find_socket_id(timer.connection_id) is .Some(sid) {
+                    let completed = match load_connection_snapshot(sid, c.store)? {
+                        .Some(att) => att.snapshot.handshake_completed()
+                        .None => false
+                    }
+                    if !completed {
+                        let _: Result<(), CloudflareError> = try {
+                            DoState.socket_close(sid, .Some(1008), .Some("Handshake timed out."))?
+                            Result.Ok(())
+                        } catch {
+                            e => Result.Err(e)
+                        }
+                        c.cleanup_closed_connection(timer.connection_id.clone())
+                    }
+                }
+            }
+            .ClientResultTimeout => {
+                c.local_lifetime.client_results.abort_connection(timer.connection_id)
+            }
+            .OrphanSweep => {
+                let live_ids = collect_live_connection_ids()
+                let _ = c.store.reconcile_orphans(live_ids.view_of(), c.sip_key)?
+                if c.options.orphan_sweep_interval_ms is .Some(interval) {
+                    let safe_interval: i64 = if interval < 1000 { 1000 } else { interval }
+                    c.alarms.schedule_typed(
+                        "orphan-sweep",
+                        .OrphanSweep,
+                        "",
+                        sat_add_i64(now_ms, safe_interval),
+                        [],
+                    )?
+                }
+            }
+            .Custom { .. } => {}
+        }
+    }
+    count
+}
+
+/// Handles an internal `/__dispatch` `HubControlCommand` from an external `CloudflareHubContext`
+/// or a peer Durable Object shard.
+pub fn SignalRHubDoCore.handle_internal_dispatch(
+    mut c: SignalRHubDoCore,
+    command: HubControlCommand,
+) -> HubControlResponse needs { DoState, DoSqlStorage, DoShardClient } fails { CloudflareError } {
+    if c.multi_shard {
+        let ms = MultiShardCloudflareLifetimeManager.with_sip_key(move c.local_lifetime, c.sip_key)
+        ms.set_result_ttl_ms(c.result_ttl_ms)
+        let resp_res: Result<HubControlResponse, CloudflareError> = try {
+            Result.Ok(ms.handle_internal_dispatch(command)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        c.local_lifetime = ms.local
+        match resp_res {
+            .Ok(resp) => return resp
+            .Err(err) => fail err
+        }
+    }
+    handle_local_internal_dispatch(mut c.local_lifetime, command)?
+}
+
+priv fn SignalRHubDoCore.cleanup_closed_connection(
+    mut c: SignalRHubDoCore,
+    conn_id: str,
+) needs { DoState, DoSqlStorage } {
+    let _ = c.upload_trackers.remove(conn_id.clone())
+    let _ = c.pending_uploads.remove(conn_id.clone())
+    let _ = c.completed_uploads.remove(conn_id.clone())
+    let _ = c.active_upload_stream_ids.remove(conn_id.clone())
+    let _ = c.cancelled_streams.remove(conn_id.clone())
+    let _ = c.http_features.remove(conn_id.clone())
+    let _: Result<(), CloudflareError> = try {
+        c.alarms.cancel_for_connection(conn_id)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    let _: Result<(), CloudflareError> = try {
+        let _ = c.local_lifetime.cleanup_disconnected(conn_id)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+}

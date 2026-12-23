@@ -1,0 +1,518 @@
+namespace bsignalr_cloudflare
+
+// Durable Object SQLite storage layer for SignalR groups, spilled connection items, multiplexed
+// timers, upload stream buffers, pending cross-shard client results, and shard directory rows.
+// All tables are created idempotently on cold start and reconciled against live WebSockets to
+// clean up orphaned rows left by ungraceful DO resets.
+
+/// DDL statement for `signalr_groups`.
+pub const SQL_CREATE_GROUPS: str =
+    "CREATE TABLE IF NOT EXISTS signalr_groups (group_name TEXT NOT NULL, connection_id TEXT NOT NULL, PRIMARY KEY (group_name, connection_id)) WITHOUT ROWID"
+
+/// DDL index for reverse lookups on `signalr_groups(connection_id)`.
+pub const SQL_CREATE_GROUPS_IDX: str =
+    "CREATE INDEX IF NOT EXISTS idx_signalr_groups_conn ON signalr_groups (connection_id)"
+
+/// DDL statement for spilled `HubCallerContext.Items`.
+pub const SQL_CREATE_CONNECTION_ITEMS: str =
+    "CREATE TABLE IF NOT EXISTS signalr_connection_items (connection_id TEXT NOT NULL, item_key TEXT NOT NULL, item_value TEXT NOT NULL, PRIMARY KEY (connection_id, item_key)) WITHOUT ROWID"
+
+/// DDL statement for multiplexed single-DO-alarm timers.
+pub const SQL_CREATE_TIMERS: str =
+    "CREATE TABLE IF NOT EXISTS signalr_timers (timer_id TEXT PRIMARY KEY, kind TEXT NOT NULL, connection_id TEXT NOT NULL, fire_at_ms INTEGER NOT NULL, payload BLOB NOT NULL)"
+
+/// DDL index for `MIN(fire_at_ms)` lookups on `signalr_timers`.
+pub const SQL_CREATE_TIMERS_IDX: str =
+    "CREATE INDEX IF NOT EXISTS idx_signalr_timers_fire ON signalr_timers (fire_at_ms)"
+
+/// DDL statement for optional hibernation-safe client-to-server upload stream buffering.
+pub const SQL_CREATE_UPLOAD_STREAMS: str =
+    "CREATE TABLE IF NOT EXISTS signalr_upload_streams (connection_id TEXT NOT NULL, stream_id TEXT NOT NULL, seq INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (connection_id, stream_id, seq)) WITHOUT ROWID"
+
+/// DDL statement for cross-shard pending server-to-client invocation provenance.
+pub const SQL_CREATE_PENDING_RESULTS: str =
+    "CREATE TABLE IF NOT EXISTS signalr_pending_results (invocation_id TEXT PRIMARY KEY, connection_id TEXT NOT NULL, origin_shard TEXT NOT NULL, expires_at_ms INTEGER NOT NULL)"
+
+/// DDL index for reverse lookups on `signalr_pending_results(connection_id)`.
+pub const SQL_CREATE_PENDING_RESULTS_IDX: str =
+    "CREATE INDEX IF NOT EXISTS idx_signalr_pending_results_conn ON signalr_pending_results (connection_id)"
+
+/// DDL statement for registered shards (`signalr_shards`).
+pub const SQL_CREATE_SHARDS: str =
+    "CREATE TABLE IF NOT EXISTS signalr_shards (shard_id TEXT PRIMARY KEY) WITHOUT ROWID"
+
+/// Report returned by `SqliteHubStore.reconcile_orphans`.
+@derive(Eq, Show)
+pub struct OrphanReconcileReport {
+    /// Connection IDs discovered in SQLite that no longer exist in live WebSockets.
+    pub orphaned_connection_ids: Vec<str>
+    /// Groups that became completely empty as a result of orphan cleanup.
+    pub emptied_groups: Vec<str>
+}
+
+/// Creates an empty `OrphanReconcileReport`.
+pub fn OrphanReconcileReport.empty() -> OrphanReconcileReport {
+    OrphanReconcileReport {
+        orphaned_connection_ids: []
+        emptied_groups: []
+    }
+}
+
+/// Clones an `OrphanReconcileReport`.
+pub fn OrphanReconcileReport.duplicate(r: OrphanReconcileReport) -> OrphanReconcileReport {
+    OrphanReconcileReport {
+        orphaned_connection_ids: bsignalr_protocol.clone_str_vec(r.orphaned_connection_ids.view_of())
+        emptied_groups: bsignalr_protocol.clone_str_vec(r.emptied_groups.view_of())
+    }
+}
+
+/// Result of adding/removing a connection in a group, used to drive `0 -> 1` and `1 -> 0`
+/// notifications to `SignalRCoordinatorDO`.
+@derive(Copy, Eq, Show)
+pub struct GroupTransition {
+    /// Whether this connection was newly added (`0 -> 1` first member on this shard).
+    pub became_non_empty: bool
+    /// Whether this removal emptied the group on this shard (`1 -> 0` last member).
+    pub became_empty: bool
+}
+
+/// Durable Object SQLite store handle executing exact SQLite DDL/DML through `DoSqlStorage`.
+@derive(Copy, Eq, Show)
+pub struct SqliteHubStore {
+    priv initialized: bool
+}
+
+/// Creates a `SqliteHubStore` handle and initializes all required tables and indexes idempotently.
+pub fn SqliteHubStore.new() -> SqliteHubStore needs { DoSqlStorage } fails { CloudflareError } {
+    let store = SqliteHubStore { initialized: true }
+    store.init_schema()?
+    store
+}
+
+/// Creates a `SqliteHubStore` handle without re-running DDL (when schema is already initialized).
+pub fn SqliteHubStore.handle() -> SqliteHubStore {
+    SqliteHubStore { initialized: true }
+}
+
+/// Initializes the Durable Object SQLite schema idempotently.
+pub fn SqliteHubStore.init_schema(
+    s: SqliteHubStore,
+) needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = s
+    let _ = DoSqlStorage.exec(SQL_CREATE_GROUPS, [])?
+    let _ = DoSqlStorage.exec(SQL_CREATE_GROUPS_IDX, [])?
+    let _ = DoSqlStorage.exec(SQL_CREATE_CONNECTION_ITEMS, [])?
+    let _ = DoSqlStorage.exec(SQL_CREATE_TIMERS, [])?
+    let _ = DoSqlStorage.exec(SQL_CREATE_TIMERS_IDX, [])?
+    let _ = DoSqlStorage.exec(SQL_CREATE_UPLOAD_STREAMS, [])?
+    let _ = DoSqlStorage.exec(SQL_CREATE_PENDING_RESULTS, [])?
+    let _ = DoSqlStorage.exec(SQL_CREATE_PENDING_RESULTS_IDX, [])?
+    let _ = DoSqlStorage.exec(SQL_CREATE_SHARDS, [])?
+}
+
+/// Adds `conn_id` to `group` idempotently and reports whether the group transitioned `0 -> 1`.
+pub fn SqliteHubStore.add_to_group(
+    s: SqliteHubStore,
+    group: str,
+    conn_id: str,
+) -> GroupTransition needs { DoSqlStorage } fails { CloudflareError } {
+    let before = s.group_member_count(group)?
+    let _ = DoSqlStorage.exec(
+        "INSERT OR IGNORE INTO signalr_groups (group_name, connection_id) VALUES (?, ?)",
+        [.Text { value: group.clone() }, .Text { value: conn_id.clone() }],
+    )?
+    let after = s.group_member_count(group)?
+    GroupTransition {
+        became_non_empty: before == 0 && after > 0
+        became_empty: false
+    }
+}
+
+/// Removes `conn_id` from `group` idempotently and reports whether the group transitioned `1 -> 0`.
+pub fn SqliteHubStore.remove_from_group(
+    s: SqliteHubStore,
+    group: str,
+    conn_id: str,
+) -> GroupTransition needs { DoSqlStorage } fails { CloudflareError } {
+    let before = s.group_member_count(group)?
+    let _ = DoSqlStorage.exec(
+        "DELETE FROM signalr_groups WHERE group_name = ? AND connection_id = ?",
+        [.Text { value: group.clone() }, .Text { value: conn_id.clone() }],
+    )?
+    let after = s.group_member_count(group)?
+    GroupTransition {
+        became_non_empty: false
+        became_empty: before > 0 && after == 0
+    }
+}
+
+/// Removes `conn_id` from every group it belongs to, returning all groups that transitioned
+/// `1 -> 0` (became empty on this shard).
+pub fn SqliteHubStore.remove_connection_from_all_groups(
+    s: SqliteHubStore,
+    conn_id: str,
+) -> Vec<str> needs { DoSqlStorage } fails { CloudflareError } {
+    let groups = s.groups_for_connection(conn_id)?
+    if groups.is_empty() {
+        return []
+    }
+    let _ = DoSqlStorage.exec(
+        "DELETE FROM signalr_groups WHERE connection_id = ?",
+        [.Text { value: conn_id.clone() }],
+    )?
+    let emptied: Vec<str> = []
+    for i in 0..groups.len() {
+        let g = groups[i].clone()
+        if s.group_member_count(g)? == 0 {
+            emptied.push(g)
+        }
+    }
+    emptied
+}
+
+/// Returns all connection IDs currently belonging to `group`.
+pub fn SqliteHubStore.group_members(
+    s: SqliteHubStore,
+    group: str,
+) -> Vec<str> needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = s
+    let rows = DoSqlStorage.exec(
+        "SELECT connection_id FROM signalr_groups WHERE group_name = ?",
+        [.Text { value: group.clone() }],
+    )?
+    extract_text_col0(rows.view_of())
+}
+
+/// Returns all group names to which `conn_id` belongs.
+pub fn SqliteHubStore.groups_for_connection(
+    s: SqliteHubStore,
+    conn_id: str,
+) -> Vec<str> needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = s
+    let rows = DoSqlStorage.exec(
+        "SELECT group_name FROM signalr_groups WHERE connection_id = ?",
+        [.Text { value: conn_id.clone() }],
+    )?
+    extract_text_col0(rows.view_of())
+}
+
+/// Returns the number of local members in `group`.
+pub fn SqliteHubStore.group_member_count(
+    s: SqliteHubStore,
+    group: str,
+) -> u64 needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = s
+    let rows = DoSqlStorage.exec(
+        "SELECT COUNT(*) FROM signalr_groups WHERE group_name = ?",
+        [.Text { value: group.clone() }],
+    )?
+    if rows.is_empty() {
+        return 0
+    }
+    match rows[0].first() {
+        .Some(.Integer { value }) => if value > 0 { value.to_u64() } else { 0 }
+        _ => 0
+    }
+}
+
+/// Replaces all spilled `HubCallerContext.Items` for `conn_id`.
+pub fn SqliteHubStore.replace_connection_items(
+    s: SqliteHubStore,
+    conn_id: str,
+    items: [bsignalr_server.SnapshotItem],
+) needs { DoSqlStorage } fails { CloudflareError } {
+    s.delete_connection_items(conn_id)?
+    for i in 0..items.len() {
+        let _ = DoSqlStorage.exec(
+            "INSERT OR REPLACE INTO signalr_connection_items (connection_id, item_key, item_value) VALUES (?, ?, ?)",
+            [
+                .Text { value: conn_id.clone() },
+                .Text { value: items[i].key.clone() },
+                .Text { value: items[i].value_json.clone() },
+            ],
+        )?
+    }
+}
+
+/// Loads all spilled `HubCallerContext.Items` for `conn_id`.
+pub fn SqliteHubStore.load_connection_items(
+    s: SqliteHubStore,
+    conn_id: str,
+) -> Vec<bsignalr_server.SnapshotItem> needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = s
+    let rows = DoSqlStorage.exec(
+        "SELECT item_key, item_value FROM signalr_connection_items WHERE connection_id = ?",
+        [.Text { value: conn_id.clone() }],
+    )?
+    let out: Vec<bsignalr_server.SnapshotItem> = []
+    for i in 0..rows.len() {
+        match (rows[i].get(0), rows[i].get(1)) {
+            (.Some(.Text { value: k }), .Some(.Text { value: v })) => {
+                out.push(bsignalr_server.SnapshotItem { key: k, value_json: v })
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Deletes all spilled `HubCallerContext.Items` for `conn_id`.
+pub fn SqliteHubStore.delete_connection_items(
+    s: SqliteHubStore,
+    conn_id: str,
+) needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = s
+    let _ = DoSqlStorage.exec(
+        "DELETE FROM signalr_connection_items WHERE connection_id = ?",
+        [.Text { value: conn_id.clone() }],
+    )?
+}
+
+/// Appends a client-to-server upload stream item to SQLite and returns its sequence number.
+pub fn SqliteHubStore.append_upload_stream_item(
+    s: SqliteHubStore,
+    conn_id: str,
+    stream_id: str,
+    payload: [u8],
+) -> i64 needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = s
+    let rows = DoSqlStorage.exec(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM signalr_upload_streams WHERE connection_id = ? AND stream_id = ?",
+        [.Text { value: conn_id.clone() }, .Text { value: stream_id.clone() }],
+    )?
+    let next_seq: i64 = if !rows.is_empty() {
+        match rows[0].first() {
+            .Some(.Integer { value }) => value
+            _ => 1
+        }
+    } else {
+        1
+    }
+    let _ = DoSqlStorage.exec(
+        "INSERT INTO signalr_upload_streams (connection_id, stream_id, seq, payload) VALUES (?, ?, ?, ?)",
+        [
+            .Text { value: conn_id.clone() },
+            .Text { value: stream_id.clone() },
+            .Integer { value: next_seq },
+            SqlValue.blob(payload),
+        ],
+    )?
+    next_seq
+}
+
+/// Reads and clears all buffered upload stream items for `(conn_id, stream_id)` in sequence order.
+pub fn SqliteHubStore.take_upload_stream_items(
+    s: SqliteHubStore,
+    conn_id: str,
+    stream_id: str,
+) -> Vec<Vec<u8>> needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = s
+    let rows = DoSqlStorage.exec(
+        "SELECT payload FROM signalr_upload_streams WHERE connection_id = ? AND stream_id = ? ORDER BY seq ASC",
+        [.Text { value: conn_id.clone() }, .Text { value: stream_id.clone() }],
+    )?
+    let _ = DoSqlStorage.exec(
+        "DELETE FROM signalr_upload_streams WHERE connection_id = ? AND stream_id = ?",
+        [.Text { value: conn_id.clone() }, .Text { value: stream_id.clone() }],
+    )?
+    let out: Vec<Vec<u8>> = []
+    for i in 0..rows.len() {
+        if rows[i].first() is .Some(.Blob { bytes }) {
+            out.push(bsignalr_protocol.slice_to_vec(bytes.view_of()))
+        }
+    }
+    out
+}
+
+/// Deletes all buffered upload stream rows for `conn_id`.
+pub fn SqliteHubStore.delete_upload_streams_for_connection(
+    s: SqliteHubStore,
+    conn_id: str,
+) needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = s
+    let _ = DoSqlStorage.exec(
+        "DELETE FROM signalr_upload_streams WHERE connection_id = ?",
+        [.Text { value: conn_id.clone() }],
+    )?
+}
+
+/// Persists a pending server-to-client invocation so cross-shard completion replies survive
+/// target-shard hibernation.
+pub fn SqliteHubStore.insert_pending_result(
+    s: SqliteHubStore,
+    invocation_id: str,
+    conn_id: str,
+    origin_shard: str,
+    expires_at_ms: i64,
+) needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = s
+    let _ = DoSqlStorage.exec(
+        "INSERT OR REPLACE INTO signalr_pending_results (invocation_id, connection_id, origin_shard, expires_at_ms) VALUES (?, ?, ?, ?)",
+        [
+            .Text { value: invocation_id.clone() },
+            .Text { value: conn_id.clone() },
+            .Text { value: origin_shard.clone() },
+            .Integer { value: expires_at_ms },
+        ],
+    )?
+}
+
+/// Looks up `(connection_id, origin_shard)` for `invocation_id` without removing it.
+pub fn SqliteHubStore.lookup_pending_result(
+    s: SqliteHubStore,
+    invocation_id: str,
+) -> Option<(str, str)> needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = s
+    let rows = DoSqlStorage.exec(
+        "SELECT connection_id, origin_shard FROM signalr_pending_results WHERE invocation_id = ?",
+        [.Text { value: invocation_id.clone() }],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    match (rows[0].get(0), rows[0].get(1)) {
+        (.Some(.Text { value: cid }), .Some(.Text { value: origin })) => .Some((cid, origin))
+        _ => .None
+    }
+}
+
+/// Deletes a pending client result record by `invocation_id`.
+pub fn SqliteHubStore.delete_pending_result(
+    s: SqliteHubStore,
+    invocation_id: str,
+) needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = s
+    let _ = DoSqlStorage.exec(
+        "DELETE FROM signalr_pending_results WHERE invocation_id = ?",
+        [.Text { value: invocation_id.clone() }],
+    )?
+}
+
+/// Removes and returns all distinct origin shards with pending cross-shard invocations targeting
+/// `conn_id`.
+pub fn SqliteHubStore.take_pending_origins_for_connection(
+    s: SqliteHubStore,
+    conn_id: str,
+) -> Vec<str> needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = s
+    let rows = DoSqlStorage.exec(
+        "SELECT DISTINCT origin_shard FROM signalr_pending_results WHERE connection_id = ?",
+        [.Text { value: conn_id.clone() }],
+    )?
+    let _ = DoSqlStorage.exec(
+        "DELETE FROM signalr_pending_results WHERE connection_id = ?",
+        [.Text { value: conn_id.clone() }],
+    )?
+    extract_text_col0(rows.view_of())
+}
+
+/// Cleans up all SQLite state owned by `conn_id` and returns `(emptied_groups, pending_origins)`.
+pub fn SqliteHubStore.cleanup_connection(
+    s: SqliteHubStore,
+    conn_id: str,
+) -> (Vec<str>, Vec<str>) needs { DoSqlStorage } fails { CloudflareError } {
+    let emptied_groups = s.remove_connection_from_all_groups(conn_id)?
+    s.delete_connection_items(conn_id)?
+    s.delete_upload_streams_for_connection(conn_id)?
+    let _ = DoSqlStorage.exec(
+        "DELETE FROM signalr_timers WHERE connection_id = ?",
+        [.Text { value: conn_id.clone() }],
+    )?
+    let pending_origins = s.take_pending_origins_for_connection(conn_id)?
+    (emptied_groups, pending_origins)
+}
+
+/// Reconciles all SQLite tables against the authoritative set of `live_connection_ids`
+/// returned by `DoState.list_websocket_ids()` on cold start or periodic sweep alarm.
+pub fn SqliteHubStore.reconcile_orphans(
+    s: SqliteHubStore,
+    live_connection_ids: [str],
+    sip_key: std.crypto.SipKey,
+) -> OrphanReconcileReport needs { DoSqlStorage } fails { CloudflareError } {
+    let live_set: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    for i in 0..live_connection_ids.len() {
+        live_set.insert(live_connection_ids[i].clone(), true)
+    }
+    let stored_set: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let queries: [str; 5] = [
+        "SELECT DISTINCT connection_id FROM signalr_groups",
+        "SELECT DISTINCT connection_id FROM signalr_connection_items",
+        "SELECT DISTINCT connection_id FROM signalr_upload_streams",
+        "SELECT DISTINCT connection_id FROM signalr_pending_results",
+        "SELECT DISTINCT connection_id FROM signalr_timers WHERE connection_id != ''",
+    ]
+    for qi in 0..5 {
+        let rows = DoSqlStorage.exec(queries[qi], [])?
+        for ri in 0..rows.len() {
+            if rows[ri].first() is .Some(.Text { value: cid }) {
+                if !cid.is_empty() {
+                    stored_set.insert(cid, true)
+                }
+            }
+        }
+    }
+    let report = OrphanReconcileReport.empty()
+    let emptied_set: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let stored_keys = bsignalr_protocol.clone_str_vec(stored_set.keys_view())
+    for i in 0..stored_keys.len() {
+        let cid = stored_keys[i].clone()
+        if !live_set.contains_str(cid) {
+            let pair = s.cleanup_connection(cid)?
+            let emptied = pair.0
+            for j in 0..emptied.len() {
+                let g = emptied[j].clone()
+                if !emptied_set.contains_str(g) {
+                    emptied_set.insert(g.clone(), true)
+                    report.emptied_groups.push(g)
+                }
+            }
+            report.orphaned_connection_ids.push(cid)
+        }
+    }
+    report.orphaned_connection_ids.sort()
+    report.emptied_groups.sort()
+    report
+}
+
+/// `bsignalr_server.GroupStore` layer backed by `SqliteHubStore` via `DoSqlStorage`.
+pub layer SqliteGroupStore: bsignalr_server.GroupStore needs { DoSqlStorage } {
+    fn add(group: str, conn_id: str) fails { bsignalr_server.ServerError } {
+        try {
+            let _ = SqliteHubStore.handle().add_to_group(group, conn_id)?
+        } catch {
+            e => fail to_server_err(e)
+        }
+    }
+    fn remove(group: str, conn_id: str) fails { bsignalr_server.ServerError } {
+        try {
+            let _ = SqliteHubStore.handle().remove_from_group(group, conn_id)?
+        } catch {
+            e => fail to_server_err(e)
+        }
+    }
+    fn remove_all_for_connection(conn_id: str) fails { bsignalr_server.ServerError } {
+        try {
+            let _ = SqliteHubStore.handle().remove_connection_from_all_groups(conn_id)?
+        } catch {
+            e => fail to_server_err(e)
+        }
+    }
+    fn members(group: str) -> Vec<str> fails { bsignalr_server.ServerError } {
+        try {
+            SqliteHubStore.handle().group_members(group)?
+        } catch {
+            e => fail to_server_err(e)
+        }
+    }
+}
+
+/// Extracts non-null text values from column 0 of each row.
+pub fn extract_text_col0(rows: [SqlRow]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        if rows[i].first() is .Some(.Text { value }) {
+            out.push(value)
+        }
+    }
+    out
+}

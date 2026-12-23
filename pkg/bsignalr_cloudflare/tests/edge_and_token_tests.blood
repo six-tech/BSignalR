@@ -1,0 +1,408 @@
+namespace bsignalr_cloudflare_tests
+
+priv fn stream_counter(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = streams
+    let count: i64 = if !args.is_empty() {
+        args[0].decode<i64>() ?? 3
+    } else {
+        3
+    }
+    let out: Vec<Result<bsignalr_server.EncodedArg, bsignalr_server.ServerError>> = []
+    let n: i64 = 1
+    while n <= count {
+        out.push(.Ok(bsignalr_server.EncodedArg.from_i64(n)))
+        n += 1
+    }
+    .Ok(out)
+}
+
+priv fn stream_sum_upload(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = args
+    let sum: i64 = 0
+    if !streams.is_empty() {
+        let entries = streams[0].drain_all()
+        for i in 0..entries.len() {
+            match entries[i] {
+                .Item { payload } => {
+                    let v: i64 = payload.decode_json<i64>() ?? 0
+                    sum += v
+                }
+                .Error { error } => return .Err(error.clone())
+            }
+        }
+    }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_i64(sum)))
+}
+
+priv fn make_bytes(count: u64, byte_val: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for i in 0..count { let _ = i; out.push(byte_val) }
+    out
+}
+
+priv fn make_str_repeated(count: u64, byte_val: u8) -> str fails { std.Malformed } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count)
+    for i in 0..count { let _ = i; buf.push_byte(byte_val) }
+    buf.to_str()?
+}
+
+test "mock do host rejects attachment over 16384 bytes" {
+    let s = std.sync.Shared.new_mutex(MockDoStateData.new("shard-limits", 1000))
+    defer std.sync.Shared.release_mutex(move s)
+    provide { MockDoStateLayer(s) } {
+        bsignalr_cloudflare.DoState.accept_websocket_with_tags("conn-limit-1", ["cid:conn-limit-1"])?
+        let ok_payload = make_bytes(bsignalr_cloudflare.MAX_ATTACHMENT_BYTES, 0x61)
+        bsignalr_cloudflare.DoState.socket_serialize_attachment("conn-limit-1", ok_payload.view_of())?
+        assert (s.with_mutex { mut st => st.attachment_len("conn-limit-1") })
+            == .Some(bsignalr_cloudflare.MAX_ATTACHMENT_BYTES)
+
+        let oversized = make_bytes(bsignalr_cloudflare.MAX_ATTACHMENT_BYTES + 1, 0x61)
+        let res: Result<(), bsignalr_cloudflare.CloudflareError> = try {
+            bsignalr_cloudflare.DoState.socket_serialize_attachment("conn-limit-1", oversized.view_of())?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        assert res is .Err(.LimitExceeded { .. })
+    }
+}
+
+test "mock do host rejects over 10 tags over 256 chars and tag mutation" {
+    let s = std.sync.Shared.new_mutex(MockDoStateData.new("shard-limits", 1000))
+    defer std.sync.Shared.release_mutex(move s)
+    provide { MockDoStateLayer(s) } {
+        let eleven: Vec<str> = []
+        for i in 0..=bsignalr_cloudflare.MAX_WS_TAGS { eleven.push("t:$i") }
+        let r1: Result<(), bsignalr_cloudflare.CloudflareError> = try {
+            bsignalr_cloudflare.DoState.accept_websocket_with_tags("c1", eleven.view_of())?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        assert r1 is .Err(.LimitExceeded { .. })
+
+        let long_tag = make_str_repeated(bsignalr_cloudflare.MAX_WS_TAG_LEN + 1, 0x78)?
+        let r2: Result<(), bsignalr_cloudflare.CloudflareError> = try {
+            bsignalr_cloudflare.DoState.accept_websocket_with_tags("c2", [long_tag])?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        assert r2 is .Err(.LimitExceeded { .. })
+
+        bsignalr_cloudflare.DoState.accept_websocket_with_tags("c3", ["cid:c3", "uid:u3"])?
+        let r3: Result<(), bsignalr_cloudflare.CloudflareError> = try {
+            bsignalr_cloudflare.DoState.accept_websocket_with_tags("c3", ["cid:c3", "grp:room1"])?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        assert r3 is .Err(.InvalidTag { .. })
+    }
+    let r4: Result<(), bsignalr_cloudflare.CloudflareError> = try {
+        s.with_mutex { mut st => st.try_mutate_tags("c3", ["cid:c3", "grp:room1"])? }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    assert r4 is .Err(.InvalidTag { .. })
+}
+
+test "mock do host rejects binary auto response and over 2048 chars" {
+    let s = std.sync.Shared.new_mutex(MockDoStateData.new("shard-auto", 1000))
+    defer std.sync.Shared.release_mutex(move s)
+    let r_bin: Result<(), bsignalr_cloudflare.CloudflareError> = try {
+        bsignalr_cloudflare.reject_binary_auto_response([0x02, 0x91, 0x06], [0x02, 0x91, 0x06])?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    assert r_bin is .Err(.LimitExceeded { .. })
+
+    provide { MockDoStateLayer(s) } {
+        let too_long = make_str_repeated(bsignalr_cloudflare.MAX_AUTO_RESPONSE_CHARS + 1, 0x70)?
+        let r1: Result<(), bsignalr_cloudflare.CloudflareError> = try {
+            bsignalr_cloudflare.DoState.set_websocket_auto_response(too_long, "ok")?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        assert r1 is .Err(.LimitExceeded { .. })
+
+        let r2: Result<(), bsignalr_cloudflare.CloudflareError> = try {
+            bsignalr_cloudflare.DoState.set_websocket_auto_response("ok", too_long)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        assert r2 is .Err(.LimitExceeded { .. })
+
+        let exact = make_str_repeated(bsignalr_cloudflare.MAX_AUTO_RESPONSE_CHARS, 0x70)?
+        bsignalr_cloudflare.DoState.set_websocket_auto_response(exact, exact)?
+    }
+}
+
+test "edge router blocks public dispatch and handles cors preflight" {
+    let secret = std.bytes.of_str("test-secret-key-32-bytes-minimum")
+    let signer = bsignalr_cloudflare.ConnectionTokenSigner.new(secret.view_of())?
+    let router = bsignalr_cloudflare.EdgeWorkerRouter.new(
+        signer,
+        .Single { router: bsignalr_cloudflare.SingleShardRouter.new("hub-default") },
+    ).with_cors(bsignalr_cloudflare.CorsConfig.default())
+
+    let blocked: [str; 4] = ["/__dispatch", "/__dispatch/extra", "/test/__dispatch", "/__coordinator"]
+    for i in 0..4 {
+        let req = bsignalr_cloudflare.EdgeHttpRequest.new("POST", blocked[i])
+        match router.route(req, 1000) {
+            .Respond { response } => assert response.status == 403
+            .ForwardWebSocketToDo { .. } => assert false
+        }
+    }
+
+    let preflight = bsignalr_cloudflare.EdgeHttpRequest.new("OPTIONS", "/test/negotiate")
+        .with_header("Origin", "https://app.example.com")
+    match router.route(preflight, 1000) {
+        .Respond { response } => {
+            assert response.status == 204
+            assert response.header("access-control-allow-origin") == .Some("https://app.example.com")
+            assert response.header("access-control-allow-credentials") == .Some("true")
+            let allow_headers = response.header("access-control-allow-headers") ?? ""
+            assert allow_headers.contains("x-signalr-user-agent")
+            assert allow_headers.contains("authorization")
+        }
+        .ForwardWebSocketToDo { .. } => assert false
+    }
+}
+
+test "edge router stateless negotiate jwt auth header sanitization and sharding" {
+    let secret = std.bytes.of_str("super-secret-signing-key-for-tests")
+    let signer = bsignalr_cloudflare.ConnectionTokenSigner.new(secret.view_of())?.with_ttl_ms(30000)
+    let jwt_validator = bsignalr_cloudflare.JwtHs256Validator.new(secret.view_of(), true)
+    let router = bsignalr_cloudflare.EdgeWorkerRouter.new(
+        signer,
+        .PathPartition { router: bsignalr_cloudflare.PathPartitionShardRouter.new("/hubs/sharded/", "default") },
+    ).with_auth(.JwtHs256 { validator: jwt_validator }, true)
+
+    let now_ms: i64 = 1700000000000
+
+    // 1. Missing auth fails 401 before touching any DO.
+    let unauth = bsignalr_cloudflare.EdgeHttpRequest.new("POST", "/hubs/sharded/room-alpha/negotiate?negotiateVersion=1")
+    match router.route(unauth, now_ms) {
+        .Respond { response } => assert response.status == 401
+        .ForwardWebSocketToDo { .. } => assert false
+    }
+
+    // 2. Valid HS256 JWT succeeds on stateless /negotiate with WebSockets-only transports.
+    let exp_secs: i64 = (now_ms / 1000) + 300
+    let jwt = bsignalr_cloudflare.sign_hs256_jwt(
+        secret.view_of(),
+        "{\"sub\":\"alice\",\"role\":\"admin\",\"exp\":$exp_secs}",
+    )
+    let neg_req = bsignalr_cloudflare.EdgeHttpRequest.new("POST", "/hubs/sharded/room-alpha/negotiate?negotiateVersion=1")
+        .with_header("Authorization", "Bearer $jwt")
+        .with_header("Origin", "https://client.example.com")
+
+    let conn_id: str = ""
+    let conn_token: str = ""
+    match router.route(neg_req, now_ms) {
+        .Respond { response } => {
+            assert response.status == 200
+            let parsed = bsignalr_protocol.parse_negotiate_response(response.body.view_of())?
+            match parsed {
+                .V1 { response: v1 } => {
+                    assert v1.negotiate_version == 1
+                    assert v1.available_transports.len() == 1
+                    assert v1.available_transports[0].transport == "WebSockets"
+                    assert v1.available_transports[0].transfer_formats.len() == 2
+                    assert v1.available_transports[0].transfer_formats[0] == "Text"
+                    assert v1.available_transports[0].transfer_formats[1] == "Binary"
+                    conn_id = v1.connection_id
+                    conn_token = v1.connection_token
+                }
+                _ => assert false
+            }
+        }
+        .ForwardWebSocketToDo { .. } => assert false
+    }
+
+    // 3. Upgrade with signed token + spoofed X-SignalR-* headers -> spoofed headers stripped.
+    let ws_req = bsignalr_cloudflare.EdgeHttpRequest.new("GET", "/hubs/sharded/room-alpha?id=$conn_token")
+        .with_header("Upgrade", "websocket")
+        .with_header("X-SignalR-User-Id", "evil-spoofed-user")
+        .with_header("X-SignalR-Connection-Id", "evil-spoofed-cid")
+        .with_header("X-SignalR-Custom", "must-be-stripped")
+        .with_header("X-Client-Header", "preserved")
+
+    match router.route(ws_req.duplicate(), now_ms + 5000) {
+        .ForwardWebSocketToDo { shard_id, connection_id, user_id, sanitized_headers, .. } => {
+            assert shard_id == "room-alpha"
+            assert connection_id == conn_id
+            assert user_id == .Some("alice")
+            assert sanitized_headers.get_cloned_str(bsignalr_cloudflare.HEADER_USER_ID) == .Some("alice")
+            assert sanitized_headers.get_cloned_str(bsignalr_cloudflare.HEADER_CONNECTION_ID) == .Some(conn_id)
+            assert !sanitized_headers.contains_str("x-signalr-custom")
+            assert sanitized_headers.get_cloned_str("x-client-header") == .Some("preserved")
+        }
+        .Respond { .. } => assert false
+    }
+
+    // 4. Hub path mismatch rejected 403.
+    let wrong_hub = bsignalr_cloudflare.EdgeHttpRequest.new("GET", "/hubs/sharded/other-room?id=$conn_token")
+        .with_header("Upgrade", "websocket")
+    match router.route(wrong_hub, now_ms + 5000) {
+        .Respond { response } => assert response.status == 403
+        .ForwardWebSocketToDo { .. } => assert false
+    }
+
+    // 5. Expired token rejected 401.
+    match router.route(ws_req, now_ms + 60000) {
+        .Respond { response } => assert response.status == 401
+        .ForwardWebSocketToDo { .. } => assert false
+    }
+
+    // 6. Sticky pool sharding + skipNegotiation with ?access_token=.
+    let sticky_router = bsignalr_cloudflare.EdgeWorkerRouter.new(
+        bsignalr_cloudflare.ConnectionTokenSigner.new(secret.view_of())?,
+        .StickyPool { router: bsignalr_cloudflare.StickyPoolShardRouter.new("pool", 4) },
+    ).with_auth(.StaticBearer { validator: bsignalr_cloudflare.StaticBearerValidator.new("e2e-token", "e2e-bearer") }, true)
+    let skip_req = bsignalr_cloudflare.EdgeHttpRequest.new("GET", "/test-auth?access_token=e2e-token")
+        .with_header("Upgrade", "websocket")
+    match router.route(bsignalr_cloudflare.EdgeHttpRequest.new("GET", "/test-auth?access_token=bad").with_header("Upgrade", "websocket"), now_ms) {
+        .Respond { response } => assert response.status == 401
+        .ForwardWebSocketToDo { .. } => assert false
+    }
+    match sticky_router.route(skip_req, now_ms) {
+        .ForwardWebSocketToDo { shard_id, user_id, .. } => {
+            assert shard_id.starts_with("pool-")
+            assert user_id == .Some("e2e-bearer")
+        }
+        .Respond { .. } => assert false
+    }
+}
+
+test "external cloudflare hub context single and global fanout" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    let s1_id = cl.with_mutex { mut c => c.shard_states[s1].shard_id.clone() }
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c-1").with_user("u1").connection)?
+    cluster_connect(cl, s2, bsignalr_server.TestClient.with_id("c-2").with_user("u2").connection)?
+
+    provide { ClusterShardClientLayer(cl) } {
+        let single = bsignalr_cloudflare.CloudflareHubContext.for_shard(s1_id)
+        single.send_all("Notify", [bsignalr_server.EncodedArg.from_str("shard1-only")])?
+    }
+    let .Some(f1) = cl.with_mutex { mut c => c.try_read_any("c-1") } else { assert false; return }
+    let d1 = bsignalr_server.decode_json_invocation(f1)?
+    assert d1.target == "Notify"
+    assert (d1.arguments[0].decode_json<str>()?) == "shard1-only"
+    assert (cl.with_mutex { mut c => c.try_read_any("c-2") }).is_none()
+
+    provide { ClusterShardClientLayer(cl) } {
+        let global = bsignalr_cloudflare.CloudflareHubContext.global()
+        global.send_all("GlobalBroadcast", [bsignalr_server.EncodedArg.from_str("hello-all")])?
+    }
+    let .Some(gf1) = cl.with_mutex { mut c => c.try_read_any("c-1") } else { assert false; return }
+    let .Some(gf2) = cl.with_mutex { mut c => c.try_read_any("c-2") } else { assert false; return }
+    let gd1 = bsignalr_server.decode_json_invocation(gf1)?
+    let gd2 = bsignalr_server.decode_json_invocation(gf2)?
+    assert gd1.target == "GlobalBroadcast" && gd2.target == "GlobalBroadcast"
+    assert (gd1.arguments[0].decode_json<str>()?) == "hello-all"
+    assert (gd2.arguments[0].decode_json<str>()?) == "hello-all"
+}
+
+test "streaming and multi protocol broadcast work in do core" {
+    let s = std.sync.Shared.new_mutex(MockDoStateData.new("stream-shard", 1700000000000))
+    defer std.sync.Shared.release_mutex(move s)
+    let sip_key = bsignalr_server.default_sip_key()
+    let desc = try {
+        let b = bsignalr_server.HubBuilder.new("StreamHub")
+        b.stream_method("CounterStream", stream_counter)?
+        let sum_desc = bsignalr_server.HubMethodDescriptor.unary("SumStream", [], stream_sum_upload)
+            .with_upload_streams(1)
+        b.descriptor(sum_desc)?
+        b.build()
+    } catch {
+        e => fail bsignalr_cloudflare.from_server_err(e)
+    }
+    let opts = bsignalr_cloudflare.CloudflareHubOptions.default()
+    opts.durable_upload_streams = true
+    let core = provide { MockDoStateLayer(s), MockDoSqlLayer(s) } {
+        bsignalr_cloudflare.SignalRHubDoCore.new(move desc, bsignalr_server.ServiceProvider.new(), opts)?
+    }
+
+    // Connect JSON client + MessagePack client.
+    provide { MockDoStateLayer(s), MockDoSqlLayer(s) } {
+        core.accept_websocket("c-json", bsignalr_cloudflare.UpgradeMetadata.new("c-json", .Some("u-all"), "/test", sip_key))?
+        core.accept_websocket("c-mp", bsignalr_cloudflare.UpgradeMetadata.new("c-mp", .Some("u-all"), "/test", sip_key))?
+    }
+    deliver_frame(s, mut core, "c-json", .Text { text: "{\"protocol\":\"json\",\"version\":1}\u{001e}" })?
+    deliver_frame(s, mut core, "c-mp", .Text { text: "{\"protocol\":\"messagepack\",\"version\":1}\u{001e}" })?
+    assert (s.with_mutex { mut st => st.pop_outbound("c-json") }) == .Some(.Text { text: "{}\u{001e}" })
+    assert (s.with_mutex { mut st => st.pop_outbound("c-mp") }) == .Some(.Text { text: "{}\u{001e}" })
+
+    // Multi-protocol broadcast via SerializedHubMessage (JSON text + MessagePack binary).
+    provide { MockDoStateLayer(s), MockDoSqlLayer(s) } {
+        core.local_lifetime.send_user("u-all", "PingUser", [bsignalr_server.EncodedArg.from_str("hi")])
+    }
+    let .Some(.Text { text: json_msg }) = s.with_mutex { mut st => st.pop_outbound("c-json") } else { assert false; return }
+    assert json_msg.contains("PingUser")
+    let .Some(.Binary { bytes: mp_msg }) = s.with_mutex { mut st => st.pop_outbound("c-mp") } else { assert false; return }
+    assert !mp_msg.is_empty()
+
+    // Server->Client streaming (`StreamInvocation`, type 4).
+    deliver_frame(s, mut core, "c-json", .Text { text: "{\"type\":4,\"invocationId\":\"s1\",\"target\":\"CounterStream\",\"arguments\":[3]}\u{001e}" })?
+    let stream_frames = s.with_mutex { mut st => st.drain_outbound("c-json") }
+    assert stream_frames.len() == 4
+    let .Text { text: sf0 } = stream_frames[0] else { assert false; return }
+    let .Text { text: sf2 } = stream_frames[2] else { assert false; return }
+    let .Text { text: sf3 } = stream_frames[3] else { assert false; return }
+    assert sf0.contains("\"type\":2") && sf0.contains("\"item\":1")
+    assert sf2.contains("\"type\":2") && sf2.contains("\"item\":3")
+    assert sf3.contains("\"type\":3")
+
+    // Client->Server upload streaming (`SumStream` with streamIds=["up1"]).
+    deliver_frame(s, mut core, "c-json", .Text { text: "{\"type\":1,\"invocationId\":\"inv-sum\",\"target\":\"SumStream\",\"arguments\":[],\"streamIds\":[\"up1\"]}\u{001e}" })?
+    assert core.pending_upload_count("c-json") == 1
+    deliver_frame(s, mut core, "c-json", .Text { text: "{\"type\":2,\"invocationId\":\"up1\",\"item\":10}\u{001e}" })?
+    deliver_frame(s, mut core, "c-json", .Text { text: "{\"type\":2,\"invocationId\":\"up1\",\"item\":20}\u{001e}" })?
+    deliver_frame(s, mut core, "c-json", .Text { text: "{\"type\":3,\"invocationId\":\"up1\"}\u{001e}" })?
+    let .Some(.Text { text: sum_frame }) = s.with_mutex { mut st => st.pop_outbound("c-json") } else { assert false; return }
+    assert sum_frame.contains("\"invocationId\":\"inv-sum\"")
+    assert sum_frame.contains("\"result\":30")
+}
+
+test "coordinator fanout and control commands json round trip" {
+    let fanout: bsignalr_cloudflare.CoordinatorCommand = .Fanout {
+        command: .SendAll {
+            method: "ReceiveBroadcast"
+            args: [bsignalr_server.EncodedArg.from_str("global-fanout")]
+        }
+    }
+    let wire = fanout.to_json()
+    assert wire.contains("\"cmd\":\"fanout\"")
+    assert wire.contains("\"cmd\":\"send_all\"")
+    assert wire.contains("\"method\":\"ReceiveBroadcast\"")
+    let rt = bsignalr_cloudflare.CoordinatorCommand.from_json(wire)?
+    assert rt == fanout
+
+    let deliver: bsignalr_cloudflare.HubControlCommand = .DeliverClientResult {
+        conn_id: "c1"
+        invocation_id: "inv-1"
+        outcome: .JsonResult { raw_json: "42" }
+    }
+    let d_wire = deliver.to_json()
+    let d_rt = bsignalr_cloudflare.HubControlCommand.from_json(d_wire)?
+    assert d_rt == deliver
+}

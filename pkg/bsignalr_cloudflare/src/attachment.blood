@@ -1,0 +1,189 @@
+namespace bsignalr_cloudflare
+
+// Hibernation-safe per-WebSocket attachment serialization (<= 16 KiB) with transparent SQLite
+// spill for oversized `HubCallerContext.Items`, plus immutable WebSocket tag helpers.
+
+/// Formats the immutable connection identity tag (`"cid:<conn_id>"`).
+pub fn connection_tag(conn_id: str) -> str {
+    "cid:$conn_id"
+}
+
+/// Formats the immutable user identity tag (`"uid:<user_id>"`).
+pub fn user_tag(user_id: str) -> str {
+    "uid:$user_id"
+}
+
+/// Builds the immutable tag list for accepting a hibernatable WebSocket.
+/// Only immutable connection (`cid:<id>`) and optional user (`uid:<uid>`) tags are ever placed
+/// on a Cloudflare WebSocket. Dynamic SignalR groups live exclusively in SQLite `signalr_groups`.
+pub fn build_immutable_tags(
+    conn_id: str,
+    user_id: Option<str>,
+) -> Vec<str> fails { CloudflareError } {
+    let tags: Vec<str> = Vec.with_capacity(2)
+    tags.push(connection_tag(conn_id))
+    if user_id is .Some(uid) {
+        if !uid.is_empty() {
+            tags.push(user_tag(uid))
+        }
+    }
+    validate_ws_tags(tags.view_of())?
+    tags
+}
+
+/// Extracts `connection_id` from a WebSocket's immutable tags (`cid:<id>`).
+pub fn connection_id_from_tags(tags: [str]) -> Option<str> {
+    for i in 0..tags.len() {
+        let t = tags[i]
+        if t.starts_with("cid:") {
+            return .Some(t[4..t.len()].clone())
+        }
+    }
+    .None
+}
+
+/// Extracts `user_id` from a WebSocket's immutable tags (`uid:<uid>`).
+pub fn user_id_from_tags(tags: [str]) -> Option<str> {
+    for i in 0..tags.len() {
+        let t = tags[i]
+        if t.starts_with("uid:") {
+            return .Some(t[4..t.len()].clone())
+        }
+    }
+    .None
+}
+
+/// Hibernation attachment envelope wrapping `bsignalr_server.ConnectionSnapshot` plus the
+/// `items_spilled_to_sql` flag (avoids duplicating `ConnectionSnapshot` fields).
+@derive(Eq, Show)
+pub struct ConnectionAttachment {
+    /// Whether `snapshot.items` has been spilled into SQLite `signalr_connection_items`.
+    pub items_spilled_to_sql: bool = false
+    /// Reused `bsignalr_server.ConnectionSnapshot`.
+    pub snapshot: bsignalr_server.ConnectionSnapshot
+}
+
+/// Creates a `ConnectionAttachment` wrapping `snapshot`.
+pub fn ConnectionAttachment.new(
+    snapshot: bsignalr_server.ConnectionSnapshot,
+    items_spilled_to_sql: bool,
+) -> ConnectionAttachment {
+    ConnectionAttachment {
+        items_spilled_to_sql
+        snapshot: snapshot.duplicate()
+    }
+}
+
+/// Clones a `ConnectionAttachment`.
+pub fn ConnectionAttachment.duplicate(att: ConnectionAttachment) -> ConnectionAttachment {
+    ConnectionAttachment {
+        items_spilled_to_sql: att.items_spilled_to_sql
+        snapshot: att.snapshot.duplicate()
+    }
+}
+
+/// Encodes a `ConnectionAttachment` as JSON bytes.
+pub fn ConnectionAttachment.to_json(att: ConnectionAttachment) -> str {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_bool("itemsSpilledToSql", att.items_spilled_to_sql)
+    w.field_str("snapshot", att.snapshot.to_json())
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes a `ConnectionAttachment` from JSON bytes.
+pub fn ConnectionAttachment.from_json(raw: [u8]) -> ConnectionAttachment fails { CloudflareError } {
+    let outer = std.json.Cursor.new(raw)
+    let doc_opt = try {
+        outer.next_doc()?
+    } catch {
+        e => fail .Serialization { message: "invalid attachment JSON: ${e.format()}" }
+    }
+    let .Some(doc) = doc_opt else {
+        fail .Serialization { message: "empty attachment JSON" }
+    }
+    let spilled = false
+    let snap_json: Option<str> = .None
+    let cur = doc
+    while true {
+        let next = try { cur.next_field()? } catch { e => fail .Serialization { message: e.format() } }
+        let .Some(f) = next else { break }
+        let key = try { std.json.key_str(f.key_raw)? } catch { e => fail .Serialization { message: e.format() } }
+        let vk = try { f.value.kind()? } catch { e => fail .Serialization { message: e.format() } }
+        if key == "itemsSpilledToSql" && vk == .Bool {
+            spilled = try { f.value.as_bool()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "snapshot" && vk == .Str {
+            snap_json = .Some(try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } })
+        }
+    }
+    let .Some(sj) = snap_json else {
+        fail .Serialization { message: "missing snapshot in attachment JSON" }
+    }
+    let snap = try {
+        bsignalr_server.ConnectionSnapshot.from_json(sj)?
+    } catch {
+        e => fail from_server_err(e)
+    }
+    ConnectionAttachment { items_spilled_to_sql: spilled, snapshot: snap }
+}
+
+/// Persists `attachment` onto `socket_id` via `DoState.socket_serialize_attachment`, enforcing
+/// Cloudflare's 16 KiB hard limit and transparently spilling `snapshot.items` into SQLite
+/// `signalr_connection_items` whenever the encoded attachment exceeds `spill_threshold_bytes`.
+pub fn save_connection_snapshot(
+    socket_id: str,
+    store: SqliteHubStore,
+    mut attachment: ConnectionAttachment,
+    spill_threshold_bytes: u64,
+) -> u64 needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let effective_threshold: u64 = if spill_threshold_bytes == 0 {
+        DEFAULT_ATTACHMENT_SPILL_THRESHOLD_BYTES
+    } else if spill_threshold_bytes > MAX_ATTACHMENT_BYTES {
+        MAX_ATTACHMENT_BYTES
+    } else {
+        spill_threshold_bytes
+    }
+
+    let candidate = ConnectionAttachment.new(attachment.snapshot.duplicate(), false)
+    let inline_bytes = std.bytes.of_str(candidate.to_json())
+    if inline_bytes.len() <= effective_threshold && inline_bytes.len() <= MAX_ATTACHMENT_BYTES {
+        if attachment.items_spilled_to_sql {
+            store.delete_connection_items(attachment.snapshot.connection_id)?
+            attachment.items_spilled_to_sql = false
+        }
+        DoState.socket_serialize_attachment(socket_id, inline_bytes.view_of())?
+        return inline_bytes.len()
+    }
+
+    // Spill `HubCallerContext.Items` to SQLite `signalr_connection_items` and keep attachment tiny.
+    store.replace_connection_items(
+        attachment.snapshot.connection_id,
+        attachment.snapshot.items.view_of(),
+    )?
+    candidate.snapshot.items = []
+    candidate.items_spilled_to_sql = true
+
+    let spilled_bytes = std.bytes.of_str(candidate.to_json())
+    validate_attachment_size(spilled_bytes.view_of())?
+    DoState.socket_serialize_attachment(socket_id, spilled_bytes.view_of())?
+    attachment.items_spilled_to_sql = true
+    spilled_bytes.len()
+}
+
+/// Loads `ConnectionAttachment` from `socket_id`, transparently rehydrating spilled
+/// `HubCallerContext.Items` from SQLite `signalr_connection_items` when `items_spilled_to_sql`
+/// is set.
+pub fn load_connection_snapshot(
+    socket_id: str,
+    store: SqliteHubStore,
+) -> Option<ConnectionAttachment> needs { DoState, DoSqlStorage } fails { CloudflareError } {
+    let .Some(bytes) = DoState.socket_deserialize_attachment(socket_id)? else {
+        return .None
+    }
+    let att = ConnectionAttachment.from_json(bytes.view_of())?
+    if att.items_spilled_to_sql {
+        att.snapshot.items = store.load_connection_items(att.snapshot.connection_id)?
+    }
+    .Some(att)
+}

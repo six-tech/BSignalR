@@ -1,0 +1,289 @@
+namespace bsignalr_cloudflare
+
+// Stateless HMAC-SHA256 signed `connectionToken` minting and verification.
+// Signing the negotiate `connectionToken` at the Edge Worker lets `POST /{hub}/negotiate` stay
+// 100% stateless (zero Durable Object wake) while cryptographically binding
+// `{shard_id, conn_id, user_id, claims, exp_ms, hub_path}` for the subsequent WebSocket upgrade.
+//
+// Security note: Blood `std.crypto` (`hmac_sha256`, `hmac_sha256_verify`, `ct_eq`) is pre-alpha
+// and unaudited — do not deploy to production without an independent cryptographic audit.
+
+/// Default lifetime of a signed `/negotiate` `connectionToken` (60 seconds).
+pub const DEFAULT_TOKEN_TTL_MS: i64 = 60000
+
+/// Claims embedded inside an HMAC-SHA256 signed Cloudflare SignalR `connectionToken`.
+@derive(Eq, Show)
+pub struct ConnectionTokenPayload {
+    /// Target Durable Object shard name.
+    pub shard_id: str
+    /// Public SignalR connection identifier (`connectionId`).
+    pub conn_id: str
+    /// Verified user identifier, if authenticated during `/negotiate`.
+    pub user_id: Option<str> = .None
+    /// Verified authentication type (e.g. `"Bearer"`, `"Basic"`).
+    pub auth_type: Option<str> = .None
+    /// Compact verified `(claim_type, claim_value)` pairs.
+    pub claims: Vec<(str, str)> = []
+    /// Absolute Unix epoch expiration timestamp in milliseconds.
+    pub exp_ms: i64
+    /// Normalized hub path (e.g. `"/test"`, `"/hubs/sharded/room-1"`).
+    pub hub_path: str
+}
+
+/// Clones a `(str, str)` vector.
+pub fn clone_claim_pairs(xs: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push((xs[i].0.clone(), xs[i].1.clone()))
+    }
+    out
+}
+
+/// Clones a `ConnectionTokenPayload`.
+pub fn ConnectionTokenPayload.duplicate(p: ConnectionTokenPayload) -> ConnectionTokenPayload {
+    ConnectionTokenPayload {
+        shard_id: p.shard_id.clone()
+        conn_id: p.conn_id.clone()
+        user_id: match p.user_id { .Some(s) => .Some(s.clone()), .None => .None }
+        auth_type: match p.auth_type { .Some(s) => .Some(s.clone()), .None => .None }
+        claims: clone_claim_pairs(p.claims.view_of())
+        exp_ms: p.exp_ms
+        hub_path: p.hub_path.clone()
+    }
+}
+
+/// Encodes a `ConnectionTokenPayload` to compact deterministic JSON bytes.
+pub fn ConnectionTokenPayload.to_json(p: ConnectionTokenPayload) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("shard_id", p.shard_id)
+    w.field_str("conn_id", p.conn_id)
+    if p.user_id is .Some(uid) {
+        w.field_str("user_id", uid)
+    }
+    if p.auth_type is .Some(at) {
+        w.field_str("auth_type", at)
+    }
+    if !p.claims.is_empty() {
+        w.key("claims")
+        w.begin_array()
+        for i in 0..p.claims.len() {
+            w.begin_array()
+            w.str(p.claims[i].0)
+            w.str(p.claims[i].1)
+            w.end_array()
+        }
+        w.end_array()
+    }
+    w.field_i64("exp_ms", p.exp_ms)
+    w.field_str("hub_path", p.hub_path)
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes a `ConnectionTokenPayload` from UTF-8 JSON bytes.
+pub fn ConnectionTokenPayload.from_json(raw: [u8]) -> ConnectionTokenPayload fails { CloudflareError } {
+    let outer = std.json.Cursor.new(raw)
+    let doc_opt = try {
+        outer.next_doc()?
+    } catch {
+        e => fail .InvalidToken { message: "invalid token payload: ${e.format()}" }
+    }
+    let .Some(doc) = doc_opt else {
+        fail .InvalidToken { message: "empty token payload" }
+    }
+    let dk = try { doc.kind()? } catch { e => fail .InvalidToken { message: e.format() } }
+    if dk != .Object {
+        fail .InvalidToken { message: "token payload must be a JSON object" }
+    }
+    let shard_id: Option<str> = .None
+    let conn_id: Option<str> = .None
+    let user_id: Option<str> = .None
+    let auth_type: Option<str> = .None
+    let claims: Vec<(str, str)> = []
+    let exp_ms: Option<i64> = .None
+    let hub_path: Option<str> = .None
+
+    let cur = doc
+    while true {
+        let next = try { cur.next_field()? } catch { e => fail .InvalidToken { message: e.format() } }
+        let .Some(f) = next else { break }
+        let key = try { std.json.key_str(f.key_raw)? } catch { e => fail .InvalidToken { message: e.format() } }
+        let vk = try { f.value.kind()? } catch { e => fail .InvalidToken { message: e.format() } }
+        if key == "shard_id" && vk == .Str {
+            shard_id = .Some(try { f.value.as_str()? } catch { e => fail .InvalidToken { message: e.format() } })
+        } else if key == "conn_id" && vk == .Str {
+            conn_id = .Some(try { f.value.as_str()? } catch { e => fail .InvalidToken { message: e.format() } })
+        } else if key == "user_id" && vk == .Str {
+            user_id = .Some(try { f.value.as_str()? } catch { e => fail .InvalidToken { message: e.format() } })
+        } else if key == "auth_type" && vk == .Str {
+            auth_type = .Some(try { f.value.as_str()? } catch { e => fail .InvalidToken { message: e.format() } })
+        } else if key == "exp_ms" && vk == .Number {
+            exp_ms = .Some(try { f.value.as_i64()? } catch { e => fail .InvalidToken { message: e.format() } })
+        } else if key == "hub_path" && vk == .Str {
+            hub_path = .Some(try { f.value.as_str()? } catch { e => fail .InvalidToken { message: e.format() } })
+        } else if key == "claims" && vk == .Array {
+            let ac = f.value
+            while true {
+                let eo = try { ac.next_elem()? } catch { e => fail .InvalidToken { message: e.format() } }
+                let .Some(elem) = eo else { break }
+                let pc = elem
+                let k_opt = try { pc.next_elem()? } catch { e => fail .InvalidToken { message: e.format() } }
+                let .Some(kc) = k_opt else {
+                    fail .InvalidToken { message: "invalid claim pair in token payload" }
+                }
+                let ck = try { kc.as_str()? } catch { e => fail .InvalidToken { message: e.format() } }
+                let v_opt = try { pc.next_elem()? } catch { e => fail .InvalidToken { message: e.format() } }
+                let .Some(vc) = v_opt else {
+                    fail .InvalidToken { message: "invalid claim pair in token payload" }
+                }
+                let cv = try { vc.as_str()? } catch { e => fail .InvalidToken { message: e.format() } }
+                claims.push((ck, cv))
+            }
+        }
+    }
+    let .Some(sid) = shard_id else { fail .InvalidToken { message: "missing shard_id in token" } }
+    let .Some(cid) = conn_id else { fail .InvalidToken { message: "missing conn_id in token" } }
+    let .Some(exp) = exp_ms else { fail .InvalidToken { message: "missing exp_ms in token" } }
+    let .Some(hp) = hub_path else { fail .InvalidToken { message: "missing hub_path in token" } }
+    ConnectionTokenPayload {
+        shard_id: sid
+        conn_id: cid
+        user_id
+        auth_type
+        claims
+        exp_ms: exp
+        hub_path: hp
+    }
+}
+
+/// Stateless HMAC-SHA256 signer and verifier for SignalR `connectionToken`s.
+/// Uses `std.crypto.hmac_sha256` and constant-time `std.crypto.hmac_sha256_verify` (pre-alpha /
+/// unaudited in Blood `0.0.19`).
+pub struct ConnectionTokenSigner {
+    priv secret: Vec<u8>
+    priv ttl_ms: i64
+}
+
+/// Creates a new signer using `secret` (must be non-empty).
+pub fn ConnectionTokenSigner.new(secret: [u8]) -> ConnectionTokenSigner fails { CloudflareError } {
+    if secret.is_empty() {
+        fail .InvalidConfig { message: "connection token signing secret must not be empty" }
+    }
+    ConnectionTokenSigner {
+        secret: bsignalr_protocol.slice_to_vec(secret)
+        ttl_ms: DEFAULT_TOKEN_TTL_MS
+    }
+}
+
+/// Clones a `ConnectionTokenSigner`.
+pub fn ConnectionTokenSigner.duplicate(s: ConnectionTokenSigner) -> ConnectionTokenSigner {
+    ConnectionTokenSigner {
+        secret: bsignalr_protocol.slice_to_vec(s.secret.view_of())
+        ttl_ms: s.ttl_ms
+    }
+}
+
+/// Overrides the default token validity period in milliseconds (clamped to >= 1).
+pub fn ConnectionTokenSigner.with_ttl_ms(
+    s: ConnectionTokenSigner,
+    ttl_ms: i64,
+) -> ConnectionTokenSigner {
+    let clamped: i64 = if ttl_ms < 1 { 1 } else { ttl_ms }
+    ConnectionTokenSigner {
+        secret: bsignalr_protocol.slice_to_vec(s.secret.view_of())
+        ttl_ms: clamped
+    }
+}
+
+/// Returns the configured token TTL in milliseconds.
+pub fn ConnectionTokenSigner.ttl_ms(s: ConnectionTokenSigner) -> i64 {
+    s.ttl_ms
+}
+
+/// Signs `payload` into `<base64url(payload)>.<base64url(mac)>`.
+pub fn ConnectionTokenSigner.sign(
+    s: ConnectionTokenSigner,
+    payload: ConnectionTokenPayload,
+) -> str {
+    let json_text = payload.to_json()
+    let json_bytes = std.bytes.of_str(json_text)
+    let encoded_payload = std.enc.base64_str(json_bytes.view_of(), .UrlNoPad)
+    let payload_bytes = std.bytes.of_str(encoded_payload)
+    let tag: [u8; 32] = std.crypto.hmac_sha256(s.secret.view_of(), payload_bytes.view_of())
+    let encoded_sig = std.enc.base64_str(tag, .UrlNoPad)
+    "${encoded_payload}.${encoded_sig}"
+}
+
+/// Verifies `token` signature (constant-time) and expiration against `now_ms`.
+pub fn ConnectionTokenSigner.verify(
+    s: ConnectionTokenSigner,
+    token: str,
+    now_ms: i64,
+) -> ConnectionTokenPayload fails { CloudflareError } {
+    let dot_idx = try {
+        token.find(".")?
+    } catch {
+        std.NotFound { .. } => fail .InvalidToken {
+            message: "malformed connection token: missing signature separator"
+        }
+    }
+    let encoded_payload = token[0..dot_idx].clone()
+    let encoded_sig = token[dot_idx + 1..token.len()].clone()
+    if encoded_sig.contains(".") {
+        fail .InvalidToken { message: "malformed connection token: unexpected extra segment" }
+    }
+    let sig_b64_bytes = std.bytes.of_str(encoded_sig)
+    let sig_bytes = try {
+        std.enc.base64_decode_vec_with(sig_b64_bytes.view_of(), .UrlNoPad, .Strict)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidToken { message: "invalid signature encoding" }
+    }
+    let payload_b64_bytes = std.bytes.of_str(encoded_payload)
+    if !std.crypto.hmac_sha256_verify(
+        s.secret.view_of(),
+        payload_b64_bytes.view_of(),
+        sig_bytes.view_of(),
+    ) {
+        fail .InvalidToken { message: "connection token signature verification failed" }
+    }
+    let payload_bytes = try {
+        std.enc.base64_decode_vec_with(payload_b64_bytes.view_of(), .UrlNoPad, .Strict)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidToken { message: "invalid payload encoding" }
+    }
+    let payload = ConnectionTokenPayload.from_json(payload_bytes.view_of())?
+    if now_ms > payload.exp_ms {
+        fail .InvalidToken { message: "connection token has expired" }
+    }
+    payload
+}
+
+/// Saturating `i64` addition preventing overflow when computing token expiry timestamps.
+pub fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+priv fn push_u64_be(mut dst: std.bytes.Bytes, v: u64) {
+    dst.push_u64_be(v)
+}
+
+/// Generates a compact, URL-safe unique SignalR connection identifier deterministically from
+/// `(now_ms, seq, sip_key)` without requiring OS entropy capabilities (`caps: []`).
+pub fn generate_connection_id(now_ms: i64, seq: u64, sip_key: std.crypto.SipKey) -> str {
+    let input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    push_u64_be(mut input, now_ms.to_u64())
+    push_u64_be(mut input, seq)
+    let mix = sip_key.hash24(input.view_of())
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    push_u64_be(mut raw, now_ms.to_u64())
+    let rot: u64 = (seq << 17) | (seq >> 47)
+    push_u64_be(mut raw, mix ^ rot)
+    std.enc.base64_str(raw.view_of(), .UrlNoPad)
+}

@@ -1,0 +1,79 @@
+namespace bsignalr_cloudflare
+
+/// Errors produced by the Cloudflare Workers / Durable Objects SignalR adapter.
+@derive(Eq, Show)
+pub enum CloudflareError {
+    /// Underlying SignalR server core error.
+    Server { error: bsignalr_server.ServerError }
+    /// Serialization or deserialization error.
+    Serialization { message: str }
+    /// Durable Object SQLite storage error.
+    Storage { message: str }
+    /// Cloudflare WebSocket hibernation platform limit violation (>16 KiB attachment,
+    /// >10 tags, >256-char tag, or >2,048-char auto-response).
+    LimitExceeded { message: str }
+    /// Immutable WebSocket tag mutation or invalid tag usage.
+    InvalidTag { message: str }
+    /// Signed negotiate/connection token verification failed (malformed, tampered, or expired).
+    InvalidToken { message: str }
+    /// Authentication or authorization failure at the Edge Worker layer.
+    Unauthorized { message: str }
+    /// Request attempted to access an internal-only endpoint (`/__dispatch`, `/__coordinator`).
+    Forbidden { message: str }
+    /// Inter-Durable Object dispatch or transport failure.
+    Dispatch { message: str }
+    /// Underlying WebSocket send or close failure.
+    WebSocket { message: str }
+    /// Configuration or invalid argument error.
+    InvalidConfig { message: str }
+}
+
+/// Wraps a `bsignalr_server.ServerError` as `CloudflareError.Server`.
+pub fn from_server_err(err: bsignalr_server.ServerError) -> CloudflareError {
+    .Server { error: err.clone() }
+}
+
+/// Clones a `CloudflareError`.
+pub fn CloudflareError.duplicate(err: CloudflareError) -> CloudflareError {
+    match err {
+        .Server { error } => .Server { error: error.clone() }
+        .Serialization { message } => .Serialization { message: message.clone() }
+        .Storage { message } => .Storage { message: message.clone() }
+        .LimitExceeded { message } => .LimitExceeded { message: message.clone() }
+        .InvalidTag { message } => .InvalidTag { message: message.clone() }
+        .InvalidToken { message } => .InvalidToken { message: message.clone() }
+        .Unauthorized { message } => .Unauthorized { message: message.clone() }
+        .Forbidden { message } => .Forbidden { message: message.clone() }
+        .Dispatch { message } => .Dispatch { message: message.clone() }
+        .WebSocket { message } => .WebSocket { message: message.clone() }
+        .InvalidConfig { message } => .InvalidConfig { message: message.clone() }
+    }
+}
+
+/// Formats a `CloudflareError` into a human-readable diagnostic string.
+pub fn cloudflare_error_message(err: CloudflareError) -> str {
+    match err {
+        .Server { error } => bsignalr_server.server_error_message(error)
+        .Serialization { message } => "serialization error: $message"
+        .Storage { message } => "sqlite storage error: $message"
+        .LimitExceeded { message } => "platform limit exceeded: $message"
+        .InvalidTag { message } => "invalid websocket tag operation: $message"
+        .InvalidToken { message } => "invalid connection token: $message"
+        .Unauthorized { message } => "unauthorized: $message"
+        .Forbidden { message } => "forbidden internal endpoint: $message"
+        .Dispatch { message } => "inter-DO dispatch error: $message"
+        .WebSocket { message } => "websocket error: $message"
+        .InvalidConfig { message } => "invalid configuration: $message"
+    }
+}
+
+/// Converts a `CloudflareError` into a `bsignalr_server.ServerError`.
+pub fn to_server_err(err: CloudflareError) -> bsignalr_server.ServerError {
+    match err {
+        .Server { error } => error.clone()
+        .Unauthorized { message } => .Unauthorized { message: message.clone() }
+        .WebSocket { message } => .Io { message: message.clone() }
+        .Dispatch { message } => .Io { message: message.clone() }
+        other => .Internal { message: cloudflare_error_message(other) }
+    }
+}

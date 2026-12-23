@@ -1,0 +1,1737 @@
+namespace bsignalr_cloudflare_tests
+
+// Deterministic Tier 1 `MockDoHost` and `MockMultiShardCluster` test harnesses backed by an
+// in-memory SQL engine executing the exact SQLite DDL/DML emitted by `bsignalr_cloudflare`.
+// Enforces all Cloudflare Durable Object Hibernation hard limits (16,384 B attachment cap,
+// <= 10 immutable WS tags, <= 256 chars/tag, no tag mutation, <= 2,048-char text auto-response,
+// binary auto-response rejection), edge auto-response with 0 DO wake, single DO alarm
+// `MIN(fire_at_ms)`, and full hibernation eviction (`simulate_hibernation()`).
+
+/// One row stored in `signalr_timers`.
+pub struct MockTimerRow {
+    pub timer_id: str
+    pub kind: str
+    pub connection_id: str
+    pub fire_at_ms: i64
+    pub payload: Vec<u8>
+}
+
+/// One row stored in `signalr_upload_streams`.
+pub struct MockUploadRow {
+    pub connection_id: str
+    pub stream_id: str
+    pub seq: i64
+    pub payload: Vec<u8>
+}
+
+/// One row stored in `signalr_pending_results`.
+pub struct MockPendingResultRow {
+    pub invocation_id: str
+    pub connection_id: str
+    pub origin_shard: str
+    pub expires_at_ms: i64
+}
+
+/// One row stored in `coord_connections`.
+pub struct MockCoordConnRow {
+    pub connection_id: str
+    pub shard_id: str
+    pub user_id: Option<str>
+}
+
+/// In-memory SQLite-compatible storage matching every table used by `bsignalr_cloudflare`.
+pub struct MockSqlDb {
+    pub query_count: u64
+    pub groups: Vec<(str, str)>
+    pub connection_items: Vec<(str, str, str)>
+    pub timers: Vec<MockTimerRow>
+    pub upload_streams: Vec<MockUploadRow>
+    pub pending_results: Vec<MockPendingResultRow>
+    pub shards: Vec<str>
+    pub coord_connections: Vec<MockCoordConnRow>
+    pub coord_group_shards: Vec<(str, str)>
+    pub coord_user_shards: Vec<(str, str)>
+}
+
+/// Creates an empty `MockSqlDb`.
+pub fn MockSqlDb.new() -> MockSqlDb {
+    MockSqlDb {
+        query_count: 0
+        groups: []
+        connection_items: []
+        timers: []
+        upload_streams: []
+        pending_results: []
+        shards: []
+        coord_connections: []
+        coord_group_shards: []
+        coord_user_shards: []
+    }
+}
+
+priv fn sql_param_text(params: [bsignalr_cloudflare.SqlValue], idx: u64) -> str fails { bsignalr_cloudflare.CloudflareError } {
+    if idx >= params.len() {
+        fail .Storage { message: "missing SQL text param at $idx" }
+    }
+    match params[idx] {
+        .Text { value } => value.clone()
+        _ => fail .Storage { message: "expected SQL text param at $idx" }
+    }
+}
+
+priv fn sql_param_opt_text(params: [bsignalr_cloudflare.SqlValue], idx: u64) -> Option<str> fails { bsignalr_cloudflare.CloudflareError } {
+    if idx >= params.len() {
+        fail .Storage { message: "missing SQL opt text param at $idx" }
+    }
+    match params[idx] {
+        .Text { value } => .Some(value.clone())
+        .Null => .None
+        _ => fail .Storage { message: "expected SQL text or NULL param at $idx" }
+    }
+}
+
+priv fn sql_param_i64(params: [bsignalr_cloudflare.SqlValue], idx: u64) -> i64 fails { bsignalr_cloudflare.CloudflareError } {
+    if idx >= params.len() {
+        fail .Storage { message: "missing SQL int param at $idx" }
+    }
+    match params[idx] {
+        .Integer { value } => value
+        _ => fail .Storage { message: "expected SQL integer param at $idx" }
+    }
+}
+
+priv fn sql_param_blob(params: [bsignalr_cloudflare.SqlValue], idx: u64) -> Vec<u8> fails { bsignalr_cloudflare.CloudflareError } {
+    if idx >= params.len() {
+        fail .Storage { message: "missing SQL blob param at $idx" }
+    }
+    match params[idx] {
+        .Blob { bytes } => bsignalr_protocol.slice_to_vec(bytes.view_of())
+        _ => fail .Storage { message: "expected SQL blob param at $idx" }
+    }
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, val: str) {
+    if !bsignalr_server.str_vec_contains(xs.view_of(), val) {
+        xs.push(val.clone())
+    }
+}
+
+/// Executes one parameterized SQL statement against `db`.
+pub fn MockSqlDb.exec(
+    mut db: MockSqlDb,
+    query: str,
+    params: [bsignalr_cloudflare.SqlValue],
+) -> Vec<bsignalr_cloudflare.SqlRow> fails { bsignalr_cloudflare.CloudflareError } {
+    db.query_count += 1
+    if query.starts_with("CREATE TABLE") || query.starts_with("CREATE INDEX") {
+        return []
+    }
+    if query == "INSERT OR IGNORE INTO signalr_groups (group_name, connection_id) VALUES (?, ?)" {
+        let g = sql_param_text(params, 0)?
+        let c = sql_param_text(params, 1)?
+        let found = false
+        for i in 0..db.groups.len() {
+            if db.groups[i].0 == g && db.groups[i].1 == c {
+                found = true
+                break
+            }
+        }
+        if !found {
+            db.groups.push((g, c))
+        }
+        return []
+    }
+    if query == "DELETE FROM signalr_groups WHERE group_name = ? AND connection_id = ?" {
+        let g = sql_param_text(params, 0)?
+        let c = sql_param_text(params, 1)?
+        let kept: Vec<(str, str)> = []
+        for i in 0..db.groups.len() {
+            if !(db.groups[i].0 == g && db.groups[i].1 == c) {
+                kept.push((db.groups[i].0.clone(), db.groups[i].1.clone()))
+            }
+        }
+        db.groups = kept
+        return []
+    }
+    if query == "DELETE FROM signalr_groups WHERE connection_id = ?" {
+        let c = sql_param_text(params, 0)?
+        let kept: Vec<(str, str)> = []
+        for i in 0..db.groups.len() {
+            if db.groups[i].1 != c {
+                kept.push((db.groups[i].0.clone(), db.groups[i].1.clone()))
+            }
+        }
+        db.groups = kept
+        return []
+    }
+    if query == "SELECT connection_id FROM signalr_groups WHERE group_name = ?" {
+        let g = sql_param_text(params, 0)?
+        let rows: Vec<bsignalr_cloudflare.SqlRow> = []
+        for i in 0..db.groups.len() {
+            if db.groups[i].0 == g {
+                rows.push(bsignalr_cloudflare.SqlRow.new([.Text { value: db.groups[i].1.clone() }]))
+            }
+        }
+        return rows
+    }
+    if query == "SELECT group_name FROM signalr_groups WHERE connection_id = ?" {
+        let c = sql_param_text(params, 0)?
+        let rows: Vec<bsignalr_cloudflare.SqlRow> = []
+        for i in 0..db.groups.len() {
+            if db.groups[i].1 == c {
+                rows.push(bsignalr_cloudflare.SqlRow.new([.Text { value: db.groups[i].0.clone() }]))
+            }
+        }
+        return rows
+    }
+    if query == "SELECT COUNT(*) FROM signalr_groups WHERE group_name = ?" {
+        let g = sql_param_text(params, 0)?
+        let n: i64 = 0
+        for i in 0..db.groups.len() {
+            if db.groups[i].0 == g {
+                n += 1
+            }
+        }
+        return [bsignalr_cloudflare.SqlRow.new([.Integer { value: n }])]
+    }
+    if query == "INSERT OR REPLACE INTO signalr_connection_items (connection_id, item_key, item_value) VALUES (?, ?, ?)" {
+        let c = sql_param_text(params, 0)?
+        let k = sql_param_text(params, 1)?
+        let v = sql_param_text(params, 2)?
+        let kept: Vec<(str, str, str)> = []
+        for i in 0..db.connection_items.len() {
+            if !(db.connection_items[i].0 == c && db.connection_items[i].1 == k) {
+                kept.push((
+                    db.connection_items[i].0.clone(),
+                    db.connection_items[i].1.clone(),
+                    db.connection_items[i].2.clone(),
+                ))
+            }
+        }
+        kept.push((c, k, v))
+        db.connection_items = kept
+        return []
+    }
+    if query == "SELECT item_key, item_value FROM signalr_connection_items WHERE connection_id = ?" {
+        let c = sql_param_text(params, 0)?
+        let rows: Vec<bsignalr_cloudflare.SqlRow> = []
+        for i in 0..db.connection_items.len() {
+            if db.connection_items[i].0 == c {
+                rows.push(bsignalr_cloudflare.SqlRow.new([
+                    .Text { value: db.connection_items[i].1.clone() },
+                    .Text { value: db.connection_items[i].2.clone() },
+                ]))
+            }
+        }
+        return rows
+    }
+    if query == "DELETE FROM signalr_connection_items WHERE connection_id = ?" {
+        let c = sql_param_text(params, 0)?
+        let kept: Vec<(str, str, str)> = []
+        for i in 0..db.connection_items.len() {
+            if db.connection_items[i].0 != c {
+                kept.push((
+                    db.connection_items[i].0.clone(),
+                    db.connection_items[i].1.clone(),
+                    db.connection_items[i].2.clone(),
+                ))
+            }
+        }
+        db.connection_items = kept
+        return []
+    }
+    if query == "INSERT OR REPLACE INTO signalr_timers (timer_id, kind, connection_id, fire_at_ms, payload) VALUES (?, ?, ?, ?, ?)" {
+        let tid = sql_param_text(params, 0)?
+        let kind = sql_param_text(params, 1)?
+        let cid = sql_param_text(params, 2)?
+        let ts = sql_param_i64(params, 3)?
+        let payload = sql_param_blob(params, 4)?
+        let kept: Vec<MockTimerRow> = []
+        for i in 0..db.timers.len() {
+            if db.timers[i].timer_id != tid {
+                kept.push(MockTimerRow {
+                    timer_id: db.timers[i].timer_id.clone()
+                    kind: db.timers[i].kind.clone()
+                    connection_id: db.timers[i].connection_id.clone()
+                    fire_at_ms: db.timers[i].fire_at_ms
+                    payload: bsignalr_protocol.slice_to_vec(db.timers[i].payload.view_of())
+                })
+            }
+        }
+        kept.push(MockTimerRow { timer_id: tid, kind, connection_id: cid, fire_at_ms: ts, payload })
+        db.timers = kept
+        return []
+    }
+    if query == "DELETE FROM signalr_timers WHERE timer_id = ?" {
+        let tid = sql_param_text(params, 0)?
+        let kept: Vec<MockTimerRow> = []
+        for i in 0..db.timers.len() {
+            if db.timers[i].timer_id != tid {
+                kept.push(MockTimerRow {
+                    timer_id: db.timers[i].timer_id.clone()
+                    kind: db.timers[i].kind.clone()
+                    connection_id: db.timers[i].connection_id.clone()
+                    fire_at_ms: db.timers[i].fire_at_ms
+                    payload: bsignalr_protocol.slice_to_vec(db.timers[i].payload.view_of())
+                })
+            }
+        }
+        db.timers = kept
+        return []
+    }
+    if query == "DELETE FROM signalr_timers WHERE connection_id = ?" {
+        let cid = sql_param_text(params, 0)?
+        let kept: Vec<MockTimerRow> = []
+        for i in 0..db.timers.len() {
+            if db.timers[i].connection_id != cid {
+                kept.push(MockTimerRow {
+                    timer_id: db.timers[i].timer_id.clone()
+                    kind: db.timers[i].kind.clone()
+                    connection_id: db.timers[i].connection_id.clone()
+                    fire_at_ms: db.timers[i].fire_at_ms
+                    payload: bsignalr_protocol.slice_to_vec(db.timers[i].payload.view_of())
+                })
+            }
+        }
+        db.timers = kept
+        return []
+    }
+    if query == "DELETE FROM signalr_timers WHERE fire_at_ms <= ?" {
+        let now = sql_param_i64(params, 0)?
+        let kept: Vec<MockTimerRow> = []
+        for i in 0..db.timers.len() {
+            if db.timers[i].fire_at_ms > now {
+                kept.push(MockTimerRow {
+                    timer_id: db.timers[i].timer_id.clone()
+                    kind: db.timers[i].kind.clone()
+                    connection_id: db.timers[i].connection_id.clone()
+                    fire_at_ms: db.timers[i].fire_at_ms
+                    payload: bsignalr_protocol.slice_to_vec(db.timers[i].payload.view_of())
+                })
+            }
+        }
+        db.timers = kept
+        return []
+    }
+    if query == "SELECT timer_id, kind, connection_id, fire_at_ms, payload FROM signalr_timers WHERE fire_at_ms <= ? ORDER BY fire_at_ms ASC" {
+        let now = sql_param_i64(params, 0)?
+        let due: Vec<MockTimerRow> = []
+        for i in 0..db.timers.len() {
+            if db.timers[i].fire_at_ms <= now {
+                due.push(MockTimerRow {
+                    timer_id: db.timers[i].timer_id.clone()
+                    kind: db.timers[i].kind.clone()
+                    connection_id: db.timers[i].connection_id.clone()
+                    fire_at_ms: db.timers[i].fire_at_ms
+                    payload: bsignalr_protocol.slice_to_vec(db.timers[i].payload.view_of())
+                })
+            }
+        }
+        due.sort_by { a, b =>
+            if a.fire_at_ms < b.fire_at_ms { .Less }
+            else if a.fire_at_ms > b.fire_at_ms { .Greater }
+            else { .Equal }
+        }
+        let rows: Vec<bsignalr_cloudflare.SqlRow> = []
+        for i in 0..due.len() {
+            rows.push(bsignalr_cloudflare.SqlRow.new([
+                .Text { value: due[i].timer_id.clone() },
+                .Text { value: due[i].kind.clone() },
+                .Text { value: due[i].connection_id.clone() },
+                .Integer { value: due[i].fire_at_ms },
+                .Blob { bytes: bsignalr_protocol.slice_to_vec(due[i].payload.view_of()) },
+            ]))
+        }
+        return rows
+    }
+    if query == "SELECT MIN(fire_at_ms) FROM signalr_timers" {
+        if db.timers.is_empty() {
+            return [bsignalr_cloudflare.SqlRow.new([.Null])]
+        }
+        let best = db.timers[0].fire_at_ms
+        for i in 1..db.timers.len() {
+            if db.timers[i].fire_at_ms < best {
+                best = db.timers[i].fire_at_ms
+            }
+        }
+        return [bsignalr_cloudflare.SqlRow.new([.Integer { value: best }])]
+    }
+    if query == "SELECT COALESCE(MAX(seq), 0) + 1 FROM signalr_upload_streams WHERE connection_id = ? AND stream_id = ?" {
+        let c = sql_param_text(params, 0)?
+        let s = sql_param_text(params, 1)?
+        let max_seq: i64 = 0
+        for i in 0..db.upload_streams.len() {
+            if db.upload_streams[i].connection_id == c && db.upload_streams[i].stream_id == s {
+                if db.upload_streams[i].seq > max_seq {
+                    max_seq = db.upload_streams[i].seq
+                }
+            }
+        }
+        return [bsignalr_cloudflare.SqlRow.new([.Integer { value: max_seq + 1 }])]
+    }
+    if query == "INSERT INTO signalr_upload_streams (connection_id, stream_id, seq, payload) VALUES (?, ?, ?, ?)" {
+        let c = sql_param_text(params, 0)?
+        let s = sql_param_text(params, 1)?
+        let seq = sql_param_i64(params, 2)?
+        let payload = sql_param_blob(params, 3)?
+        db.upload_streams.push(MockUploadRow { connection_id: c, stream_id: s, seq, payload })
+        return []
+    }
+    if query == "SELECT payload FROM signalr_upload_streams WHERE connection_id = ? AND stream_id = ? ORDER BY seq ASC" {
+        let c = sql_param_text(params, 0)?
+        let s = sql_param_text(params, 1)?
+        let matched: Vec<MockUploadRow> = []
+        for i in 0..db.upload_streams.len() {
+            if db.upload_streams[i].connection_id == c && db.upload_streams[i].stream_id == s {
+                matched.push(MockUploadRow {
+                    connection_id: c.clone()
+                    stream_id: s.clone()
+                    seq: db.upload_streams[i].seq
+                    payload: bsignalr_protocol.slice_to_vec(db.upload_streams[i].payload.view_of())
+                })
+            }
+        }
+        matched.sort_by { a, b =>
+            if a.seq < b.seq { .Less }
+            else if a.seq > b.seq { .Greater }
+            else { .Equal }
+        }
+        let rows: Vec<bsignalr_cloudflare.SqlRow> = []
+        for i in 0..matched.len() {
+            rows.push(bsignalr_cloudflare.SqlRow.new([
+                .Blob { bytes: bsignalr_protocol.slice_to_vec(matched[i].payload.view_of()) },
+            ]))
+        }
+        return rows
+    }
+    if query == "DELETE FROM signalr_upload_streams WHERE connection_id = ? AND stream_id = ?" {
+        let c = sql_param_text(params, 0)?
+        let s = sql_param_text(params, 1)?
+        let kept: Vec<MockUploadRow> = []
+        for i in 0..db.upload_streams.len() {
+            if !(db.upload_streams[i].connection_id == c && db.upload_streams[i].stream_id == s) {
+                kept.push(MockUploadRow {
+                    connection_id: db.upload_streams[i].connection_id.clone()
+                    stream_id: db.upload_streams[i].stream_id.clone()
+                    seq: db.upload_streams[i].seq
+                    payload: bsignalr_protocol.slice_to_vec(db.upload_streams[i].payload.view_of())
+                })
+            }
+        }
+        db.upload_streams = kept
+        return []
+    }
+    if query == "DELETE FROM signalr_upload_streams WHERE connection_id = ?" {
+        let c = sql_param_text(params, 0)?
+        let kept: Vec<MockUploadRow> = []
+        for i in 0..db.upload_streams.len() {
+            if db.upload_streams[i].connection_id != c {
+                kept.push(MockUploadRow {
+                    connection_id: db.upload_streams[i].connection_id.clone()
+                    stream_id: db.upload_streams[i].stream_id.clone()
+                    seq: db.upload_streams[i].seq
+                    payload: bsignalr_protocol.slice_to_vec(db.upload_streams[i].payload.view_of())
+                })
+            }
+        }
+        db.upload_streams = kept
+        return []
+    }
+    if query == "INSERT OR REPLACE INTO signalr_pending_results (invocation_id, connection_id, origin_shard, expires_at_ms) VALUES (?, ?, ?, ?)" {
+        let inv = sql_param_text(params, 0)?
+        let c = sql_param_text(params, 1)?
+        let origin = sql_param_text(params, 2)?
+        let exp = sql_param_i64(params, 3)?
+        let kept: Vec<MockPendingResultRow> = []
+        for i in 0..db.pending_results.len() {
+            if db.pending_results[i].invocation_id != inv {
+                kept.push(MockPendingResultRow {
+                    invocation_id: db.pending_results[i].invocation_id.clone()
+                    connection_id: db.pending_results[i].connection_id.clone()
+                    origin_shard: db.pending_results[i].origin_shard.clone()
+                    expires_at_ms: db.pending_results[i].expires_at_ms
+                })
+            }
+        }
+        kept.push(MockPendingResultRow { invocation_id: inv, connection_id: c, origin_shard: origin, expires_at_ms: exp })
+        db.pending_results = kept
+        return []
+    }
+    if query == "SELECT connection_id, origin_shard FROM signalr_pending_results WHERE invocation_id = ?" {
+        let inv = sql_param_text(params, 0)?
+        for i in 0..db.pending_results.len() {
+            if db.pending_results[i].invocation_id == inv {
+                return [bsignalr_cloudflare.SqlRow.new([
+                    .Text { value: db.pending_results[i].connection_id.clone() },
+                    .Text { value: db.pending_results[i].origin_shard.clone() },
+                ])]
+            }
+        }
+        return []
+    }
+    if query == "DELETE FROM signalr_pending_results WHERE invocation_id = ?" {
+        let inv = sql_param_text(params, 0)?
+        let kept: Vec<MockPendingResultRow> = []
+        for i in 0..db.pending_results.len() {
+            if db.pending_results[i].invocation_id != inv {
+                kept.push(MockPendingResultRow {
+                    invocation_id: db.pending_results[i].invocation_id.clone()
+                    connection_id: db.pending_results[i].connection_id.clone()
+                    origin_shard: db.pending_results[i].origin_shard.clone()
+                    expires_at_ms: db.pending_results[i].expires_at_ms
+                })
+            }
+        }
+        db.pending_results = kept
+        return []
+    }
+    if query == "SELECT DISTINCT origin_shard FROM signalr_pending_results WHERE connection_id = ?" {
+        let c = sql_param_text(params, 0)?
+        let origins: Vec<str> = []
+        for i in 0..db.pending_results.len() {
+            if db.pending_results[i].connection_id == c {
+                push_unique_str(mut origins, db.pending_results[i].origin_shard.clone())
+            }
+        }
+        let rows: Vec<bsignalr_cloudflare.SqlRow> = []
+        for i in 0..origins.len() {
+            rows.push(bsignalr_cloudflare.SqlRow.new([.Text { value: origins[i].clone() }]))
+        }
+        return rows
+    }
+    if query == "DELETE FROM signalr_pending_results WHERE connection_id = ?" {
+        let c = sql_param_text(params, 0)?
+        let kept: Vec<MockPendingResultRow> = []
+        for i in 0..db.pending_results.len() {
+            if db.pending_results[i].connection_id != c {
+                kept.push(MockPendingResultRow {
+                    invocation_id: db.pending_results[i].invocation_id.clone()
+                    connection_id: db.pending_results[i].connection_id.clone()
+                    origin_shard: db.pending_results[i].origin_shard.clone()
+                    expires_at_ms: db.pending_results[i].expires_at_ms
+                })
+            }
+        }
+        db.pending_results = kept
+        return []
+    }
+    if query == "SELECT DISTINCT connection_id FROM signalr_groups" {
+        let ids: Vec<str> = []
+        for i in 0..db.groups.len() { push_unique_str(mut ids, db.groups[i].1.clone()) }
+        let rows: Vec<bsignalr_cloudflare.SqlRow> = []
+        for i in 0..ids.len() { rows.push(bsignalr_cloudflare.SqlRow.new([.Text { value: ids[i].clone() }])) }
+        return rows
+    }
+    if query == "SELECT DISTINCT connection_id FROM signalr_connection_items" {
+        let ids: Vec<str> = []
+        for i in 0..db.connection_items.len() { push_unique_str(mut ids, db.connection_items[i].0.clone()) }
+        let rows: Vec<bsignalr_cloudflare.SqlRow> = []
+        for i in 0..ids.len() { rows.push(bsignalr_cloudflare.SqlRow.new([.Text { value: ids[i].clone() }])) }
+        return rows
+    }
+    if query == "SELECT DISTINCT connection_id FROM signalr_upload_streams" {
+        let ids: Vec<str> = []
+        for i in 0..db.upload_streams.len() { push_unique_str(mut ids, db.upload_streams[i].connection_id.clone()) }
+        let rows: Vec<bsignalr_cloudflare.SqlRow> = []
+        for i in 0..ids.len() { rows.push(bsignalr_cloudflare.SqlRow.new([.Text { value: ids[i].clone() }])) }
+        return rows
+    }
+    if query == "SELECT DISTINCT connection_id FROM signalr_pending_results" {
+        let ids: Vec<str> = []
+        for i in 0..db.pending_results.len() { push_unique_str(mut ids, db.pending_results[i].connection_id.clone()) }
+        let rows: Vec<bsignalr_cloudflare.SqlRow> = []
+        for i in 0..ids.len() { rows.push(bsignalr_cloudflare.SqlRow.new([.Text { value: ids[i].clone() }])) }
+        return rows
+    }
+    if query == "SELECT DISTINCT connection_id FROM signalr_timers WHERE connection_id != ''" {
+        let ids: Vec<str> = []
+        for i in 0..db.timers.len() {
+            if !db.timers[i].connection_id.is_empty() {
+                push_unique_str(mut ids, db.timers[i].connection_id.clone())
+            }
+        }
+        let rows: Vec<bsignalr_cloudflare.SqlRow> = []
+        for i in 0..ids.len() { rows.push(bsignalr_cloudflare.SqlRow.new([.Text { value: ids[i].clone() }])) }
+        return rows
+    }
+    // Coordinator directory tables (`signalr_shards`, `coord_*`)
+    if query == "INSERT OR IGNORE INTO signalr_shards (shard_id) VALUES (?)" {
+        let sid = sql_param_text(params, 0)?
+        push_unique_str(mut db.shards, sid)
+        return []
+    }
+    if query == "DELETE FROM signalr_shards WHERE shard_id = ?" {
+        let sid = sql_param_text(params, 0)?
+        let kept: Vec<str> = []
+        for i in 0..db.shards.len() { if db.shards[i] != sid { kept.push(db.shards[i].clone()) } }
+        db.shards = kept
+        return []
+    }
+    if query == "DELETE FROM signalr_shards" {
+        db.shards = []
+        return []
+    }
+    if query == "SELECT shard_id FROM signalr_shards ORDER BY shard_id ASC" {
+        let sorted = bsignalr_protocol.clone_str_vec(db.shards.view_of())
+        sorted.sort()
+        let rows: Vec<bsignalr_cloudflare.SqlRow> = []
+        for i in 0..sorted.len() { rows.push(bsignalr_cloudflare.SqlRow.new([.Text { value: sorted[i].clone() }])) }
+        return rows
+    }
+    if query == "INSERT OR REPLACE INTO coord_connections (connection_id, shard_id, user_id) VALUES (?, ?, ?)" {
+        let cid = sql_param_text(params, 0)?
+        let sid = sql_param_text(params, 1)?
+        let uid = sql_param_opt_text(params, 2)?
+        let kept: Vec<MockCoordConnRow> = []
+        for i in 0..db.coord_connections.len() {
+            if db.coord_connections[i].connection_id != cid {
+                kept.push(MockCoordConnRow {
+                    connection_id: db.coord_connections[i].connection_id.clone()
+                    shard_id: db.coord_connections[i].shard_id.clone()
+                    user_id: db.coord_connections[i].user_id.clone()
+                })
+            }
+        }
+        kept.push(MockCoordConnRow { connection_id: cid, shard_id: sid, user_id: uid })
+        db.coord_connections = kept
+        return []
+    }
+    if query == "DELETE FROM coord_connections WHERE connection_id = ?" {
+        let cid = sql_param_text(params, 0)?
+        let kept: Vec<MockCoordConnRow> = []
+        for i in 0..db.coord_connections.len() {
+            if db.coord_connections[i].connection_id != cid {
+                kept.push(MockCoordConnRow {
+                    connection_id: db.coord_connections[i].connection_id.clone()
+                    shard_id: db.coord_connections[i].shard_id.clone()
+                    user_id: db.coord_connections[i].user_id.clone()
+                })
+            }
+        }
+        db.coord_connections = kept
+        return []
+    }
+    if query == "DELETE FROM coord_connections WHERE shard_id = ?" {
+        let sid = sql_param_text(params, 0)?
+        let kept: Vec<MockCoordConnRow> = []
+        for i in 0..db.coord_connections.len() {
+            if db.coord_connections[i].shard_id != sid {
+                kept.push(MockCoordConnRow {
+                    connection_id: db.coord_connections[i].connection_id.clone()
+                    shard_id: db.coord_connections[i].shard_id.clone()
+                    user_id: db.coord_connections[i].user_id.clone()
+                })
+            }
+        }
+        db.coord_connections = kept
+        return []
+    }
+    if query == "DELETE FROM coord_connections" {
+        db.coord_connections = []
+        return []
+    }
+    if query == "SELECT shard_id FROM coord_connections WHERE connection_id = ?" {
+        let cid = sql_param_text(params, 0)?
+        for i in 0..db.coord_connections.len() {
+            if db.coord_connections[i].connection_id == cid {
+                return [bsignalr_cloudflare.SqlRow.new([.Text { value: db.coord_connections[i].shard_id.clone() }])]
+            }
+        }
+        return []
+    }
+    if query == "INSERT OR IGNORE INTO coord_group_shards (group_name, shard_id) VALUES (?, ?)" {
+        let g = sql_param_text(params, 0)?
+        let sid = sql_param_text(params, 1)?
+        let found = false
+        for i in 0..db.coord_group_shards.len() {
+            if db.coord_group_shards[i].0 == g && db.coord_group_shards[i].1 == sid {
+                found = true
+                break
+            }
+        }
+        if !found { db.coord_group_shards.push((g, sid)) }
+        return []
+    }
+    if query == "DELETE FROM coord_group_shards WHERE group_name = ? AND shard_id = ?" {
+        let g = sql_param_text(params, 0)?
+        let sid = sql_param_text(params, 1)?
+        let kept: Vec<(str, str)> = []
+        for i in 0..db.coord_group_shards.len() {
+            if !(db.coord_group_shards[i].0 == g && db.coord_group_shards[i].1 == sid) {
+                kept.push((db.coord_group_shards[i].0.clone(), db.coord_group_shards[i].1.clone()))
+            }
+        }
+        db.coord_group_shards = kept
+        return []
+    }
+    if query == "DELETE FROM coord_group_shards WHERE shard_id = ?" {
+        let sid = sql_param_text(params, 0)?
+        let kept: Vec<(str, str)> = []
+        for i in 0..db.coord_group_shards.len() {
+            if db.coord_group_shards[i].1 != sid {
+                kept.push((db.coord_group_shards[i].0.clone(), db.coord_group_shards[i].1.clone()))
+            }
+        }
+        db.coord_group_shards = kept
+        return []
+    }
+    if query == "DELETE FROM coord_group_shards" {
+        db.coord_group_shards = []
+        return []
+    }
+    if query == "SELECT shard_id FROM coord_group_shards WHERE group_name = ? ORDER BY shard_id ASC" {
+        let g = sql_param_text(params, 0)?
+        let out: Vec<str> = []
+        for i in 0..db.coord_group_shards.len() {
+            if db.coord_group_shards[i].0 == g { out.push(db.coord_group_shards[i].1.clone()) }
+        }
+        out.sort()
+        let rows: Vec<bsignalr_cloudflare.SqlRow> = []
+        for i in 0..out.len() { rows.push(bsignalr_cloudflare.SqlRow.new([.Text { value: out[i].clone() }])) }
+        return rows
+    }
+    if query == "INSERT OR IGNORE INTO coord_user_shards (user_id, shard_id) VALUES (?, ?)" {
+        let u = sql_param_text(params, 0)?
+        let sid = sql_param_text(params, 1)?
+        let found = false
+        for i in 0..db.coord_user_shards.len() {
+            if db.coord_user_shards[i].0 == u && db.coord_user_shards[i].1 == sid {
+                found = true
+                break
+            }
+        }
+        if !found { db.coord_user_shards.push((u, sid)) }
+        return []
+    }
+    if query == "DELETE FROM coord_user_shards WHERE user_id = ? AND shard_id = ?" {
+        let u = sql_param_text(params, 0)?
+        let sid = sql_param_text(params, 1)?
+        let kept: Vec<(str, str)> = []
+        for i in 0..db.coord_user_shards.len() {
+            if !(db.coord_user_shards[i].0 == u && db.coord_user_shards[i].1 == sid) {
+                kept.push((db.coord_user_shards[i].0.clone(), db.coord_user_shards[i].1.clone()))
+            }
+        }
+        db.coord_user_shards = kept
+        return []
+    }
+    if query == "DELETE FROM coord_user_shards WHERE shard_id = ?" {
+        let sid = sql_param_text(params, 0)?
+        let kept: Vec<(str, str)> = []
+        for i in 0..db.coord_user_shards.len() {
+            if db.coord_user_shards[i].1 != sid {
+                kept.push((db.coord_user_shards[i].0.clone(), db.coord_user_shards[i].1.clone()))
+            }
+        }
+        db.coord_user_shards = kept
+        return []
+    }
+    if query == "DELETE FROM coord_user_shards" {
+        db.coord_user_shards = []
+        return []
+    }
+    if query == "SELECT shard_id FROM coord_user_shards WHERE user_id = ? ORDER BY shard_id ASC" {
+        let u = sql_param_text(params, 0)?
+        let out: Vec<str> = []
+        for i in 0..db.coord_user_shards.len() {
+            if db.coord_user_shards[i].0 == u { out.push(db.coord_user_shards[i].1.clone()) }
+        }
+        out.sort()
+        let rows: Vec<bsignalr_cloudflare.SqlRow> = []
+        for i in 0..out.len() { rows.push(bsignalr_cloudflare.SqlRow.new([.Text { value: out[i].clone() }])) }
+        return rows
+    }
+    fail .Storage { message: "MockSqlDb unrecognized SQL query: $query" }
+}
+
+/// Durable mock WebSocket entry inside `MockDoStateData`.
+pub struct MockSocketEntry {
+    pub socket_id: str
+    pub tags: Vec<str>
+    pub outbound: Vec<bsignalr_server.RawFrame>
+    pub closed: Option<(Option<u16>, Option<str>)>
+    pub attachment: Option<Vec<u8>>
+    pub auto_response_ts: Option<i64>
+    pub attachment_reads: u64
+    pub fail_writes: Option<str>
+}
+
+/// Durable state backing a simulated Cloudflare Durable Object across hibernations.
+pub struct MockDoStateData {
+    pub shard_id: str
+    pub sql: MockSqlDb
+    pub sockets: Vec<MockSocketEntry>
+    pub auto_response: Option<(str, str)>
+    pub alarm_ms: Option<i64>
+    pub now_ms: i64
+    pub edge_auto_response_count: u64
+    pub do_wake_count: u64
+}
+
+/// Creates a fresh `MockDoStateData`.
+pub fn MockDoStateData.new(shard_id: str, initial_now_ms: i64) -> MockDoStateData {
+    MockDoStateData {
+        shard_id: shard_id.clone()
+        sql: MockSqlDb.new()
+        sockets: []
+        auto_response: .None
+        alarm_ms: .None
+        now_ms: initial_now_ms
+        edge_auto_response_count: 0
+        do_wake_count: 0
+    }
+}
+
+priv fn find_socket_idx(st: MockDoStateData, socket_id: str) -> Option<u64> {
+    for i in 0..st.sockets.len() {
+        if st.sockets[i].socket_id == socket_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Accepts a WebSocket enforcing Cloudflare immutable tag hard limits.
+pub fn MockDoStateData.accept(
+    mut st: MockDoStateData,
+    socket_id: str,
+    tags: [str],
+) fails { bsignalr_cloudflare.CloudflareError } {
+    bsignalr_cloudflare.validate_ws_tags(tags)?
+    if find_socket_idx(st, socket_id).is_some() {
+        fail .InvalidTag { message: "WebSocket already accepted; tags are immutable" }
+    }
+    st.sockets.push(MockSocketEntry {
+        socket_id: socket_id.clone()
+        tags: bsignalr_protocol.clone_str_vec(tags)
+        outbound: []
+        closed: .None
+        attachment: .None
+        auto_response_ts: .None
+        attachment_reads: 0
+        fail_writes: .None
+    })
+}
+
+/// Attempts to mutate tags on an already accepted WebSocket (always fails with `InvalidTag`).
+pub fn MockDoStateData.try_mutate_tags(
+    st: MockDoStateData,
+    socket_id: str,
+    new_tags: [str],
+) fails { bsignalr_cloudflare.CloudflareError } {
+    let _ = new_tags
+    if find_socket_idx(st, socket_id).is_some() {
+        fail .InvalidTag { message: "Cloudflare WebSocket tags are immutable after acceptance" }
+    }
+    fail .InvalidTag { message: "WebSocket has not been accepted yet" }
+}
+
+/// Removes a socket from the active registry (simulating runtime eviction after close).
+pub fn MockDoStateData.remove_socket(mut st: MockDoStateData, socket_id: str) {
+    let kept: Vec<MockSocketEntry> = []
+    for i in 0..st.sockets.len() {
+        if st.sockets[i].socket_id != socket_id {
+            let e = st.sockets[i]
+            let outs: Vec<bsignalr_server.RawFrame> = []
+            for j in 0..e.outbound.len() { outs.push(e.outbound[j].duplicate()) }
+            let att: Option<Vec<u8>> = match e.attachment {
+                .Some(b) => .Some(bsignalr_protocol.slice_to_vec(b.view_of()))
+                .None => .None
+            }
+            kept.push(MockSocketEntry {
+                socket_id: e.socket_id.clone()
+                tags: bsignalr_protocol.clone_str_vec(e.tags.view_of())
+                outbound: outs
+                closed: e.closed.clone()
+                attachment: att
+                auto_response_ts: e.auto_response_ts
+                attachment_reads: e.attachment_reads
+                fail_writes: e.fail_writes.clone()
+            })
+        }
+    }
+    st.sockets = kept
+}
+
+/// Pops the oldest outbound frame queued for `socket_id`.
+pub fn MockDoStateData.pop_outbound(
+    mut st: MockDoStateData,
+    socket_id: str,
+) -> Option<bsignalr_server.RawFrame> {
+    let .Some(idx) = find_socket_idx(st, socket_id) else { return .None }
+    if st.sockets[idx].outbound.is_empty() { return .None }
+    let first = st.sockets[idx].outbound[0].duplicate()
+    let rest: Vec<bsignalr_server.RawFrame> = []
+    for i in 1..st.sockets[idx].outbound.len() {
+        rest.push(st.sockets[idx].outbound[i].duplicate())
+    }
+    st.sockets[idx].outbound = rest
+    .Some(first)
+}
+
+/// Drains all outbound frames queued for `socket_id`.
+pub fn MockDoStateData.drain_outbound(
+    mut st: MockDoStateData,
+    socket_id: str,
+) -> Vec<bsignalr_server.RawFrame> {
+    let .Some(idx) = find_socket_idx(st, socket_id) else { return [] }
+    std.mem.take(mut st.sockets[idx].outbound)
+}
+
+/// Configures simulated write failures for `socket_id`.
+pub fn MockDoStateData.fail_writes_for(mut st: MockDoStateData, socket_id: str, msg: str) {
+    if find_socket_idx(st, socket_id) is .Some(idx) {
+        st.sockets[idx].fail_writes = .Some(msg.clone())
+    }
+}
+
+/// Returns the `attachment` length for `socket_id`.
+pub fn MockDoStateData.attachment_len(st: MockDoStateData, socket_id: str) -> Option<u64> {
+    let .Some(idx) = find_socket_idx(st, socket_id) else { return .None }
+    match st.sockets[idx].attachment {
+        .Some(b) => .Some(b.len())
+        .None => .None
+    }
+}
+
+/// Returns the `attachment_reads` counter for `socket_id`.
+pub fn MockDoStateData.attachment_read_count(st: MockDoStateData, socket_id: str) -> u64 {
+    match find_socket_idx(st, socket_id) {
+        .Some(idx) => st.sockets[idx].attachment_reads
+        .None => 0
+    }
+}
+
+/// Resets `attachment_reads` for `socket_id`.
+pub fn MockDoStateData.reset_attachment_read_count(mut st: MockDoStateData, socket_id: str) {
+    if find_socket_idx(st, socket_id) is .Some(idx) {
+        st.sockets[idx].attachment_reads = 0
+    }
+}
+
+/// Returns `auto_response_ts` for `socket_id`.
+pub fn MockDoStateData.auto_response_timestamp_ms(st: MockDoStateData, socket_id: str) -> Option<i64> {
+    match find_socket_idx(st, socket_id) {
+        .Some(idx) => st.sockets[idx].auto_response_ts
+        .None => .None
+    }
+}
+
+/// Returns the closed state `(code, reason)` for `socket_id`.
+pub fn MockDoStateData.closed_state(
+    st: MockDoStateData,
+    socket_id: str,
+) -> Option<(Option<u16>, Option<str>)> {
+    match find_socket_idx(st, socket_id) {
+        .Some(idx) => st.sockets[idx].closed.clone()
+        .None => .None
+    }
+}
+
+/// Returns `true` if `socket_id` matched the configured edge text auto-response pair and was
+/// replied to directly at the edge (**0 DO wake**, **0 attachment reads**, **0 SQL queries**).
+pub fn MockDoStateData.try_edge_auto_response(
+    mut st: MockDoStateData,
+    socket_id: str,
+    frame: bsignalr_server.RawFrame,
+) -> bool {
+    if frame is .Text { text } {
+        if st.auto_response is .Some(pair) {
+            if text == pair.0 {
+                if find_socket_idx(st, socket_id) is .Some(idx) {
+                    st.sockets[idx].outbound.push(.Text { text: pair.1.clone() })
+                    st.sockets[idx].auto_response_ts = .Some(st.now_ms)
+                    st.edge_auto_response_count += 1
+                    return true
+                }
+            }
+        }
+    }
+    st.do_wake_count += 1
+    false
+}
+
+/// `bsignalr_cloudflare.DoSqlStorage` layer backed by `Shared<Mutex<MockDoStateData>>`.
+pub layer MockDoSqlLayer(
+    s: view std.sync.Shared<std.sync.Mutex<MockDoStateData>>,
+): bsignalr_cloudflare.DoSqlStorage {
+    fn exec(
+        query: str,
+        params: [bsignalr_cloudflare.SqlValue],
+    ) -> Vec<bsignalr_cloudflare.SqlRow> fails { bsignalr_cloudflare.CloudflareError } {
+        s.with_mutex { mut st =>
+            st.sql.exec(query, params)?
+        }
+    }
+}
+
+/// `bsignalr_cloudflare.DoState` layer backed by `Shared<Mutex<MockDoStateData>>`.
+pub layer MockDoStateLayer(
+    s: view std.sync.Shared<std.sync.Mutex<MockDoStateData>>,
+): bsignalr_cloudflare.DoState {
+    fn shard_id() -> str {
+        s.with_mutex { mut st => st.shard_id.clone() }
+    }
+    fn accept_websocket_with_tags(
+        socket_id: str,
+        tags: [str],
+    ) fails { bsignalr_cloudflare.CloudflareError } {
+        s.with_mutex { mut st => st.accept(socket_id, tags)? }
+    }
+    fn list_websocket_ids() -> Vec<str> {
+        s.with_mutex { mut st =>
+            let out: Vec<str> = []
+            for i in 0..st.sockets.len() {
+                if st.sockets[i].closed.is_none() {
+                    out.push(st.sockets[i].socket_id.clone())
+                }
+            }
+            out
+        }
+    }
+    fn list_websocket_ids_with_tag(tag: str) -> Vec<str> {
+        s.with_mutex { mut st =>
+            let out: Vec<str> = []
+            for i in 0..st.sockets.len() {
+                if st.sockets[i].closed.is_none()
+                    && bsignalr_server.str_vec_contains(st.sockets[i].tags.view_of(), tag.clone()) {
+                    out.push(st.sockets[i].socket_id.clone())
+                }
+            }
+            out
+        }
+    }
+    fn get_tags(socket_id: str) -> Vec<str> {
+        s.with_mutex { mut st =>
+            match find_socket_idx(st, socket_id) {
+                .Some(idx) => bsignalr_protocol.clone_str_vec(st.sockets[idx].tags.view_of())
+                .None => []
+            }
+        }
+    }
+    fn is_socket_closed(socket_id: str) -> bool {
+        s.with_mutex { mut st =>
+            match find_socket_idx(st, socket_id) {
+                .Some(idx) => st.sockets[idx].closed.is_some()
+                .None => true
+            }
+        }
+    }
+    fn socket_send_text(socket_id: str, text: str) fails { bsignalr_cloudflare.CloudflareError } {
+        s.with_mutex { mut st =>
+            let .Some(idx) = find_socket_idx(st, socket_id) else {
+                fail .WebSocket { message: "socket not found" }
+            }
+            if st.sockets[idx].fail_writes is .Some(err) {
+                fail .WebSocket { message: err.clone() }
+            }
+            st.sockets[idx].outbound.push(.Text { text: text.clone() })
+        }
+    }
+    fn socket_send_bytes(socket_id: str, bytes: [u8]) fails { bsignalr_cloudflare.CloudflareError } {
+        s.with_mutex { mut st =>
+            let .Some(idx) = find_socket_idx(st, socket_id) else {
+                fail .WebSocket { message: "socket not found" }
+            }
+            if st.sockets[idx].fail_writes is .Some(err) {
+                fail .WebSocket { message: err.clone() }
+            }
+            st.sockets[idx].outbound.push(.Binary { bytes: bsignalr_protocol.slice_to_vec(bytes) })
+        }
+    }
+    fn socket_close(
+        socket_id: str,
+        code: Option<u16>,
+        reason: Option<str>,
+    ) fails { bsignalr_cloudflare.CloudflareError } {
+        s.with_mutex { mut st =>
+            if find_socket_idx(st, socket_id) is .Some(idx) {
+                if st.sockets[idx].closed.is_none() {
+                    st.sockets[idx].closed = .Some((code, reason.clone()))
+                }
+            }
+        }
+    }
+    fn socket_serialize_attachment(
+        socket_id: str,
+        bytes: [u8],
+    ) fails { bsignalr_cloudflare.CloudflareError } {
+        bsignalr_cloudflare.validate_attachment_size(bytes)?
+        s.with_mutex { mut st =>
+            let .Some(idx) = find_socket_idx(st, socket_id) else {
+                fail .WebSocket { message: "socket not found" }
+            }
+            st.sockets[idx].attachment = .Some(bsignalr_protocol.slice_to_vec(bytes))
+        }
+    }
+    fn socket_deserialize_attachment(
+        socket_id: str,
+    ) -> Option<Vec<u8>> fails { bsignalr_cloudflare.CloudflareError } {
+        s.with_mutex { mut st =>
+            let .Some(idx) = find_socket_idx(st, socket_id) else { return .None }
+            st.sockets[idx].attachment_reads += 1
+            match st.sockets[idx].attachment {
+                .Some(b) => .Some(bsignalr_protocol.slice_to_vec(b.view_of()))
+                .None => .None
+            }
+        }
+    }
+    fn socket_auto_response_timestamp_ms(socket_id: str) -> Option<i64> {
+        s.with_mutex { mut st => st.auto_response_timestamp_ms(socket_id) }
+    }
+    fn set_websocket_auto_response(
+        request: str,
+        response: str,
+    ) fails { bsignalr_cloudflare.CloudflareError } {
+        bsignalr_cloudflare.validate_auto_response(request, response)?
+        s.with_mutex { mut st =>
+            st.auto_response = .Some((request.clone(), response.clone()))
+        }
+    }
+    fn get_websocket_auto_response() -> Option<(str, str)> {
+        s.with_mutex { mut st =>
+            match st.auto_response {
+                .Some(p) => .Some((p.0.clone(), p.1.clone()))
+                .None => .None
+            }
+        }
+    }
+    fn set_alarm(fire_at_ms: i64) fails { bsignalr_cloudflare.CloudflareError } {
+        s.with_mutex { mut st => st.alarm_ms = .Some(fire_at_ms) }
+    }
+    fn get_alarm() -> Option<i64> fails { bsignalr_cloudflare.CloudflareError } {
+        s.with_mutex { mut st => st.alarm_ms }
+    }
+    fn delete_alarm() fails { bsignalr_cloudflare.CloudflareError } {
+        s.with_mutex { mut st => st.alarm_ms = .None }
+    }
+    fn now_epoch_ms() -> i64 {
+        s.with_mutex { mut st => st.now_ms }
+    }
+}
+
+/// Multi-shard cluster state storing `SignalRCoordinatorDO` plus every shard's durable SQLite
+/// database, hibernated WebSocket registry, attachments, and ephemeral manager cache.
+pub struct MockClusterData {
+    pub coordinator: MockDoStateData
+    pub shard_states: Vec<MockDoStateData>
+    pub shard_managers: Vec<bsignalr_cloudflare.MultiShardCloudflareLifetimeManager>
+    pub next_shard_id: u64
+    pub published_messages: u64
+    pub hibernation_count: u64
+    pub sip_key: std.crypto.SipKey
+}
+
+/// Creates a new `MockClusterData` with an initialized coordinator schema.
+pub fn MockClusterData.new(initial_now_ms: i64) -> MockClusterData fails { bsignalr_cloudflare.CloudflareError } {
+    let sip_key = bsignalr_server.default_sip_key()
+    let coord = MockDoStateData.new("coordinator", initial_now_ms)
+    let _ = coord.sql.exec(bsignalr_cloudflare.SQL_CREATE_SHARDS, [])?
+    let _ = coord.sql.exec(
+        "CREATE TABLE IF NOT EXISTS coord_connections (connection_id TEXT PRIMARY KEY, shard_id TEXT NOT NULL, user_id TEXT) WITHOUT ROWID",
+        [],
+    )?
+    let _ = coord.sql.exec(
+        "CREATE INDEX IF NOT EXISTS idx_coord_connections_shard ON coord_connections (shard_id)",
+        [],
+    )?
+    let _ = coord.sql.exec(
+        "CREATE TABLE IF NOT EXISTS coord_group_shards (group_name TEXT NOT NULL, shard_id TEXT NOT NULL, PRIMARY KEY (group_name, shard_id)) WITHOUT ROWID",
+        [],
+    )?
+    let _ = coord.sql.exec(
+        "CREATE TABLE IF NOT EXISTS coord_user_shards (user_id TEXT NOT NULL, shard_id TEXT NOT NULL, PRIMARY KEY (user_id, shard_id)) WITHOUT ROWID",
+        [],
+    )?
+    MockClusterData {
+        coordinator: coord
+        shard_states: []
+        shard_managers: []
+        next_shard_id: 0
+        published_messages: 0
+        hibernation_count: 0
+        sip_key
+    }
+}
+
+/// Finds a shard index inside `MockClusterData` by `shard_id`.
+pub fn MockClusterData.find_shard(c: MockClusterData, shard_id: str) -> Option<u64> {
+    for i in 0..c.shard_states.len() {
+        if c.shard_states[i].shard_id == shard_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Creates a new Durable Object shard with its own isolated SQLite DB and WebSocket registry.
+pub fn MockClusterData.create_shard(
+    mut c: MockClusterData,
+) -> u64 fails { bsignalr_cloudflare.CloudflareError } {
+    c.next_shard_id += 1
+    let idx = c.shard_states.len()
+    let sid = "do-shard-${c.next_shard_id}"
+    let st = MockDoStateData.new(sid, 1700000000000)
+    let _ = st.sql.exec(bsignalr_cloudflare.SQL_CREATE_GROUPS, [])?
+    let _ = st.sql.exec(bsignalr_cloudflare.SQL_CREATE_GROUPS_IDX, [])?
+    let _ = st.sql.exec(bsignalr_cloudflare.SQL_CREATE_CONNECTION_ITEMS, [])?
+    let _ = st.sql.exec(bsignalr_cloudflare.SQL_CREATE_TIMERS, [])?
+    let _ = st.sql.exec(bsignalr_cloudflare.SQL_CREATE_TIMERS_IDX, [])?
+    let _ = st.sql.exec(bsignalr_cloudflare.SQL_CREATE_UPLOAD_STREAMS, [])?
+    let _ = st.sql.exec(bsignalr_cloudflare.SQL_CREATE_PENDING_RESULTS, [])?
+    let _ = st.sql.exec(bsignalr_cloudflare.SQL_CREATE_PENDING_RESULTS_IDX, [])?
+    let _ = st.sql.exec(bsignalr_cloudflare.SQL_CREATE_SHARDS, [])?
+    c.shard_states.push(st)
+    let local = bsignalr_cloudflare.DoLocalLifetimeManager.with_sip_key(
+        bsignalr_cloudflare.SqliteHubStore.handle(),
+        c.sip_key,
+    )
+    c.shard_managers.push(bsignalr_cloudflare.MultiShardCloudflareLifetimeManager.with_sip_key(move local, c.sip_key))
+    idx
+}
+
+/// Simulates simultaneous hibernation across `SignalRCoordinatorDO` AND every shard DO:
+/// drops and reconstructs every shard's lifetime manager strictly from surviving SQLite +
+/// hibernated WebSockets + attachments!
+pub fn MockClusterData.simulate_hibernation_all(mut c: MockClusterData) {
+    c.hibernation_count += 1
+    let fresh: Vec<bsignalr_cloudflare.MultiShardCloudflareLifetimeManager> = []
+    for i in 0..c.shard_states.len() {
+        let _ = i
+        let local = bsignalr_cloudflare.DoLocalLifetimeManager.with_sip_key(
+            bsignalr_cloudflare.SqliteHubStore.handle(),
+            c.sip_key,
+        )
+        fresh.push(bsignalr_cloudflare.MultiShardCloudflareLifetimeManager.with_sip_key(move local, c.sip_key))
+    }
+    c.shard_managers = move fresh
+}
+
+/// Pops the oldest outbound frame queued for `conn_id` across any shard.
+pub fn MockClusterData.try_read_any(
+    mut c: MockClusterData,
+    conn_id: str,
+) -> Option<bsignalr_server.RawFrame> {
+    for i in 0..c.shard_states.len() {
+        if c.shard_states[i].pop_outbound(conn_id) is .Some(frame) {
+            return .Some(frame)
+        }
+    }
+    .None
+}
+
+/// `DoSqlStorage` layer bound to shard `idx` inside `MockClusterData`.
+pub layer ClusterShardSqlLayer(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+    idx: u64,
+): bsignalr_cloudflare.DoSqlStorage {
+    fn exec(
+        query: str,
+        params: [bsignalr_cloudflare.SqlValue],
+    ) -> Vec<bsignalr_cloudflare.SqlRow> fails { bsignalr_cloudflare.CloudflareError } {
+        cluster.with_mutex { mut c => c.shard_states[idx].sql.exec(query, params)? }
+    }
+}
+
+/// `DoState` layer bound to shard `idx` inside `MockClusterData`.
+pub layer ClusterShardStateLayer(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+    idx: u64,
+): bsignalr_cloudflare.DoState {
+    fn shard_id() -> str {
+        cluster.with_mutex { mut c => c.shard_states[idx].shard_id.clone() }
+    }
+    fn accept_websocket_with_tags(socket_id: str, tags: [str]) fails { bsignalr_cloudflare.CloudflareError } {
+        cluster.with_mutex { mut c => c.shard_states[idx].accept(socket_id, tags)? }
+    }
+    fn list_websocket_ids() -> Vec<str> {
+        cluster.with_mutex { mut c =>
+            let out: Vec<str> = []
+            for i in 0..c.shard_states[idx].sockets.len() {
+                if c.shard_states[idx].sockets[i].closed.is_none() {
+                    out.push(c.shard_states[idx].sockets[i].socket_id.clone())
+                }
+            }
+            out
+        }
+    }
+    fn list_websocket_ids_with_tag(tag: str) -> Vec<str> {
+        cluster.with_mutex { mut c =>
+            let out: Vec<str> = []
+            for i in 0..c.shard_states[idx].sockets.len() {
+                if c.shard_states[idx].sockets[i].closed.is_none()
+                    && bsignalr_server.str_vec_contains(c.shard_states[idx].sockets[i].tags.view_of(), tag.clone()) {
+                    out.push(c.shard_states[idx].sockets[i].socket_id.clone())
+                }
+            }
+            out
+        }
+    }
+    fn get_tags(socket_id: str) -> Vec<str> {
+        cluster.with_mutex { mut c =>
+            match find_socket_idx(c.shard_states[idx], socket_id) {
+                .Some(si) => bsignalr_protocol.clone_str_vec(c.shard_states[idx].sockets[si].tags.view_of())
+                .None => []
+            }
+        }
+    }
+    fn is_socket_closed(socket_id: str) -> bool {
+        cluster.with_mutex { mut c =>
+            match find_socket_idx(c.shard_states[idx], socket_id) {
+                .Some(si) => c.shard_states[idx].sockets[si].closed.is_some()
+                .None => true
+            }
+        }
+    }
+    fn socket_send_text(socket_id: str, text: str) fails { bsignalr_cloudflare.CloudflareError } {
+        cluster.with_mutex { mut c =>
+            let .Some(si) = find_socket_idx(c.shard_states[idx], socket_id) else {
+                fail .WebSocket { message: "socket not found" }
+            }
+            if c.shard_states[idx].sockets[si].fail_writes is .Some(err) {
+                fail .WebSocket { message: err.clone() }
+            }
+            c.shard_states[idx].sockets[si].outbound.push(.Text { text: text.clone() })
+        }
+    }
+    fn socket_send_bytes(socket_id: str, bytes: [u8]) fails { bsignalr_cloudflare.CloudflareError } {
+        cluster.with_mutex { mut c =>
+            let .Some(si) = find_socket_idx(c.shard_states[idx], socket_id) else {
+                fail .WebSocket { message: "socket not found" }
+            }
+            if c.shard_states[idx].sockets[si].fail_writes is .Some(err) {
+                fail .WebSocket { message: err.clone() }
+            }
+            c.shard_states[idx].sockets[si].outbound.push(.Binary { bytes: bsignalr_protocol.slice_to_vec(bytes) })
+        }
+    }
+    fn socket_close(socket_id: str, code: Option<u16>, reason: Option<str>) fails { bsignalr_cloudflare.CloudflareError } {
+        cluster.with_mutex { mut c =>
+            if find_socket_idx(c.shard_states[idx], socket_id) is .Some(si) {
+                if c.shard_states[idx].sockets[si].closed.is_none() {
+                    c.shard_states[idx].sockets[si].closed = .Some((code, reason.clone()))
+                }
+            }
+        }
+    }
+    fn socket_serialize_attachment(socket_id: str, bytes: [u8]) fails { bsignalr_cloudflare.CloudflareError } {
+        bsignalr_cloudflare.validate_attachment_size(bytes)?
+        cluster.with_mutex { mut c =>
+            let .Some(si) = find_socket_idx(c.shard_states[idx], socket_id) else {
+                fail .WebSocket { message: "socket not found" }
+            }
+            c.shard_states[idx].sockets[si].attachment = .Some(bsignalr_protocol.slice_to_vec(bytes))
+        }
+    }
+    fn socket_deserialize_attachment(socket_id: str) -> Option<Vec<u8>> fails { bsignalr_cloudflare.CloudflareError } {
+        cluster.with_mutex { mut c =>
+            let .Some(si) = find_socket_idx(c.shard_states[idx], socket_id) else { return .None }
+            c.shard_states[idx].sockets[si].attachment_reads += 1
+            match c.shard_states[idx].sockets[si].attachment {
+                .Some(b) => .Some(bsignalr_protocol.slice_to_vec(b.view_of()))
+                .None => .None
+            }
+        }
+    }
+    fn socket_auto_response_timestamp_ms(socket_id: str) -> Option<i64> {
+        cluster.with_mutex { mut c => c.shard_states[idx].auto_response_timestamp_ms(socket_id) }
+    }
+    fn set_websocket_auto_response(request: str, response: str) fails { bsignalr_cloudflare.CloudflareError } {
+        bsignalr_cloudflare.validate_auto_response(request, response)?
+        cluster.with_mutex { mut c => c.shard_states[idx].auto_response = .Some((request.clone(), response.clone())) }
+    }
+    fn get_websocket_auto_response() -> Option<(str, str)> {
+        cluster.with_mutex { mut c =>
+            match c.shard_states[idx].auto_response {
+                .Some(p) => .Some((p.0.clone(), p.1.clone()))
+                .None => .None
+            }
+        }
+    }
+    fn set_alarm(fire_at_ms: i64) fails { bsignalr_cloudflare.CloudflareError } {
+        cluster.with_mutex { mut c => c.shard_states[idx].alarm_ms = .Some(fire_at_ms) }
+    }
+    fn get_alarm() -> Option<i64> fails { bsignalr_cloudflare.CloudflareError } {
+        cluster.with_mutex { mut c => c.shard_states[idx].alarm_ms }
+    }
+    fn delete_alarm() fails { bsignalr_cloudflare.CloudflareError } {
+        cluster.with_mutex { mut c => c.shard_states[idx].alarm_ms = .None }
+    }
+    fn now_epoch_ms() -> i64 {
+        cluster.with_mutex { mut c => c.shard_states[idx].now_ms }
+    }
+}
+
+/// `DoSqlStorage` layer bound to the coordinator inside `MockClusterData`.
+pub layer ClusterCoordSqlLayer(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+): bsignalr_cloudflare.DoSqlStorage {
+    fn exec(
+        query: str,
+        params: [bsignalr_cloudflare.SqlValue],
+    ) -> Vec<bsignalr_cloudflare.SqlRow> fails { bsignalr_cloudflare.CloudflareError } {
+        cluster.with_mutex { mut c => c.coordinator.sql.exec(query, params)? }
+    }
+}
+
+/// Routes a `HubControlCommand` through JSON round-trip to shard `shard_id` (mirroring real
+/// `WorkerShardClient::post_json`).
+pub fn cluster_dispatch_to_shard(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+    shard_id: str,
+    command: bsignalr_cloudflare.HubControlCommand,
+) -> bsignalr_cloudflare.HubControlResponse fails { bsignalr_cloudflare.CloudflareError } {
+    let wire = command.to_json()
+    let decoded = bsignalr_cloudflare.HubControlCommand.from_json(wire)?
+    let target_idx_opt: Option<u64> = cluster.with_mutex { mut c =>
+        c.published_messages += 1
+        c.find_shard(shard_id)
+    }
+    let .Some(target_idx) = target_idx_opt else {
+        return .ConnectionNotFound
+    }
+    let placeholder_local = bsignalr_cloudflare.DoLocalLifetimeManager.new(bsignalr_cloudflare.SqliteHubStore.handle())
+    let mgr = cluster.with_mutex { mut c =>
+        std.mem.replace(
+            mut c.shard_managers[target_idx],
+            bsignalr_cloudflare.MultiShardCloudflareLifetimeManager.new(move placeholder_local),
+        )
+    }
+    let resp_res: Result<bsignalr_cloudflare.HubControlResponse, bsignalr_cloudflare.CloudflareError> = provide {
+        ClusterShardStateLayer(cluster, target_idx),
+        ClusterShardSqlLayer(cluster, target_idx),
+        ClusterShardClientLayer(cluster),
+    } {
+        try {
+            Result.Ok(mgr.handle_internal_dispatch(decoded)?)
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    cluster.with_mutex { mut c =>
+        c.shard_managers[target_idx] = move mgr
+    }
+    let resp = match resp_res {
+        .Ok(r) => r
+        .Err(err) => fail err
+    }
+    let resp_wire = resp.to_json()
+    bsignalr_cloudflare.HubControlResponse.from_json(resp_wire)?
+}
+
+/// Routes a `CoordinatorCommand` through JSON round-trip to `SignalRCoordinatorCore`.
+pub fn cluster_dispatch_to_coordinator(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+    command: bsignalr_cloudflare.CoordinatorCommand,
+) -> bsignalr_cloudflare.CoordinatorResponse fails { bsignalr_cloudflare.CloudflareError } {
+    let wire = command.to_json()
+    let decoded = bsignalr_cloudflare.CoordinatorCommand.from_json(wire)?
+    let sip_key = cluster.with_mutex { mut c =>
+        c.published_messages += 1
+        c.sip_key
+    }
+    let coord = bsignalr_cloudflare.SignalRCoordinatorCore.handle(sip_key)
+    let resp = provide {
+        ClusterCoordSqlLayer(cluster),
+        ClusterShardClientLayer(cluster),
+    } {
+        coord.handle_command(decoded)?
+    }
+    let resp_wire = resp.to_json()
+    bsignalr_cloudflare.CoordinatorResponse.from_json(resp_wire)?
+}
+
+/// `DoShardClient` layer routing inter-DO `/__dispatch` and `/__coordinator` through JSON!
+pub layer ClusterShardClientLayer(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+): bsignalr_cloudflare.DoShardClient {
+    fn dispatch_to_shard(
+        shard_id: str,
+        command: bsignalr_cloudflare.HubControlCommand,
+    ) -> bsignalr_cloudflare.HubControlResponse fails { bsignalr_cloudflare.CloudflareError } {
+        cluster_dispatch_to_shard(cluster, shard_id, command)?
+    }
+    fn dispatch_to_coordinator(
+        command: bsignalr_cloudflare.CoordinatorCommand,
+    ) -> bsignalr_cloudflare.CoordinatorResponse fails { bsignalr_cloudflare.CloudflareError } {
+        cluster_dispatch_to_coordinator(cluster, command)?
+    }
+}
+
+/// Helper running a `with_shard` operation on shard `idx` with `DoState`, `DoSqlStorage`, and
+/// `DoShardClient` wired cleanly and restoring the shard manager afterwards.
+pub fn cluster_connect(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+    idx: u64,
+    conn: bsignalr_server.HubConnectionContext,
+) fails { bsignalr_cloudflare.CloudflareError } {
+    let pl = bsignalr_cloudflare.DoLocalLifetimeManager.new(bsignalr_cloudflare.SqliteHubStore.handle())
+    let mgr = cluster.with_mutex { mut c =>
+        std.mem.replace(mut c.shard_managers[idx], bsignalr_cloudflare.MultiShardCloudflareLifetimeManager.new(move pl))
+    }
+    let res: Result<(), bsignalr_cloudflare.CloudflareError> = provide {
+        ClusterShardStateLayer(cluster, idx),
+        ClusterShardSqlLayer(cluster, idx),
+        ClusterShardClientLayer(cluster),
+    } {
+        try {
+            mgr.on_connected(conn)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    cluster.with_mutex { mut c => c.shard_managers[idx] = move mgr }
+    if res is .Err(e) { fail e }
+}
+
+pub fn cluster_disconnect(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+    idx: u64,
+    conn_id: str,
+    user_id: Option<str>,
+) fails { bsignalr_cloudflare.CloudflareError } {
+    let pl = bsignalr_cloudflare.DoLocalLifetimeManager.new(bsignalr_cloudflare.SqliteHubStore.handle())
+    let mgr = cluster.with_mutex { mut c =>
+        std.mem.replace(mut c.shard_managers[idx], bsignalr_cloudflare.MultiShardCloudflareLifetimeManager.new(move pl))
+    }
+    let res: Result<(), bsignalr_cloudflare.CloudflareError> = provide {
+        ClusterShardStateLayer(cluster, idx),
+        ClusterShardSqlLayer(cluster, idx),
+        ClusterShardClientLayer(cluster),
+    } {
+        try {
+            mgr.on_disconnected(conn_id, user_id)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    cluster.with_mutex { mut c => c.shard_managers[idx] = move mgr }
+    if res is .Err(e) { fail e }
+}
+
+pub fn cluster_send_all(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+    idx: u64,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) fails { bsignalr_cloudflare.CloudflareError } {
+    let pl = bsignalr_cloudflare.DoLocalLifetimeManager.new(bsignalr_cloudflare.SqliteHubStore.handle())
+    let mgr = cluster.with_mutex { mut c =>
+        std.mem.replace(mut c.shard_managers[idx], bsignalr_cloudflare.MultiShardCloudflareLifetimeManager.new(move pl))
+    }
+    let res: Result<(), bsignalr_cloudflare.CloudflareError> = provide {
+        ClusterShardStateLayer(cluster, idx),
+        ClusterShardSqlLayer(cluster, idx),
+        ClusterShardClientLayer(cluster),
+    } {
+        try {
+            mgr.send_all(method, args)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    cluster.with_mutex { mut c => c.shard_managers[idx] = move mgr }
+    if res is .Err(e) { fail e }
+}
+
+pub fn cluster_send_connection(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+    idx: u64,
+    conn_id: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) fails { bsignalr_cloudflare.CloudflareError } {
+    let pl = bsignalr_cloudflare.DoLocalLifetimeManager.new(bsignalr_cloudflare.SqliteHubStore.handle())
+    let mgr = cluster.with_mutex { mut c =>
+        std.mem.replace(mut c.shard_managers[idx], bsignalr_cloudflare.MultiShardCloudflareLifetimeManager.new(move pl))
+    }
+    let res: Result<(), bsignalr_cloudflare.CloudflareError> = provide {
+        ClusterShardStateLayer(cluster, idx),
+        ClusterShardSqlLayer(cluster, idx),
+        ClusterShardClientLayer(cluster),
+    } {
+        try {
+            mgr.send_connection(conn_id, method, args)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    cluster.with_mutex { mut c => c.shard_managers[idx] = move mgr }
+    if res is .Err(e) { fail e }
+}
+
+pub fn cluster_send_group(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+    idx: u64,
+    group: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) fails { bsignalr_cloudflare.CloudflareError } {
+    let pl = bsignalr_cloudflare.DoLocalLifetimeManager.new(bsignalr_cloudflare.SqliteHubStore.handle())
+    let mgr = cluster.with_mutex { mut c =>
+        std.mem.replace(mut c.shard_managers[idx], bsignalr_cloudflare.MultiShardCloudflareLifetimeManager.new(move pl))
+    }
+    let res: Result<(), bsignalr_cloudflare.CloudflareError> = provide {
+        ClusterShardStateLayer(cluster, idx),
+        ClusterShardSqlLayer(cluster, idx),
+        ClusterShardClientLayer(cluster),
+    } {
+        try {
+            mgr.send_group(group, method, args)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    cluster.with_mutex { mut c => c.shard_managers[idx] = move mgr }
+    if res is .Err(e) { fail e }
+}
+
+pub fn cluster_send_user(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+    idx: u64,
+    user_id: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) fails { bsignalr_cloudflare.CloudflareError } {
+    let pl = bsignalr_cloudflare.DoLocalLifetimeManager.new(bsignalr_cloudflare.SqliteHubStore.handle())
+    let mgr = cluster.with_mutex { mut c =>
+        std.mem.replace(mut c.shard_managers[idx], bsignalr_cloudflare.MultiShardCloudflareLifetimeManager.new(move pl))
+    }
+    let res: Result<(), bsignalr_cloudflare.CloudflareError> = provide {
+        ClusterShardStateLayer(cluster, idx),
+        ClusterShardSqlLayer(cluster, idx),
+        ClusterShardClientLayer(cluster),
+    } {
+        try {
+            mgr.send_user(user_id, method, args)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    cluster.with_mutex { mut c => c.shard_managers[idx] = move mgr }
+    if res is .Err(e) { fail e }
+}
+
+pub fn cluster_add_to_group(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+    idx: u64,
+    conn_id: str,
+    group: str,
+) fails { bsignalr_cloudflare.CloudflareError } {
+    let pl = bsignalr_cloudflare.DoLocalLifetimeManager.new(bsignalr_cloudflare.SqliteHubStore.handle())
+    let mgr = cluster.with_mutex { mut c =>
+        std.mem.replace(mut c.shard_managers[idx], bsignalr_cloudflare.MultiShardCloudflareLifetimeManager.new(move pl))
+    }
+    let res: Result<(), bsignalr_cloudflare.CloudflareError> = provide {
+        ClusterShardStateLayer(cluster, idx),
+        ClusterShardSqlLayer(cluster, idx),
+        ClusterShardClientLayer(cluster),
+    } {
+        try {
+            mgr.add_to_group(conn_id, group)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    cluster.with_mutex { mut c => c.shard_managers[idx] = move mgr }
+    if res is .Err(e) { fail e }
+}
+
+pub fn cluster_remove_from_group(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+    idx: u64,
+    conn_id: str,
+    group: str,
+) fails { bsignalr_cloudflare.CloudflareError } {
+    let pl = bsignalr_cloudflare.DoLocalLifetimeManager.new(bsignalr_cloudflare.SqliteHubStore.handle())
+    let mgr = cluster.with_mutex { mut c =>
+        std.mem.replace(mut c.shard_managers[idx], bsignalr_cloudflare.MultiShardCloudflareLifetimeManager.new(move pl))
+    }
+    let res: Result<(), bsignalr_cloudflare.CloudflareError> = provide {
+        ClusterShardStateLayer(cluster, idx),
+        ClusterShardSqlLayer(cluster, idx),
+        ClusterShardClientLayer(cluster),
+    } {
+        try {
+            mgr.remove_from_group(conn_id, group)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    cluster.with_mutex { mut c => c.shard_managers[idx] = move mgr }
+    if res is .Err(e) { fail e }
+}
+
+pub fn cluster_start_invoke_connection(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+    idx: u64,
+    conn_id: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) -> str fails { bsignalr_cloudflare.CloudflareError } {
+    let pl = bsignalr_cloudflare.DoLocalLifetimeManager.new(bsignalr_cloudflare.SqliteHubStore.handle())
+    let mgr = cluster.with_mutex { mut c =>
+        std.mem.replace(mut c.shard_managers[idx], bsignalr_cloudflare.MultiShardCloudflareLifetimeManager.new(move pl))
+    }
+    let res: Result<str, bsignalr_cloudflare.CloudflareError> = provide {
+        ClusterShardStateLayer(cluster, idx),
+        ClusterShardSqlLayer(cluster, idx),
+        ClusterShardClientLayer(cluster),
+    } {
+        try {
+            Result.Ok(mgr.start_invoke_connection(conn_id, method, args, bsignalr_server.CancellationToken.none())?)
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    cluster.with_mutex { mut c => c.shard_managers[idx] = move mgr }
+    match res {
+        .Ok(id) => id
+        .Err(err) => fail err
+    }
+}
+
+pub fn cluster_set_connection_result(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+    idx: u64,
+    conn_id: str,
+    invocation_id: str,
+    outcome: bsignalr_protocol.CompletionOutcome,
+) fails { bsignalr_cloudflare.CloudflareError } {
+    let pl = bsignalr_cloudflare.DoLocalLifetimeManager.new(bsignalr_cloudflare.SqliteHubStore.handle())
+    let mgr = cluster.with_mutex { mut c =>
+        std.mem.replace(mut c.shard_managers[idx], bsignalr_cloudflare.MultiShardCloudflareLifetimeManager.new(move pl))
+    }
+    let res: Result<(), bsignalr_cloudflare.CloudflareError> = provide {
+        ClusterShardStateLayer(cluster, idx),
+        ClusterShardSqlLayer(cluster, idx),
+        ClusterShardClientLayer(cluster),
+    } {
+        try {
+            mgr.set_connection_result(conn_id, invocation_id, outcome)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    cluster.with_mutex { mut c => c.shard_managers[idx] = move mgr }
+    if res is .Err(e) { fail e }
+}
+
+pub fn cluster_take_invocation_result(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+    idx: u64,
+    invocation_id: str,
+) -> Option<Result<bsignalr_protocol.Payload, bsignalr_server.ServerError>> {
+    cluster.with_mutex { mut c =>
+        c.shard_managers[idx].take_invocation_result(invocation_id)
+    }
+}

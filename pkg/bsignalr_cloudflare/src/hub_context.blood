@@ -1,0 +1,730 @@
+namespace bsignalr_cloudflare
+
+// Internal DO dispatch commands (`/__dispatch`), cross-shard `WireCompletionOutcome`, JSON wire
+// codecs matching real `WorkerShardClient::post_json`, and external `CloudflareHubContext` for
+// pushing messages into single-shard or multi-shard Durable Objects.
+
+/// Wire-serializable form of `bsignalr_protocol.CompletionOutcome` preserving raw JSON or
+/// MessagePack payloads across Durable Object boundaries.
+@derive(Eq, Show)
+pub enum WireCompletionOutcome {
+    /// Client returned a raw JSON value.
+    JsonResult { raw_json: str }
+    /// Client returned raw MessagePack bytes (base64url-encoded on the JSON RPC wire).
+    MessagePackResult { raw_b64: str }
+    /// Client returned void (no result).
+    Void
+    /// Client returned an error string (`HubException`).
+    Error { message: str }
+}
+
+/// Converts a `bsignalr_protocol.CompletionOutcome` into a `WireCompletionOutcome`.
+pub fn WireCompletionOutcome.from_owned(
+    outcome: bsignalr_protocol.CompletionOutcome,
+) -> WireCompletionOutcome {
+    match outcome {
+        .Value { value } => match value {
+            .Json { raw } => .JsonResult { raw_json: raw.clone() }
+            .MessagePack { bytes } => .MessagePackResult {
+                raw_b64: std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+            }
+        }
+        .Void => .Void
+        .Error { message } => .Error { message: message.clone() }
+    }
+}
+
+/// Clones a `WireCompletionOutcome`.
+pub fn WireCompletionOutcome.duplicate(o: WireCompletionOutcome) -> WireCompletionOutcome {
+    match o {
+        .JsonResult { raw_json } => .JsonResult { raw_json: raw_json.clone() }
+        .MessagePackResult { raw_b64 } => .MessagePackResult { raw_b64: raw_b64.clone() }
+        .Void => .Void
+        .Error { message } => .Error { message: message.clone() }
+    }
+}
+
+/// Reconstructs a `bsignalr_protocol.CompletionOutcome` from this wire payload.
+pub fn WireCompletionOutcome.into_owned(
+    o: WireCompletionOutcome,
+) -> bsignalr_protocol.CompletionOutcome fails { CloudflareError } {
+    match o {
+        .JsonResult { raw_json } => .Value { value: .Json { raw: raw_json.clone() } }
+        .MessagePackResult { raw_b64 } => {
+            let b64_bytes = std.bytes.of_str(raw_b64)
+            let decoded = try {
+                std.enc.base64_decode_vec_with(b64_bytes.view_of(), .UrlNoPad, .Strict)?
+            } catch {
+                std.Malformed { .. } => fail .Serialization { message: "invalid base64url MessagePack result" }
+            }
+            .Value { value: .MessagePack { bytes: decoded } }
+        }
+        .Void => .Void
+        .Error { message } => .Error { message: message.clone() }
+    }
+}
+
+/// Internal control command sent to a `SignalRHubDO` over `https://signalr.internal/__dispatch`.
+/// The public Edge Worker router strictly blocks external access with `403 Forbidden`.
+@derive(Eq, Show)
+pub enum HubControlCommand {
+    SendAll { method: str, args: Vec<bsignalr_server.EncodedArg> }
+    SendAllExcept { method: str, args: Vec<bsignalr_server.EncodedArg>, excluded: Vec<str> }
+    SendConnection { conn_id: str, method: str, args: Vec<bsignalr_server.EncodedArg> }
+    SendConnections { conn_ids: Vec<str>, method: str, args: Vec<bsignalr_server.EncodedArg> }
+    SendGroup { group: str, method: str, args: Vec<bsignalr_server.EncodedArg> }
+    SendGroupExcept { group: str, method: str, args: Vec<bsignalr_server.EncodedArg>, excluded: Vec<str> }
+    SendGroups { groups: Vec<str>, method: str, args: Vec<bsignalr_server.EncodedArg> }
+    SendUser { user_id: str, method: str, args: Vec<bsignalr_server.EncodedArg> }
+    SendUsers { user_ids: Vec<str>, method: str, args: Vec<bsignalr_server.EncodedArg> }
+    AddToGroup { conn_id: str, group: str }
+    RemoveFromGroup { conn_id: str, group: str }
+    InvokeConnection {
+        conn_id: str
+        invocation_id: str
+        origin_shard: str
+        method: str
+        args: Vec<bsignalr_server.EncodedArg>
+    }
+    DeliverClientResult {
+        conn_id: str
+        invocation_id: str
+        outcome: WireCompletionOutcome
+    }
+    AbortClientResults { conn_id: str }
+}
+
+/// Response returned by a `SignalRHubDO`'s `/__dispatch` handler.
+@derive(Eq, Show)
+pub enum HubControlResponse {
+    /// Command executed cleanly.
+    Ok
+    /// Target connection was hosted on this shard and received the invocation.
+    Delivered
+    /// Target connection was not hosted on this shard.
+    ConnectionNotFound
+    /// Group transition result for remote `AddToGroup`/`RemoveFromGroup`.
+    GroupUpdated { became_non_empty: bool, became_empty: bool }
+    /// Command failed with an error message.
+    Error { message: str }
+}
+
+priv fn write_encoded_args_json(mut w: std.json.Writer, args: [bsignalr_server.EncodedArg]) {
+    w.begin_array()
+    for i in 0..args.len() {
+        w.begin_object()
+        match args[i] {
+            .Json { raw } => {
+                w.field_str("kind", "json")
+                w.field_str("raw", raw)
+            }
+            .Bytes { bytes } => {
+                w.field_str("kind", "bytes")
+                w.field_str("b64", std.enc.base64_str(bytes.view_of(), .UrlNoPad))
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn parse_encoded_args_json(c: std.json.Cursor) -> Vec<bsignalr_server.EncodedArg> fails { CloudflareError } {
+    let out: Vec<bsignalr_server.EncodedArg> = []
+    let cur = c
+    while true {
+        let eo = try { cur.next_elem()? } catch { e => fail .Serialization { message: e.format() } }
+        let .Some(elem) = eo else { break }
+        let kind: Option<str> = .None
+        let raw: str = ""
+        let b64: str = ""
+        let ec = elem
+        while true {
+            let fo = try { ec.next_field()? } catch { e => fail .Serialization { message: e.format() } }
+            let .Some(f) = fo else { break }
+            let key = try { std.json.key_str(f.key_raw)? } catch { e => fail .Serialization { message: e.format() } }
+            if key == "kind" {
+                kind = .Some(try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } })
+            } else if key == "raw" {
+                raw = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+            } else if key == "b64" {
+                b64 = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+            }
+        }
+        match kind {
+            .Some("bytes") => {
+                let bb = std.bytes.of_str(b64)
+                let decoded = try {
+                    std.enc.base64_decode_vec_with(bb.view_of(), .UrlNoPad, .Strict)?
+                } catch {
+                    std.Malformed { .. } => fail .Serialization { message: "invalid base64url bytes arg" }
+                }
+                out.push(.Bytes { bytes: decoded })
+            }
+            _ => out.push(.Json { raw })
+        }
+    }
+    out
+}
+
+priv fn write_str_vec_json(mut w: std.json.Writer, xs: [str]) {
+    w.begin_array()
+    for i in 0..xs.len() {
+        w.str(xs[i])
+    }
+    w.end_array()
+}
+
+priv fn parse_str_vec_json(c: std.json.Cursor) -> Vec<str> fails { CloudflareError } {
+    let out: Vec<str> = []
+    let cur = c
+    while true {
+        let eo = try { cur.next_elem()? } catch { e => fail .Serialization { message: e.format() } }
+        let .Some(elem) = eo else { break }
+        let s = try { elem.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        out.push(s)
+    }
+    out
+}
+
+priv fn write_outcome_json(mut w: std.json.Writer, outcome: WireCompletionOutcome) {
+    w.begin_object()
+    match outcome {
+        .JsonResult { raw_json } => {
+            w.field_str("kind", "json_result")
+            w.field_str("raw_json", raw_json)
+        }
+        .MessagePackResult { raw_b64 } => {
+            w.field_str("kind", "message_pack_result")
+            w.field_str("raw_b64", raw_b64)
+        }
+        .Void => w.field_str("kind", "void")
+        .Error { message } => {
+            w.field_str("kind", "error")
+            w.field_str("message", message)
+        }
+    }
+    w.end_object()
+}
+
+priv fn parse_outcome_json(c: std.json.Cursor) -> WireCompletionOutcome fails { CloudflareError } {
+    let kind: str = ""
+    let raw_json: str = "null"
+    let raw_b64: str = ""
+    let message: str = ""
+    let cur = c
+    while true {
+        let fo = try { cur.next_field()? } catch { e => fail .Serialization { message: e.format() } }
+        let .Some(f) = fo else { break }
+        let key = try { std.json.key_str(f.key_raw)? } catch { e => fail .Serialization { message: e.format() } }
+        if key == "kind" {
+            kind = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "raw_json" {
+            raw_json = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "raw_b64" {
+            raw_b64 = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "message" {
+            message = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        }
+    }
+    match kind {
+        "json_result" => .JsonResult { raw_json }
+        "message_pack_result" => .MessagePackResult { raw_b64 }
+        "void" => .Void
+        "error" => .Error { message }
+        other => fail .Serialization { message: "unknown WireCompletionOutcome kind '$other'" }
+    }
+}
+
+/// Writes a `HubControlCommand` JSON object into `w`.
+pub fn write_hub_control_command_json(mut w: std.json.Writer, command: HubControlCommand) {
+    w.begin_object()
+    match command {
+        .SendAll { method, args } => {
+            w.field_str("cmd", "send_all")
+            w.field_str("method", method)
+            w.key("args")
+            write_encoded_args_json(mut w, args.view_of())
+        }
+        .SendAllExcept { method, args, excluded } => {
+            w.field_str("cmd", "send_all_except")
+            w.field_str("method", method)
+            w.key("args")
+            write_encoded_args_json(mut w, args.view_of())
+            w.key("excluded")
+            write_str_vec_json(mut w, excluded.view_of())
+        }
+        .SendConnection { conn_id, method, args } => {
+            w.field_str("cmd", "send_connection")
+            w.field_str("conn_id", conn_id)
+            w.field_str("method", method)
+            w.key("args")
+            write_encoded_args_json(mut w, args.view_of())
+        }
+        .SendConnections { conn_ids, method, args } => {
+            w.field_str("cmd", "send_connections")
+            w.key("conn_ids")
+            write_str_vec_json(mut w, conn_ids.view_of())
+            w.field_str("method", method)
+            w.key("args")
+            write_encoded_args_json(mut w, args.view_of())
+        }
+        .SendGroup { group, method, args } => {
+            w.field_str("cmd", "send_group")
+            w.field_str("group", group)
+            w.field_str("method", method)
+            w.key("args")
+            write_encoded_args_json(mut w, args.view_of())
+        }
+        .SendGroupExcept { group, method, args, excluded } => {
+            w.field_str("cmd", "send_group_except")
+            w.field_str("group", group)
+            w.field_str("method", method)
+            w.key("args")
+            write_encoded_args_json(mut w, args.view_of())
+            w.key("excluded")
+            write_str_vec_json(mut w, excluded.view_of())
+        }
+        .SendGroups { groups, method, args } => {
+            w.field_str("cmd", "send_groups")
+            w.key("groups")
+            write_str_vec_json(mut w, groups.view_of())
+            w.field_str("method", method)
+            w.key("args")
+            write_encoded_args_json(mut w, args.view_of())
+        }
+        .SendUser { user_id, method, args } => {
+            w.field_str("cmd", "send_user")
+            w.field_str("user_id", user_id)
+            w.field_str("method", method)
+            w.key("args")
+            write_encoded_args_json(mut w, args.view_of())
+        }
+        .SendUsers { user_ids, method, args } => {
+            w.field_str("cmd", "send_users")
+            w.key("user_ids")
+            write_str_vec_json(mut w, user_ids.view_of())
+            w.field_str("method", method)
+            w.key("args")
+            write_encoded_args_json(mut w, args.view_of())
+        }
+        .AddToGroup { conn_id, group } => {
+            w.field_str("cmd", "add_to_group")
+            w.field_str("conn_id", conn_id)
+            w.field_str("group", group)
+        }
+        .RemoveFromGroup { conn_id, group } => {
+            w.field_str("cmd", "remove_from_group")
+            w.field_str("conn_id", conn_id)
+            w.field_str("group", group)
+        }
+        .InvokeConnection { conn_id, invocation_id, origin_shard, method, args } => {
+            w.field_str("cmd", "invoke_connection")
+            w.field_str("conn_id", conn_id)
+            w.field_str("invocation_id", invocation_id)
+            w.field_str("origin_shard", origin_shard)
+            w.field_str("method", method)
+            w.key("args")
+            write_encoded_args_json(mut w, args.view_of())
+        }
+        .DeliverClientResult { conn_id, invocation_id, outcome } => {
+            w.field_str("cmd", "deliver_client_result")
+            w.field_str("conn_id", conn_id)
+            w.field_str("invocation_id", invocation_id)
+            w.key("outcome")
+            write_outcome_json(mut w, outcome)
+        }
+        .AbortClientResults { conn_id } => {
+            w.field_str("cmd", "abort_client_results")
+            w.field_str("conn_id", conn_id)
+        }
+    }
+    w.end_object()
+}
+
+/// Encodes a `HubControlCommand` to JSON text.
+pub fn HubControlCommand.to_json(command: HubControlCommand) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    write_hub_control_command_json(mut w, command)
+    w.finish()
+}
+
+/// Parses a `HubControlCommand` from a JSON object cursor.
+pub fn parse_hub_control_command_cursor(c: std.json.Cursor) -> HubControlCommand fails { CloudflareError } {
+    let cmd: str = ""
+    let method: str = ""
+    let conn_id: str = ""
+    let group: str = ""
+    let user_id: str = ""
+    let invocation_id: str = ""
+    let origin_shard: str = ""
+    let args: Vec<bsignalr_server.EncodedArg> = []
+    let excluded: Vec<str> = []
+    let conn_ids: Vec<str> = []
+    let groups: Vec<str> = []
+    let user_ids: Vec<str> = []
+    let outcome: WireCompletionOutcome = .Void
+    let cur = c
+    while true {
+        let fo = try { cur.next_field()? } catch { e => fail .Serialization { message: e.format() } }
+        let .Some(f) = fo else { break }
+        let key = try { std.json.key_str(f.key_raw)? } catch { e => fail .Serialization { message: e.format() } }
+        if key == "cmd" {
+            cmd = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "method" {
+            method = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "conn_id" {
+            conn_id = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "group" {
+            group = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "user_id" {
+            user_id = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "invocation_id" {
+            invocation_id = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "origin_shard" {
+            origin_shard = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "args" {
+            args = parse_encoded_args_json(f.value)?
+        } else if key == "excluded" {
+            excluded = parse_str_vec_json(f.value)?
+        } else if key == "conn_ids" {
+            conn_ids = parse_str_vec_json(f.value)?
+        } else if key == "groups" {
+            groups = parse_str_vec_json(f.value)?
+        } else if key == "user_ids" {
+            user_ids = parse_str_vec_json(f.value)?
+        } else if key == "outcome" {
+            outcome = parse_outcome_json(f.value)?
+        }
+    }
+    match cmd {
+        "send_all" => .SendAll { method, args }
+        "send_all_except" => .SendAllExcept { method, args, excluded }
+        "send_connection" => .SendConnection { conn_id, method, args }
+        "send_connections" => .SendConnections { conn_ids, method, args }
+        "send_group" => .SendGroup { group, method, args }
+        "send_group_except" => .SendGroupExcept { group, method, args, excluded }
+        "send_groups" => .SendGroups { groups, method, args }
+        "send_user" => .SendUser { user_id, method, args }
+        "send_users" => .SendUsers { user_ids, method, args }
+        "add_to_group" => .AddToGroup { conn_id, group }
+        "remove_from_group" => .RemoveFromGroup { conn_id, group }
+        "invoke_connection" => .InvokeConnection { conn_id, invocation_id, origin_shard, method, args }
+        "deliver_client_result" => .DeliverClientResult { conn_id, invocation_id, outcome }
+        "abort_client_results" => .AbortClientResults { conn_id }
+        other => fail .Serialization { message: "unknown HubControlCommand '$other'" }
+    }
+}
+
+/// Decodes a `HubControlCommand` from JSON text.
+pub fn HubControlCommand.from_json(json_text: str) -> HubControlCommand fails { CloudflareError } {
+    let bytes = std.bytes.of_str(json_text)
+    let outer = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { outer.next_doc()? } catch { e => fail .Serialization { message: e.format() } }
+    let .Some(doc) = doc_opt else { fail .Serialization { message: "empty HubControlCommand JSON" } }
+    parse_hub_control_command_cursor(doc)?
+}
+
+/// Encodes a `HubControlResponse` to JSON text.
+pub fn HubControlResponse.to_json(resp: HubControlResponse) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    match resp {
+        .Ok => w.field_str("status", "ok")
+        .Delivered => w.field_str("status", "delivered")
+        .ConnectionNotFound => w.field_str("status", "connection_not_found")
+        .GroupUpdated { became_non_empty, became_empty } => {
+            w.field_str("status", "group_updated")
+            w.field_bool("became_non_empty", became_non_empty)
+            w.field_bool("became_empty", became_empty)
+        }
+        .Error { message } => {
+            w.field_str("status", "error")
+            w.field_str("message", message)
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes a `HubControlResponse` from JSON text.
+pub fn HubControlResponse.from_json(json_text: str) -> HubControlResponse fails { CloudflareError } {
+    let bytes = std.bytes.of_str(json_text)
+    let outer = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { outer.next_doc()? } catch { e => fail .Serialization { message: e.format() } }
+    let .Some(doc) = doc_opt else { fail .Serialization { message: "empty HubControlResponse JSON" } }
+    let status: str = ""
+    let became_non_empty = false
+    let became_empty = false
+    let message: str = ""
+    let cur = doc
+    while true {
+        let fo = try { cur.next_field()? } catch { e => fail .Serialization { message: e.format() } }
+        let .Some(f) = fo else { break }
+        let key = try { std.json.key_str(f.key_raw)? } catch { e => fail .Serialization { message: e.format() } }
+        if key == "status" {
+            status = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "became_non_empty" {
+            became_non_empty = try { f.value.as_bool()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "became_empty" {
+            became_empty = try { f.value.as_bool()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "message" {
+            message = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        }
+    }
+    match status {
+        "ok" => .Ok
+        "delivered" => .Delivered
+        "connection_not_found" => .ConnectionNotFound
+        "group_updated" => .GroupUpdated { became_non_empty, became_empty }
+        "error" => .Error { message }
+        other => fail .Serialization { message: "unknown HubControlResponse '$other'" }
+    }
+}
+
+/// External producer target mode for `CloudflareHubContext`.
+@derive(Eq, Show)
+pub enum HubContextTarget {
+    SingleShard { shard_id: str }
+    GlobalCoordinator
+}
+
+/// External `IHubContext` handle for Cloudflare Workers, Queues, Cron Triggers, or HTTP handlers
+/// to push SignalR messages and manage groups on either a specific Durable Object shard or
+/// globally across all shards via `SignalRCoordinatorDO`.
+@derive(Eq, Show)
+pub struct CloudflareHubContext {
+    priv target: HubContextTarget
+}
+
+/// Targets a single Durable Object shard (`shard_id`) via internal `/__dispatch`.
+pub fn CloudflareHubContext.for_shard(shard_id: str) -> CloudflareHubContext {
+    CloudflareHubContext { target: .SingleShard { shard_id: shard_id.clone() } }
+}
+
+/// Targets all shards globally via `SignalRCoordinatorDO` parallel fan-out.
+pub fn CloudflareHubContext.global() -> CloudflareHubContext {
+    CloudflareHubContext { target: .GlobalCoordinator }
+}
+
+/// Dispatches a raw `HubControlCommand` to the configured target via `DoShardClient`.
+pub fn CloudflareHubContext.dispatch(
+    ctx: CloudflareHubContext,
+    command: HubControlCommand,
+) -> HubControlResponse needs { DoShardClient } fails { CloudflareError } {
+    match ctx.target {
+        .SingleShard { shard_id } => DoShardClient.dispatch_to_shard(shard_id, command)?
+        .GlobalCoordinator => {
+            match DoShardClient.dispatch_to_coordinator(.Fanout { command: command.clone() })? {
+                .Ok => .Ok
+                .Shards { .. } => .Ok
+                .Shard { .. } => .Delivered
+                .Error { message } => .Error { message }
+            }
+        }
+    }
+}
+
+/// Broadcasts `method(args)` to all connections on the target shard or globally.
+pub fn CloudflareHubContext.send_all(
+    ctx: CloudflareHubContext,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoShardClient } fails { CloudflareError } {
+    let _ = ctx.dispatch(.SendAll {
+        method: method.clone()
+        args: bsignalr_server.clone_encoded_args(args)
+    })?
+}
+
+/// Broadcasts `method(args)` to all connections except `excluded`.
+pub fn CloudflareHubContext.send_all_except(
+    ctx: CloudflareHubContext,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+    excluded: [str],
+) needs { DoShardClient } fails { CloudflareError } {
+    let _ = ctx.dispatch(.SendAllExcept {
+        method: method.clone()
+        args: bsignalr_server.clone_encoded_args(args)
+        excluded: bsignalr_protocol.clone_str_vec(excluded)
+    })?
+}
+
+/// Sends `method(args)` to a specific connection.
+pub fn CloudflareHubContext.send_connection(
+    ctx: CloudflareHubContext,
+    conn_id: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoShardClient } fails { CloudflareError } {
+    let _ = ctx.dispatch(.SendConnection {
+        conn_id: conn_id.clone()
+        method: method.clone()
+        args: bsignalr_server.clone_encoded_args(args)
+    })?
+}
+
+/// Sends `method(args)` to multiple specific connections.
+pub fn CloudflareHubContext.send_connections(
+    ctx: CloudflareHubContext,
+    conn_ids: [str],
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoShardClient } fails { CloudflareError } {
+    let _ = ctx.dispatch(.SendConnections {
+        conn_ids: bsignalr_protocol.clone_str_vec(conn_ids)
+        method: method.clone()
+        args: bsignalr_server.clone_encoded_args(args)
+    })?
+}
+
+/// Sends `method(args)` to all members of `group`.
+pub fn CloudflareHubContext.send_group(
+    ctx: CloudflareHubContext,
+    group: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoShardClient } fails { CloudflareError } {
+    let _ = ctx.dispatch(.SendGroup {
+        group: group.clone()
+        method: method.clone()
+        args: bsignalr_server.clone_encoded_args(args)
+    })?
+}
+
+/// Sends `method(args)` to all members of `group` except `excluded`.
+pub fn CloudflareHubContext.send_group_except(
+    ctx: CloudflareHubContext,
+    group: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+    excluded: [str],
+) needs { DoShardClient } fails { CloudflareError } {
+    let _ = ctx.dispatch(.SendGroupExcept {
+        group: group.clone()
+        method: method.clone()
+        args: bsignalr_server.clone_encoded_args(args)
+        excluded: bsignalr_protocol.clone_str_vec(excluded)
+    })?
+}
+
+/// Sends `method(args)` to all members of any of `groups`.
+pub fn CloudflareHubContext.send_groups(
+    ctx: CloudflareHubContext,
+    groups: [str],
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoShardClient } fails { CloudflareError } {
+    let _ = ctx.dispatch(.SendGroups {
+        groups: bsignalr_protocol.clone_str_vec(groups)
+        method: method.clone()
+        args: bsignalr_server.clone_encoded_args(args)
+    })?
+}
+
+/// Sends `method(args)` to all connections belonging to `user_id`.
+pub fn CloudflareHubContext.send_user(
+    ctx: CloudflareHubContext,
+    user_id: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoShardClient } fails { CloudflareError } {
+    let _ = ctx.dispatch(.SendUser {
+        user_id: user_id.clone()
+        method: method.clone()
+        args: bsignalr_server.clone_encoded_args(args)
+    })?
+}
+
+/// Sends `method(args)` to all connections belonging to any of `user_ids`.
+pub fn CloudflareHubContext.send_users(
+    ctx: CloudflareHubContext,
+    user_ids: [str],
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoShardClient } fails { CloudflareError } {
+    let _ = ctx.dispatch(.SendUsers {
+        user_ids: bsignalr_protocol.clone_str_vec(user_ids)
+        method: method.clone()
+        args: bsignalr_server.clone_encoded_args(args)
+    })?
+}
+
+/// Adds `conn_id` to `group`.
+pub fn CloudflareHubContext.add_to_group(
+    ctx: CloudflareHubContext,
+    conn_id: str,
+    group: str,
+) needs { DoShardClient } fails { CloudflareError } {
+    let _ = ctx.dispatch(.AddToGroup { conn_id: conn_id.clone(), group: group.clone() })?
+}
+
+/// Removes `conn_id` from `group`.
+pub fn CloudflareHubContext.remove_from_group(
+    ctx: CloudflareHubContext,
+    conn_id: str,
+    group: str,
+) needs { DoShardClient } fails { CloudflareError } {
+    let _ = ctx.dispatch(.RemoveFromGroup { conn_id: conn_id.clone(), group: group.clone() })?
+}
+
+/// `bsignalr_server.HubLifetimeManager` layer delegating external producer operations to
+/// `CloudflareHubContext` via `DoShardClient`.
+pub layer CloudflareHubContextLayer(ctx: CloudflareHubContext): bsignalr_server.HubLifetimeManager needs { DoShardClient } {
+    fn on_connected(conn: bsignalr_server.HubConnectionContext) fails { bsignalr_server.ServerError } {
+        let _ = conn
+        fail .NotSupported { message: "CloudflareHubContext is an external producer and does not host connections" }
+    }
+    fn on_disconnected(conn: bsignalr_server.HubConnectionContext) fails { bsignalr_server.ServerError } {
+        let _ = conn
+        fail .NotSupported { message: "CloudflareHubContext is an external producer and does not host connections" }
+    }
+    fn send_all(method: str, args: [bsignalr_server.EncodedArg]) fails { bsignalr_server.ServerError } {
+        try { ctx.send_all(method, args)? } catch { e => fail to_server_err(e) }
+    }
+    fn send_all_except(method: str, args: [bsignalr_server.EncodedArg], excluded: [str]) fails { bsignalr_server.ServerError } {
+        try { ctx.send_all_except(method, args, excluded)? } catch { e => fail to_server_err(e) }
+    }
+    fn send_connection(conn_id: str, method: str, args: [bsignalr_server.EncodedArg]) fails { bsignalr_server.ServerError } {
+        try { ctx.send_connection(conn_id, method, args)? } catch { e => fail to_server_err(e) }
+    }
+    fn send_connections(conn_ids: [str], method: str, args: [bsignalr_server.EncodedArg]) fails { bsignalr_server.ServerError } {
+        try { ctx.send_connections(conn_ids, method, args)? } catch { e => fail to_server_err(e) }
+    }
+    fn send_group(group: str, method: str, args: [bsignalr_server.EncodedArg]) fails { bsignalr_server.ServerError } {
+        try { ctx.send_group(group, method, args)? } catch { e => fail to_server_err(e) }
+    }
+    fn send_group_except(group: str, method: str, args: [bsignalr_server.EncodedArg], excluded: [str]) fails { bsignalr_server.ServerError } {
+        try { ctx.send_group_except(group, method, args, excluded)? } catch { e => fail to_server_err(e) }
+    }
+    fn send_groups(groups: [str], method: str, args: [bsignalr_server.EncodedArg]) fails { bsignalr_server.ServerError } {
+        try { ctx.send_groups(groups, method, args)? } catch { e => fail to_server_err(e) }
+    }
+    fn send_user(user_id: str, method: str, args: [bsignalr_server.EncodedArg]) fails { bsignalr_server.ServerError } {
+        try { ctx.send_user(user_id, method, args)? } catch { e => fail to_server_err(e) }
+    }
+    fn send_users(user_ids: [str], method: str, args: [bsignalr_server.EncodedArg]) fails { bsignalr_server.ServerError } {
+        try { ctx.send_users(user_ids, method, args)? } catch { e => fail to_server_err(e) }
+    }
+    fn add_to_group(conn_id: str, group: str) fails { bsignalr_server.ServerError } {
+        try { ctx.add_to_group(conn_id, group)? } catch { e => fail to_server_err(e) }
+    }
+    fn remove_from_group(conn_id: str, group: str) fails { bsignalr_server.ServerError } {
+        try { ctx.remove_from_group(conn_id, group)? } catch { e => fail to_server_err(e) }
+    }
+    fn invoke_connection(conn_id: str, method: str, args: [bsignalr_server.EncodedArg]) -> str fails { bsignalr_server.ServerError } {
+        let _ = conn_id
+        let _ = method
+        let _ = args
+        fail .NotSupported { message: "external CloudflareHubContext cannot directly await client results" }
+    }
+    fn set_connection_result(conn_id: str, invocation_id: str, outcome: bsignalr_protocol.CompletionOutcome) fails { bsignalr_server.ServerError } {
+        let _ = conn_id
+        let _ = invocation_id
+        let _ = outcome
+    }
+    fn try_get_return_type(invocation_id: str) -> Option<bsignalr_server.ReturnTypeDescriptor> {
+        let _ = invocation_id
+        .None
+    }
+}

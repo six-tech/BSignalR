@@ -1,0 +1,12 @@
+/// Cloudflare Workers and Durable Objects adapter for bsignalr_server (WebSocket hibernation, SQLite groups/timers, and multi-shard fan-out).
+Package {
+    name: "bsignalr_cloudflare"
+    version: "1.2.1"
+    caps: []
+    test_caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "bsignalr_protocol" }
+        Dep { name: "bsignalr_msgpack" }
+        Dep { name: "bsignalr_server" }
+    ]
+}

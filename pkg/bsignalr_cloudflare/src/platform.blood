@@ -1,0 +1,375 @@
+namespace bsignalr_cloudflare
+
+// Thin `DoState` / `DoWebSocket` / `DoSqlStorage` / `DoShardClient` / `DoClock` service seams.
+// Isolates Cloudflare Workers and Durable Objects runtime APIs behind pure `caps: []` Blood
+// `service` definitions so the entire adapter runs identically against real Workers hosts and
+// deterministic in-memory `MockDoHost` tests with hibernation simulation.
+
+/// Cloudflare Durable Object hard limit for a single WebSocket attachment (16 KiB).
+pub const MAX_ATTACHMENT_BYTES: u64 = 16384
+
+/// Default serialized attachment size threshold before connection `Items` spill to SQLite.
+pub const DEFAULT_ATTACHMENT_SPILL_THRESHOLD_BYTES: u64 = 12288
+
+/// Cloudflare Durable Object hard limit on tags per accepted WebSocket.
+pub const MAX_WS_TAGS: u64 = 10
+
+/// Cloudflare Durable Object hard limit on the length of a single WebSocket tag (256 chars).
+pub const MAX_WS_TAG_LEN: u64 = 256
+
+/// Cloudflare Durable Object hard limit on WebSocket auto-response request/response length.
+pub const MAX_AUTO_RESPONSE_CHARS: u64 = 2048
+
+/// Exact SignalR JSON ping wire payload (`{"type":6}\x1e`) configured for edge auto-response.
+pub const JSON_PING_PAYLOAD: str = "{\"type\":6}\u{001e}"
+
+/// Exact SignalR MessagePack ping wire payload (`[0x02, 0x91, 0x06]`: 2-byte length prefix +
+/// 1-element fixarray containing integer `6`) handled via the zero-allocation fast-path.
+pub const MSGPACK_PING_BYTES: [u8; 3] = [0x02, 0x91, 0x06]
+
+/// Internal DO-to-DO dispatch URL (blocked on the public Edge Worker router).
+pub const INTERNAL_DISPATCH_URL: str = "https://signalr.internal/__dispatch"
+
+/// Internal DO-to-Coordinator dispatch URL (blocked on the public Edge Worker router).
+pub const INTERNAL_COORDINATOR_URL: str = "https://signalr.internal/__coordinator"
+
+/// Typed SQL parameter or column value exchanged with `DoSqlStorage`.
+@derive(Eq, Show)
+pub enum SqlValue {
+    /// SQL `NULL`.
+    Null
+    /// Signed 64-bit integer.
+    Integer { value: i64 }
+    /// 64-bit floating-point number.
+    Float { value: f64 }
+    /// UTF-8 text string.
+    Text { value: str }
+    /// Binary blob.
+    Blob { bytes: Vec<u8> }
+}
+
+/// Constructs a `SqlValue.Null`.
+pub fn SqlValue.null() -> SqlValue {
+    .Null
+}
+
+/// Constructs a `SqlValue.Integer`.
+pub fn SqlValue.int(value: i64) -> SqlValue {
+    .Integer { value }
+}
+
+/// Constructs a `SqlValue.Float`.
+pub fn SqlValue.float(value: f64) -> SqlValue {
+    .Float { value }
+}
+
+/// Constructs a `SqlValue.Text`.
+pub fn SqlValue.text(value: str) -> SqlValue {
+    .Text { value: value.clone() }
+}
+
+/// Constructs a `SqlValue.Text` or `SqlValue.Null` from an `Option<str>`.
+pub fn SqlValue.opt_text(value: Option<str>) -> SqlValue {
+    match value {
+        .Some(s) => .Text { value: s.clone() }
+        .None => .Null
+    }
+}
+
+/// Constructs a `SqlValue.Blob`.
+pub fn SqlValue.blob(bytes: [u8]) -> SqlValue {
+    .Blob { bytes: bsignalr_protocol.slice_to_vec(bytes) }
+}
+
+/// Clones a `SqlValue`.
+pub fn SqlValue.duplicate(v: SqlValue) -> SqlValue {
+    match v {
+        .Null => .Null
+        .Integer { value } => .Integer { value }
+        .Float { value } => .Float { value }
+        .Text { value } => .Text { value: value.clone() }
+        .Blob { bytes } => .Blob { bytes: bsignalr_protocol.slice_to_vec(bytes.view_of()) }
+    }
+}
+
+/// Returns the string value if this value is `SqlValue.Text`.
+pub fn SqlValue.as_text(v: SqlValue) -> Option<str> {
+    match v {
+        .Text { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+/// Returns the integer value if this value is `SqlValue.Integer`.
+pub fn SqlValue.as_i64(v: SqlValue) -> Option<i64> {
+    match v {
+        .Integer { value } => .Some(value)
+        _ => .None
+    }
+}
+
+/// Returns the float value if this value is `SqlValue.Float`.
+pub fn SqlValue.as_f64(v: SqlValue) -> Option<f64> {
+    match v {
+        .Float { value } => .Some(value)
+        _ => .None
+    }
+}
+
+/// Returns the byte vector copy if this value is `SqlValue.Blob`.
+pub fn SqlValue.as_blob(v: SqlValue) -> Option<Vec<u8>> {
+    match v {
+        .Blob { bytes } => .Some(bsignalr_protocol.slice_to_vec(bytes.view_of()))
+        _ => .None
+    }
+}
+
+/// Positional SQL row returned by `DoSqlStorage.exec`.
+@derive(Eq, Show)
+pub struct SqlRow {
+    pub columns: Vec<SqlValue>
+}
+
+/// Creates a `SqlRow` from `columns`.
+pub fn SqlRow.new(columns: Vec<SqlValue>) -> SqlRow {
+    let out: Vec<SqlValue> = Vec.with_capacity(columns.len())
+    for i in 0..columns.len() {
+        out.push(columns[i].duplicate())
+    }
+    SqlRow { columns: move out }
+}
+
+/// Returns the number of columns in this row.
+pub fn SqlRow.len(r: SqlRow) -> u64 {
+    r.columns.len()
+}
+
+/// Returns `true` if this row has zero columns.
+pub fn SqlRow.is_empty(r: SqlRow) -> bool {
+    r.columns.is_empty()
+}
+
+/// Returns a cloned copy of column `idx`, if in bounds.
+pub fn SqlRow.get(r: SqlRow, idx: u64) -> Option<SqlValue> {
+    if idx >= r.columns.len() {
+        return .None
+    }
+    .Some(r.columns[idx].duplicate())
+}
+
+/// Returns a cloned copy of the first column, if present.
+pub fn SqlRow.first(r: SqlRow) -> Option<SqlValue> {
+    r.get(0)
+}
+
+/// Clones a `SqlRow`.
+pub fn SqlRow.duplicate(r: SqlRow) -> SqlRow {
+    SqlRow.new(r.columns)
+}
+
+/// Synchronous Durable Object SQLite storage service seam (`state.storage().sql()`).
+pub service DoSqlStorage {
+    /// Executes a SQL statement with positional `?` bindings, returning all result rows.
+    fn exec(query: str, params: [SqlValue]) -> Vec<SqlRow> fails { CloudflareError }
+}
+
+/// Single-socket hibernation-capable server-side WebSocket service seam.
+pub service DoWebSocket {
+    /// Stable runtime handle identifier for this WebSocket instance.
+    fn socket_id() -> str
+    /// Sends a UTF-8 text frame over the WebSocket.
+    fn send_text(text: str) fails { CloudflareError }
+    /// Sends a raw binary frame over the WebSocket.
+    fn send_bytes(bytes: [u8]) fails { CloudflareError }
+    /// Closes the WebSocket with an optional status code and reason.
+    fn close(code: Option<u16>, reason: Option<str>) fails { CloudflareError }
+    /// Returns `true` if this WebSocket has already been closed.
+    fn is_closed() -> bool
+    /// Persists an opaque attachment payload onto the WebSocket (enforces 16 KiB limit).
+    fn serialize_attachment_bytes(bytes: [u8]) fails { CloudflareError }
+    /// Rehydrates the previously persisted attachment payload, if any.
+    fn deserialize_attachment_bytes() -> Option<Vec<u8>> fails { CloudflareError }
+    /// Returns the last Unix epoch millisecond timestamp of an edge auto-response reply.
+    fn auto_response_timestamp_ms() -> Option<i64>
+}
+
+/// Lightweight handle addressing a hibernatable WebSocket owned by `DoState`.
+@derive(Eq, Show)
+pub struct WsSocketHandle {
+    pub socket_id: str
+}
+
+/// Creates a `WsSocketHandle` for `socket_id`.
+pub fn WsSocketHandle.new(socket_id: str) -> WsSocketHandle {
+    WsSocketHandle { socket_id: socket_id.clone() }
+}
+
+/// Core Durable Object platform state service seam (`worker::State` + WebSocket registry + alarm
+/// slot + clock). Sockets are addressed by `socket_id` so the adapter requires zero `Arc` or
+/// `unsafe` handles.
+pub service DoState {
+    /// Returns this Durable Object shard's logical name or ID.
+    fn shard_id() -> str
+    /// Accepts `socket_id` for WebSocket Hibernation with immutable `tags` (<= 10, <= 256 chars).
+    fn accept_websocket_with_tags(socket_id: str, tags: [str]) fails { CloudflareError }
+    /// Returns all currently accepted open hibernatable WebSocket IDs.
+    fn list_websocket_ids() -> Vec<str>
+    /// Returns all currently accepted open WebSocket IDs matching `tag` (`O(1)` edge lookup).
+    fn list_websocket_ids_with_tag(tag: str) -> Vec<str>
+    /// Returns the immutable tags associated with `socket_id`.
+    fn get_tags(socket_id: str) -> Vec<str>
+    /// Returns `true` if `socket_id` has been closed.
+    fn is_socket_closed(socket_id: str) -> bool
+    /// Sends a UTF-8 text frame over `socket_id`.
+    fn socket_send_text(socket_id: str, text: str) fails { CloudflareError }
+    /// Sends a raw binary frame over `socket_id`.
+    fn socket_send_bytes(socket_id: str, bytes: [u8]) fails { CloudflareError }
+    /// Closes `socket_id` with an optional status code and reason.
+    fn socket_close(socket_id: str, code: Option<u16>, reason: Option<str>) fails { CloudflareError }
+    /// Persists an attachment onto `socket_id` (enforces the 16 KiB limit).
+    fn socket_serialize_attachment(socket_id: str, bytes: [u8]) fails { CloudflareError }
+    /// Rehydrates the attachment persisted on `socket_id`, if any.
+    fn socket_deserialize_attachment(socket_id: str) -> Option<Vec<u8>> fails { CloudflareError }
+    /// Returns the last auto-response timestamp in epoch ms for `socket_id`, if any.
+    fn socket_auto_response_timestamp_ms(socket_id: str) -> Option<i64>
+    /// Configures a zero-wake edge WebSocket text request/response pair (<= 2,048 chars each).
+    fn set_websocket_auto_response(request: str, response: str) fails { CloudflareError }
+    /// Returns the currently configured edge WebSocket auto-response pair, if any.
+    fn get_websocket_auto_response() -> Option<(str, str)>
+    /// Schedules the Durable Object's single alarm at absolute epoch ms `fire_at_ms`.
+    fn set_alarm(fire_at_ms: i64) fails { CloudflareError }
+    /// Reads the currently scheduled Durable Object alarm timestamp in epoch ms, if any.
+    fn get_alarm() -> Option<i64> fails { CloudflareError }
+    /// Deletes any currently scheduled Durable Object alarm.
+    fn delete_alarm() fails { CloudflareError }
+    /// Returns current Unix epoch milliseconds.
+    fn now_epoch_ms() -> i64
+}
+
+/// Pure wall-clock service seam for Cloudflare Durable Objects.
+pub service DoClock {
+    /// Returns current Unix epoch milliseconds.
+    fn now_epoch_ms() -> i64
+}
+
+/// `DoClock` layer delegating directly to `DoState.now_epoch_ms()`.
+pub layer DoClock.FromState: DoClock needs { DoState } {
+    fn now_epoch_ms() -> i64 {
+        DoState.now_epoch_ms()
+    }
+}
+
+/// Sends a `bsignalr_server.RawFrame` over `socket_id` through `DoState`.
+pub fn send_raw_frame_to_socket(
+    socket_id: str,
+    frame: bsignalr_server.RawFrame,
+) needs { DoState } fails { CloudflareError } {
+    match frame {
+        .Text { text } => DoState.socket_send_text(socket_id, text)?
+        .Binary { bytes } => DoState.socket_send_bytes(socket_id, bytes.view_of())?
+    }
+}
+
+/// `bsignalr_server.FrameSink` layer forwarding frames to `socket_id` via `DoState`.
+pub layer WsFrameSink(socket_id: str): bsignalr_server.FrameSink needs { DoState } {
+    fn send_frame(frame: bsignalr_server.RawFrame) fails { bsignalr_server.ServerError } {
+        try {
+            send_raw_frame_to_socket(socket_id, frame)?
+        } catch {
+            e => fail to_server_err(e)
+        }
+    }
+    fn close(code: u16, reason: str) fails { bsignalr_server.ServerError } {
+        let reason_opt: Option<str> = if reason.is_empty() { .None } else { .Some(reason.clone()) }
+        try {
+            DoState.socket_close(socket_id, .Some(code), reason_opt)?
+        } catch {
+            e => fail to_server_err(e)
+        }
+    }
+}
+
+/// Inter-Durable Object RPC/dispatch client service seam (`stub.fetch_with_request` on Workers).
+pub service DoShardClient {
+    /// Sends a `HubControlCommand` to target shard DO `shard_id` via internal `/__dispatch`.
+    fn dispatch_to_shard(
+        shard_id: str,
+        command: HubControlCommand,
+    ) -> HubControlResponse fails { CloudflareError }
+    /// Sends a `CoordinatorCommand` to `SignalRCoordinatorDO` via internal `/__coordinator`.
+    fn dispatch_to_coordinator(
+        command: CoordinatorCommand,
+    ) -> CoordinatorResponse fails { CloudflareError }
+}
+
+/// Counts Unicode scalar values (`char` count matching Rust `.chars().count()`).
+pub fn utf8_char_count(s: str) -> u64 {
+    let count: u64 = 0
+    for c in s.chars() {
+        let _ = c
+        count += 1
+    }
+    count
+}
+
+/// Validates WebSocket tag list against Cloudflare Durable Object hard limits (<= 10 tags,
+/// each non-empty and <= 256 characters).
+pub fn validate_ws_tags(tags: [str]) fails { CloudflareError } {
+    if tags.len() > MAX_WS_TAGS {
+        fail .LimitExceeded {
+            message: "WebSocket tag count ${tags.len()} exceeds Cloudflare limit of ${MAX_WS_TAGS}"
+        }
+    }
+    for i in 0..tags.len() {
+        let tag = tags[i]
+        if tag.is_empty() {
+            fail .InvalidTag { message: "WebSocket tag must not be empty" }
+        }
+        let clen = utf8_char_count(tag)
+        if clen > MAX_WS_TAG_LEN {
+            fail .LimitExceeded {
+                message: "WebSocket tag length $clen exceeds Cloudflare limit of ${MAX_WS_TAG_LEN} chars"
+            }
+        }
+    }
+}
+
+/// Validates an edge WebSocket auto-response request/response pair against Cloudflare limits
+/// (<= 2,048 chars each).
+pub fn validate_auto_response(request: str, response: str) fails { CloudflareError } {
+    let req_len = utf8_char_count(request)
+    if req_len > MAX_AUTO_RESPONSE_CHARS {
+        fail .LimitExceeded {
+            message: "auto-response request length $req_len exceeds Cloudflare limit of ${MAX_AUTO_RESPONSE_CHARS} chars"
+        }
+    }
+    let resp_len = utf8_char_count(response)
+    if resp_len > MAX_AUTO_RESPONSE_CHARS {
+        fail .LimitExceeded {
+            message: "auto-response reply length $resp_len exceeds Cloudflare limit of ${MAX_AUTO_RESPONSE_CHARS} chars"
+        }
+    }
+}
+
+/// Validates that a serialized WebSocket attachment fits within Cloudflare's 16 KiB hard ceiling.
+pub fn validate_attachment_size(bytes: [u8]) fails { CloudflareError } {
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        fail .LimitExceeded {
+            message: "WebSocket attachment size ${bytes.len()}B exceeds Cloudflare 16 KiB limit (${MAX_ATTACHMENT_BYTES}B)"
+        }
+    }
+}
+
+/// Rejects binary auto-response configurations (Cloudflare supports UTF-8 text pairs only).
+pub fn reject_binary_auto_response(request: [u8], response: [u8]) fails { CloudflareError } {
+    let _ = request
+    let _ = response
+    fail .LimitExceeded {
+        message: "Cloudflare WebSocket auto-response only supports UTF-8 text pairs, not binary frames"
+    }
+}
+
+/// Returns whether `bytes` matches the exact 3-byte MessagePack ping `[0x02, 0x91, 0x06]`.
+pub fn is_msgpack_ping(bytes: [u8]) -> bool {
+    bytes.len() == 3 && bytes[0] == 0x02 && bytes[1] == 0x91 && bytes[2] == 0x06
+}

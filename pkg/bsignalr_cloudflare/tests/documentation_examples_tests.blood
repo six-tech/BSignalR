@@ -1,0 +1,68 @@
+namespace bsignalr_cloudflare_tests
+
+// Compiled smoke tests matching `dxn-signalr-cloudflare/tests/documentation_examples.rs`.
+
+test "doc example edge router quickstart" {
+    let secret = std.bytes.of_str("docs-edge-router-secret-key-123456")
+    let signer = bsignalr_cloudflare.ConnectionTokenSigner.new(secret.view_of())?
+    let router = bsignalr_cloudflare.EdgeWorkerRouter.new(
+        signer,
+        .Single { router: bsignalr_cloudflare.SingleShardRouter.new("chat-default") },
+    ).with_cors(bsignalr_cloudflare.CorsConfig.default())
+    match router.route(bsignalr_cloudflare.EdgeHttpRequest.new("POST", "/chat/negotiate?negotiateVersion=1"), 1700000000000) {
+        .Respond { response } => assert response.status == 200
+        .ForwardWebSocketToDo { .. } => assert false
+    }
+}
+
+test "doc example immutable tags" {
+    let tags = bsignalr_cloudflare.build_immutable_tags("conn-42", .Some("alice"))?
+    assert bsignalr_cloudflare.connection_id_from_tags(tags.view_of()) == .Some("conn-42")
+    assert bsignalr_cloudflare.user_id_from_tags(tags.view_of()) == .Some("alice")
+}
+
+test "doc example ping constants" {
+    assert bsignalr_cloudflare.JSON_PING_PAYLOAD == "{\"type\":6}\u{001e}"
+    assert bsignalr_cloudflare.MSGPACK_PING_BYTES[0] == 0x02
+    assert bsignalr_cloudflare.MSGPACK_PING_BYTES[1] == 0x91
+    assert bsignalr_cloudflare.MSGPACK_PING_BYTES[2] == 0x06
+    assert bsignalr_cloudflare.is_msgpack_ping(bsignalr_cloudflare.MSGPACK_PING_BYTES)
+}
+
+test "doc example sharded routers" {
+    let tok_secret = std.bytes.of_str("token-secret-1234567890")
+    let jwt_secret = std.bytes.of_str("jwt-secret-1234567890")
+    let room_router = bsignalr_cloudflare.EdgeWorkerRouter.new(
+        bsignalr_cloudflare.ConnectionTokenSigner.new(tok_secret.view_of())?,
+        .PathPartition { router: bsignalr_cloudflare.PathPartitionShardRouter.new("/hubs/rooms/", "lobby") },
+    ).with_auth(.JwtHs256 { validator: bsignalr_cloudflare.JwtHs256Validator.new(jwt_secret.view_of(), true) }, true)
+        .with_cors(bsignalr_cloudflare.CorsConfig.default())
+    let pool_router = bsignalr_cloudflare.EdgeWorkerRouter.new(
+        bsignalr_cloudflare.ConnectionTokenSigner.new(tok_secret.view_of())?,
+        .StickyPool { router: bsignalr_cloudflare.StickyPoolShardRouter.new("chat-shard", 8) },
+    ).with_cors(bsignalr_cloudflare.CorsConfig.default())
+
+    match room_router.route(bsignalr_cloudflare.EdgeHttpRequest.new("POST", "/hubs/rooms/vip/negotiate"), 1000) {
+        .Respond { response } => assert response.status == 401
+        .ForwardWebSocketToDo { .. } => assert false
+    }
+    match pool_router.route(bsignalr_cloudflare.EdgeHttpRequest.new("POST", "/chat/negotiate?negotiateVersion=1"), 1000) {
+        .Respond { response } => assert response.status == 200
+        .ForwardWebSocketToDo { .. } => assert false
+    }
+}
+
+test "doc example external hub context" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let room_id = cl.with_mutex { mut c => c.shard_states[s1].shard_id.clone() }
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("doc-c1").connection)?
+    provide { ClusterShardClientLayer(cl) } {
+        let cf_ctx = bsignalr_cloudflare.CloudflareHubContext.for_shard(room_id)
+        cf_ctx.send_all("Announcement", [bsignalr_server.EncodedArg.from_str("hello")])?
+    }
+    let .Some(frame) = cl.with_mutex { mut c => c.try_read_any("doc-c1") } else { assert false; return }
+    let inv = bsignalr_server.decode_json_invocation(frame)?
+    assert inv.target == "Announcement"
+}

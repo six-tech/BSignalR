@@ -1,0 +1,127 @@
+namespace bsignalr_cloudflare_tests
+
+priv fn ping_echo(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = ctx
+    let _ = streams
+    if args.is_empty() { .Ok(.None) } else { .Ok(.Some(args[0].duplicate())) }
+}
+
+priv fn make_ping_core(
+    s: view std.sync.Shared<std.sync.Mutex<MockDoStateData>>,
+) -> bsignalr_cloudflare.SignalRHubDoCore fails { bsignalr_cloudflare.CloudflareError } {
+    let desc = try {
+        let b = bsignalr_server.HubBuilder.new("PingTestHub")
+        b.method("Echo", ping_echo)?
+        b.build()
+    } catch {
+        e => fail bsignalr_cloudflare.from_server_err(e)
+    }
+    provide { MockDoStateLayer(s), MockDoSqlLayer(s) } {
+        bsignalr_cloudflare.SignalRHubDoCore.new(
+            move desc,
+            bsignalr_server.ServiceProvider.new(),
+            bsignalr_cloudflare.CloudflareHubOptions.default(),
+        )?
+    }
+}
+
+test "json ping auto responds at edge with zero do wake and updates timestamp" {
+    let s = std.sync.Shared.new_mutex(MockDoStateData.new("ping-json", 1700000000000))
+    defer std.sync.Shared.release_mutex(move s)
+    let sip_key = bsignalr_server.default_sip_key()
+    let core = make_ping_core(s)?
+
+    // Constructor configured exact SignalR JSON ping pair.
+    let pair: Option<(str, str)> = s.with_mutex { mut st =>
+        match st.auto_response {
+            .Some(p) => .Some((p.0.clone(), p.1.clone()))
+            .None => .None
+        }
+    }
+    assert pair == .Some((bsignalr_cloudflare.JSON_PING_PAYLOAD, bsignalr_cloudflare.JSON_PING_PAYLOAD))
+
+    provide { MockDoStateLayer(s), MockDoSqlLayer(s) } {
+        core.accept_websocket("c-json-ping", bsignalr_cloudflare.UpgradeMetadata.new("c-json-ping", .None, "/test", sip_key))?
+    }
+    deliver_frame(s, mut core, "c-json-ping", .Text { text: "{\"protocol\":\"json\",\"version\":1}\u{001e}" })?
+    assert (s.with_mutex { mut st => st.pop_outbound("c-json-ping") }) == .Some(.Text { text: "{}\u{001e}" })
+
+    // Hibernate DO and reset counters.
+    core = make_ping_core(s)?
+    s.with_mutex { mut st =>
+        st.edge_auto_response_count = 0
+        st.do_wake_count = 0
+        st.sql.query_count = 0
+        st.reset_attachment_read_count("c-json-ping")
+    }
+
+    // Send 3 JSON pings -> ALL 3 answered at edge, 0 DO wakes, 0 attachment reads, 0 SQL queries!
+    let t1 = s.with_mutex { mut st => st.now_ms += 15000; st.now_ms }
+    deliver_frame(s, mut core, "c-json-ping", .Text { text: bsignalr_cloudflare.JSON_PING_PAYLOAD })?
+    assert (s.with_mutex { mut st => st.auto_response_timestamp_ms("c-json-ping") }) == .Some(t1)
+
+    let t2 = s.with_mutex { mut st => st.now_ms += 15000; st.now_ms }
+    deliver_frame(s, mut core, "c-json-ping", .Text { text: bsignalr_cloudflare.JSON_PING_PAYLOAD })?
+    assert (s.with_mutex { mut st => st.auto_response_timestamp_ms("c-json-ping") }) == .Some(t2)
+
+    let t3 = s.with_mutex { mut st => st.now_ms += 15000; st.now_ms }
+    deliver_frame(s, mut core, "c-json-ping", .Text { text: bsignalr_cloudflare.JSON_PING_PAYLOAD })?
+    assert (s.with_mutex { mut st => st.auto_response_timestamp_ms("c-json-ping") }) == .Some(t3)
+
+    assert (s.with_mutex { mut st => st.edge_auto_response_count }) == 3
+    assert (s.with_mutex { mut st => st.do_wake_count }) == 0
+    assert (s.with_mutex { mut st => st.attachment_read_count("c-json-ping") }) == 0
+    assert (s.with_mutex { mut st => st.sql.query_count }) == 0
+
+    let replies = s.with_mutex { mut st => st.drain_outbound("c-json-ping") }
+    assert replies.len() == 3
+    assert replies[0] == .Text { text: bsignalr_cloudflare.JSON_PING_PAYLOAD }
+    assert replies[1] == .Text { text: bsignalr_cloudflare.JSON_PING_PAYLOAD }
+    assert replies[2] == .Text { text: bsignalr_cloudflare.JSON_PING_PAYLOAD }
+
+    // Normal invocation wakes DO and works cleanly afterwards.
+    deliver_frame(s, mut core, "c-json-ping", .Text { text: "{\"type\":1,\"invocationId\":\"1\",\"target\":\"Echo\",\"arguments\":[\"alive\"]}\u{001e}" })?
+    assert (s.with_mutex { mut st => st.do_wake_count }) == 1
+    let .Some(.Text { text: echo_reply }) = s.with_mutex { mut st => st.pop_outbound("c-json-ping") } else { assert false; return }
+    assert echo_reply.contains("\"result\":\"alive\"")
+}
+
+test "messagepack ping hits zero alloc fast path without touching attachment or sqlite" {
+    let s = std.sync.Shared.new_mutex(MockDoStateData.new("ping-mp", 1700000000000))
+    defer std.sync.Shared.release_mutex(move s)
+    let sip_key = bsignalr_server.default_sip_key()
+    let core = make_ping_core(s)?
+
+    provide { MockDoStateLayer(s), MockDoSqlLayer(s) } {
+        core.accept_websocket("c-mp-ping", bsignalr_cloudflare.UpgradeMetadata.new("c-mp-ping", .None, "/test", sip_key))?
+    }
+    deliver_frame(s, mut core, "c-mp-ping", .Text { text: "{\"protocol\":\"json\",\"version\":1}\u{001e}" })?
+    assert (s.with_mutex { mut st => st.pop_outbound("c-mp-ping") }) == .Some(.Text { text: "{}\u{001e}" })
+
+    core = make_ping_core(s)?
+    s.with_mutex { mut st =>
+        st.edge_auto_response_count = 0
+        st.do_wake_count = 0
+        st.sql.query_count = 0
+        st.reset_attachment_read_count("c-mp-ping")
+    }
+
+    // Send exact MessagePack binary ping `[0x02, 0x91, 0x06]`.
+    deliver_frame(s, mut core, "c-mp-ping", .Binary { bytes: [0x02, 0x91, 0x06] })?
+    assert (s.with_mutex { mut st => st.edge_auto_response_count }) == 0
+    assert (s.with_mutex { mut st => st.do_wake_count }) == 1
+    assert (s.with_mutex { mut st => st.attachment_read_count("c-mp-ping") }) == 0
+    assert (s.with_mutex { mut st => st.sql.query_count }) == 0
+    assert (s.with_mutex { mut st => st.pop_outbound("c-mp-ping") }) == .Some(.Binary { bytes: [0x02, 0x91, 0x06] })
+
+    // Verify normal send_connection still works afterwards.
+    provide { MockDoStateLayer(s), MockDoSqlLayer(s) } {
+        core.local_lifetime.send_connection("c-mp-ping", "Check", [bsignalr_server.EncodedArg.from_i64(42)])
+    }
+    let .Some(.Text { text: chk }) = s.with_mutex { mut st => st.pop_outbound("c-mp-ping") } else { assert false; return }
+    assert chk.contains("Check") && chk.contains("42")
+}

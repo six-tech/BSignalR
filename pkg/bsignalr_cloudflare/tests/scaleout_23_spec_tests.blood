@@ -1,0 +1,377 @@
+namespace bsignalr_cloudflare_tests
+
+// All 23/23 upstream `ScaleoutHubLifetimeManagerTests` executed against the multi-shard
+// Cloudflare Durable Objects backplane (`MultiShardCloudflareLifetimeManager` +
+// `SignalRCoordinatorCore` with JSON wire round-tripping on `MockClusterData`), plus full
+// cluster hibernation mid-flight verification.
+
+priv fn cf_assert_hello_world(
+    cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>,
+    conn_id: str,
+) {
+    let .Some(frame) = cluster.with_mutex { mut c => c.try_read_any(conn_id) } else {
+        assert false
+        return
+    }
+    let inv = bsignalr_server.decode_json_invocation(frame) ?? bsignalr_server.DecodedJsonInvocation {
+        invocation_id: .None
+        target: ""
+        arguments: []
+    }
+    assert inv.target == "Hello"
+    assert inv.arguments.len() == 1
+    let arg: str = inv.arguments[0].decode_json<str>() ?? ""
+    assert arg == "World"
+}
+
+priv fn new_cluster() -> std.sync.Shared<std.sync.Mutex<MockClusterData>> fails { bsignalr_cloudflare.CloudflareError } {
+    std.sync.Shared.new_mutex(MockClusterData.new(1700000000000)?)
+}
+
+priv fn add_shard(cluster: view std.sync.Shared<std.sync.Mutex<MockClusterData>>) -> u64 fails { bsignalr_cloudflare.CloudflareError } {
+    cluster.with_mutex { mut c => c.create_shard()? }
+}
+
+test "cf scaleout 01 invoke all async with multiple shards" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("s1-c1").connection)?
+    cluster_connect(cl, s2, bsignalr_server.TestClient.with_id("s2-c2").connection)?
+    cluster_send_all(cl, s1, "Hello", [bsignalr_server.EncodedArg.from_str("World")])?
+    cf_assert_hello_world(cl, "s1-c1")
+    cf_assert_hello_world(cl, "s2-c2")
+}
+
+test "cf scaleout 02 invoke all async skips disconnected" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("s1-c1").connection)?
+    cluster_connect(cl, s2, bsignalr_server.TestClient.with_id("s2-c2").connection)?
+    cluster_disconnect(cl, s2, "s2-c2", .None)?
+    cluster_send_all(cl, s2, "Hello", [bsignalr_server.EncodedArg.from_str("World")])?
+    cf_assert_hello_world(cl, "s1-c1")
+    assert (cl.with_mutex { mut c => c.try_read_any("s2-c2") }).is_none()
+}
+
+test "cf scaleout 03 invoke connection across shards" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("s1-c1").connection)?
+    cluster_send_connection(cl, s2, "s1-c1", "Hello", [bsignalr_server.EncodedArg.from_str("World")])?
+    cf_assert_hello_world(cl, "s1-c1")
+}
+
+test "cf scaleout 04 invoke group across shards" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("s1-c1").connection)?
+    cluster_add_to_group(cl, s1, "s1-c1", "name")?
+    cluster_send_group(cl, s2, "name", "Hello", [bsignalr_server.EncodedArg.from_str("World")])?
+    cf_assert_hello_world(cl, "s1-c1")
+}
+
+test "cf scaleout 05 disconnect removes from group" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c1").connection)?
+    cluster_add_to_group(cl, s1, "c1", "name")?
+    cluster_disconnect(cl, s1, "c1", .None)?
+    cluster_send_group(cl, s1, "name", "Hello", [bsignalr_server.EncodedArg.from_str("World")])?
+    assert (cl.with_mutex { mut c => c.try_read_any("c1") }).is_none()
+}
+
+test "cf scaleout 06 remove group local not in group noop" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c1").connection)?
+    cluster_remove_from_group(cl, s1, "c1", "name")?
+    assert (cl.with_mutex { mut c => c.try_read_any("c1") }).is_none()
+}
+
+test "cf scaleout 07 remove group remote not in group noop" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c1").connection)?
+    cluster_remove_from_group(cl, s2, "c1", "name")?
+    assert (cl.with_mutex { mut c => c.try_read_any("c1") }).is_none()
+}
+
+test "cf scaleout 08 add group remote connection" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c1").connection)?
+    cluster_add_to_group(cl, s2, "c1", "name")?
+    cluster_send_group(cl, s2, "name", "Hello", [bsignalr_server.EncodedArg.from_str("World")])?
+    cf_assert_hello_world(cl, "c1")
+}
+
+test "cf scaleout 09 add group local idempotent" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c1").connection)?
+    cluster_add_to_group(cl, s1, "c1", "name")?
+    cluster_add_to_group(cl, s1, "c1", "name")?
+    cluster_send_group(cl, s1, "name", "Hello", [bsignalr_server.EncodedArg.from_str("World")])?
+    cf_assert_hello_world(cl, "c1")
+    assert (cl.with_mutex { mut c => c.try_read_any("c1") }).is_none()
+}
+
+test "cf scaleout 10 add group remote idempotent" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c1").connection)?
+    cluster_add_to_group(cl, s1, "c1", "name")?
+    cluster_add_to_group(cl, s2, "c1", "name")?
+    cluster_send_group(cl, s2, "name", "Hello", [bsignalr_server.EncodedArg.from_str("World")])?
+    cf_assert_hello_world(cl, "c1")
+    assert (cl.with_mutex { mut c => c.try_read_any("c1") }).is_none()
+}
+
+test "cf scaleout 11 remove group remote connection" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c1").connection)?
+    cluster_add_to_group(cl, s1, "c1", "name")?
+    cluster_remove_from_group(cl, s2, "c1", "name")?
+    assert (cl.with_mutex { mut c => c.try_read_any("c1") }).is_none()
+    cluster_send_group(cl, s2, "name", "Hello", [bsignalr_server.EncodedArg.from_str("World")])?
+    assert (cl.with_mutex { mut c => c.try_read_any("c1") }).is_none()
+}
+
+test "cf scaleout 12 local connection does not publish to backplane" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c1").connection)?
+    let before = cl.with_mutex { mut c => c.published_messages }
+    cluster_send_connection(cl, s1, "c1", "Hello", [bsignalr_server.EncodedArg.from_str("World")])?
+    cf_assert_hello_world(cl, "c1")
+    let after = cl.with_mutex { mut c => c.published_messages }
+    assert after == before
+}
+
+test "cf scaleout 13 failing remote connection does not throw" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c1").connection)?
+    cl.with_mutex { mut c => c.shard_states[s1].fail_writes_for("c1", "simulated write failure") }
+    cluster_send_connection(cl, s2, "c1", "Hello", [bsignalr_server.EncodedArg.from_str("World")])?
+    assert (cl.with_mutex { mut c => c.try_read_any("c1") }).is_none()
+}
+
+test "cf scaleout 14 group one failing second still receives" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c1").connection)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c2").connection)?
+    cl.with_mutex { mut c => c.shard_states[s1].fail_writes_for("c1", "simulated write failure") }
+    cluster_add_to_group(cl, s1, "c1", "name")?
+    cluster_add_to_group(cl, s1, "c2", "name")?
+    cluster_send_group(cl, s2, "name", "Hello", [bsignalr_server.EncodedArg.from_str("World")])?
+    cf_assert_hello_world(cl, "c2")
+}
+
+test "cf scaleout 15 invoke user sends to all connections" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c1").with_user("userA").connection)?
+    cluster_connect(cl, s2, bsignalr_server.TestClient.with_id("c2").with_user("userA").connection)?
+    cluster_send_user(cl, s1, "userA", "Hello", [bsignalr_server.EncodedArg.from_str("World")])?
+    cf_assert_hello_world(cl, "c1")
+    cf_assert_hello_world(cl, "c2")
+}
+
+test "cf scaleout 16 user stays subscribed after one disconnects" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c1").with_user("userA").connection)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c2").with_user("userA").connection)?
+    cluster_disconnect(cl, s1, "c1", .Some("userA"))?
+    cluster_send_user(cl, s2, "userA", "Hello", [bsignalr_server.EncodedArg.from_str("World")])?
+    assert (cl.with_mutex { mut c => c.try_read_any("c1") }).is_none()
+    cf_assert_hello_world(cl, "c2")
+}
+
+test "cf scaleout 17 client return result across shards" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c1").connection)?
+    let inv_id = cluster_start_invoke_connection(cl, s2, "c1", "Result", [bsignalr_server.EncodedArg.from_str("test")])?
+    let .Some(frame) = cl.with_mutex { mut c => c.try_read_any("c1") } else { assert false; return }
+    let decoded = bsignalr_server.decode_json_invocation(frame)?
+    assert decoded.invocation_id == .Some(inv_id.clone())
+    cluster_set_connection_result(cl, s1, "c1", inv_id, .Value { value: bsignalr_server.json_payload<i64>(10) })?
+    let .Some(.Ok(payload)) = cluster_take_invocation_result(cl, s2, inv_id) else { assert false; return }
+    assert (payload.decode_json<i64>()?) == 10
+}
+
+test "cf scaleout 18 client return error across shards" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c1").connection)?
+    let inv_id = cluster_start_invoke_connection(cl, s2, "c1", "Result", [bsignalr_server.EncodedArg.from_str("test")])?
+    let .Some(frame) = cl.with_mutex { mut c => c.try_read_any("c1") } else { assert false; return }
+    let decoded = bsignalr_server.decode_json_invocation(frame)?
+    assert decoded.invocation_id == .Some(inv_id.clone())
+    cluster_set_connection_result(cl, s1, "c1", inv_id, .Error { message: "Error from client" })?
+    let .Some(.Err(.Hub { exception })) = cluster_take_invocation_result(cl, s2, inv_id) else { assert false; return }
+    assert exception.message == "Error from client"
+}
+
+test "cf scaleout 19 connection id not present multi shard" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let _ = add_shard(cl)?
+    let res: Result<str, bsignalr_cloudflare.CloudflareError> = try {
+        Result.Ok(cluster_start_invoke_connection(cl, s1, "missing-id", "Result", [bsignalr_server.EncodedArg.from_str("test")])?)
+    } catch {
+        e => Result.Err(e)
+    }
+    assert res is .Err(.Server { error: .ConnectionNotFound { .. } })
+}
+
+test "cf scaleout 20 client disconnects on second shard" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c1").connection)?
+    let inv_id = cluster_start_invoke_connection(cl, s2, "c1", "Result", [bsignalr_server.EncodedArg.from_str("test")])?
+    cluster_disconnect(cl, s1, "c1", .None)?
+    assert cluster_take_invocation_result(cl, s2, inv_id) is .Some(.Err(.ConnectionClosed { connection_id: "c1" }))
+}
+
+test "cf scaleout 21 invocations from different shards unique ids" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c1").connection)?
+    let id1 = cluster_start_invoke_connection(cl, s1, "c1", "Result", [bsignalr_server.EncodedArg.from_str("test")])?
+    let id2 = cluster_start_invoke_connection(cl, s2, "c1", "Result", [bsignalr_server.EncodedArg.from_str("test")])?
+    assert id1 != id2
+    cluster_set_connection_result(cl, s1, "c1", id1, .Value { value: bsignalr_server.json_payload<i64>(1) })?
+    cluster_set_connection_result(cl, s1, "c1", id2, .Value { value: bsignalr_server.json_payload<i64>(2) })?
+    let .Some(.Ok(p1)) = cluster_take_invocation_result(cl, s1, id1) else { assert false; return }
+    let .Some(.Ok(p2)) = cluster_take_invocation_result(cl, s2, id2) else { assert false; return }
+    assert (p1.decode_json<i64>()?) == 1
+    assert (p2.decode_json<i64>()?) == 2
+}
+
+test "cf scaleout 22 connection does not exist fails invoke" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let res: Result<str, bsignalr_cloudflare.CloudflareError> = try {
+        Result.Ok(cluster_start_invoke_connection(cl, s1, "non-existent", "Result", [bsignalr_server.EncodedArg.from_str("test")])?)
+    } catch {
+        e => Result.Err(e)
+    }
+    assert res is .Err(.Server { error: .ConnectionNotFound { .. } })
+}
+
+test "cf scaleout 23 client return result across shards wrong type errors" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("c1").connection)?
+    let inv_id = cluster_start_invoke_connection(cl, s2, "c1", "Result", [bsignalr_server.EncodedArg.from_str("test")])?
+    cluster_set_connection_result(cl, s1, "c1", inv_id, .Value { value: bsignalr_server.json_payload("not-an-int") })?
+    let .Some(.Ok(payload)) = cluster_take_invocation_result(cl, s2, inv_id) else { assert false; return }
+    let dec: Result<i64, bsignalr_protocol.ProtocolError> = try {
+        Result.Ok(payload.decode_json<i64>()?)
+    } catch {
+        e => Result.Err(e)
+    }
+    assert dec.is_err()
+}
+
+test "multi shard groups users and cross shard results survive full cluster hibernation" {
+    let cl = new_cluster()?
+    defer std.sync.Shared.release_mutex(move cl)
+    let s1 = add_shard(cl)?
+    let s2 = add_shard(cl)?
+    cluster_connect(cl, s1, bsignalr_server.TestClient.with_id("hib-c1").with_user("alice").connection)?
+    cluster_connect(cl, s2, bsignalr_server.TestClient.with_id("hib-c2").with_user("alice").connection)?
+    cluster_add_to_group(cl, s2, "hib-c1", "global-room")?
+    cluster_add_to_group(cl, s1, "hib-c2", "global-room")?
+
+    // SIMULATE HIBERNATION OF ALL SHARDS + SIGNALR COORDINATOR DO.
+    cl.with_mutex { mut c => c.simulate_hibernation_all() }
+
+    // Group broadcast across hibernated shards & coordinator.
+    cluster_send_group(cl, s1, "global-room", "AfterSleep", [bsignalr_server.EncodedArg.from_str("ok")])?
+    let .Some(g1) = cl.with_mutex { mut c => c.try_read_any("hib-c1") } else { assert false; return }
+    let .Some(g2) = cl.with_mutex { mut c => c.try_read_any("hib-c2") } else { assert false; return }
+    let ig1 = bsignalr_server.decode_json_invocation(g1)?
+    let ig2 = bsignalr_server.decode_json_invocation(g2)?
+    assert ig1.target == "AfterSleep" && ig2.target == "AfterSleep"
+    assert (ig1.arguments[0].decode_json<str>()?) == "ok"
+    assert (ig2.arguments[0].decode_json<str>()?) == "ok"
+
+    // User broadcast across hibernated shards.
+    cluster_send_user(cl, s2, "alice", "UserWake", [bsignalr_server.EncodedArg.from_i64(7)])?
+    let .Some(u1) = cl.with_mutex { mut c => c.try_read_any("hib-c1") } else { assert false; return }
+    let .Some(u2) = cl.with_mutex { mut c => c.try_read_any("hib-c2") } else { assert false; return }
+    let iu1 = bsignalr_server.decode_json_invocation(u1)?
+    let iu2 = bsignalr_server.decode_json_invocation(u2)?
+    assert iu1.target == "UserWake" && iu2.target == "UserWake"
+    assert (iu1.arguments[0].decode_json<i64>()?) == 7
+    assert (iu2.arguments[0].decode_json<i64>()?) == 7
+
+    // Cross-shard InvokeConnection where target shard reconstructs from SQLite BEFORE reply!
+    let inv_id = cluster_start_invoke_connection(cl, s2, "hib-c1", "Ask", [bsignalr_server.EncodedArg.from_str("q")])?
+    let .Some(ask_frame) = cl.with_mutex { mut c => c.try_read_any("hib-c1") } else { assert false; return }
+    let ask_dec = bsignalr_server.decode_json_invocation(ask_frame)?
+    assert ask_dec.invocation_id == .Some(inv_id.clone())
+
+    // Drop target shard's manager and construct a fresh handle over its surviving SQLite DB!
+    let fresh_local = bsignalr_cloudflare.DoLocalLifetimeManager.new(bsignalr_cloudflare.SqliteHubStore.handle())
+    let fresh_s1 = bsignalr_cloudflare.MultiShardCloudflareLifetimeManager.new(move fresh_local)
+    provide {
+        ClusterShardStateLayer(cl, s1),
+        ClusterShardSqlLayer(cl, s1),
+        ClusterShardClientLayer(cl),
+    } {
+        fresh_s1.set_connection_result(
+            "hib-c1",
+            inv_id,
+            .Value { value: bsignalr_server.json_payload<i64>(99) },
+        )?
+    }
+    let .Some(.Ok(res_payload)) = cluster_take_invocation_result(cl, s2, inv_id) else { assert false; return }
+    assert (res_payload.decode_json<i64>()?) == 99
+}

@@ -1,0 +1,1137 @@
+namespace bsignalr_cloudflare
+
+// Multi-shard Durable Objects coordination: `SignalRCoordinatorCore` (SQLite shard directory
+// using `signalr_shards` + fan-out) and `MultiShardCloudflareLifetimeManager` (full cross-shard
+// lifetime manager with local fast-path, minimal `0 -> 1` / `1 -> 0` coordinator notifications,
+// fault isolation, and durable cross-shard `InvokeConnection` / `DeliverClientResult`).
+
+/// Default TTL in milliseconds for durable cross-shard pending client-result entries in SQLite.
+pub const DEFAULT_CROSS_SHARD_RESULT_TTL_MS: i64 = 60000
+
+/// Internal command sent to `SignalRCoordinatorDO` over `https://signalr.internal/__coordinator`.
+@derive(Eq, Show)
+pub enum CoordinatorCommand {
+    RegisterShard { shard_id: str }
+    UnregisterShard { shard_id: str }
+    RegisterConnection { conn_id: str, shard_id: str, user_id: Option<str> }
+    UnregisterConnection {
+        conn_id: str
+        shard_id: str
+        user_id: Option<str>
+        last_for_user_on_shard: bool
+        emptied_groups: Vec<str>
+    }
+    JoinGroup { group: str, shard_id: str }
+    LeaveGroup { group: str, shard_id: str }
+    ListAllShards
+    ShardsForGroup { group: str }
+    ShardsForGroups { groups: Vec<str> }
+    ShardsForUser { user_id: str }
+    ShardsForUsers { user_ids: Vec<str> }
+    ShardForConnection { conn_id: str }
+    Fanout { command: HubControlCommand }
+}
+
+/// Response returned by `SignalRCoordinatorDO`.
+@derive(Eq, Show)
+pub enum CoordinatorResponse {
+    Ok
+    Shards { shards: Vec<str> }
+    Shard { shard: Option<str> }
+    Error { message: str }
+}
+
+/// Encodes a `CoordinatorCommand` to JSON text.
+pub fn CoordinatorCommand.to_json(command: CoordinatorCommand) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    match command {
+        .RegisterShard { shard_id } => {
+            w.field_str("cmd", "register_shard")
+            w.field_str("shard_id", shard_id)
+        }
+        .UnregisterShard { shard_id } => {
+            w.field_str("cmd", "unregister_shard")
+            w.field_str("shard_id", shard_id)
+        }
+        .RegisterConnection { conn_id, shard_id, user_id } => {
+            w.field_str("cmd", "register_connection")
+            w.field_str("conn_id", conn_id)
+            w.field_str("shard_id", shard_id)
+            if user_id is .Some(uid) {
+                w.field_str("user_id", uid)
+            }
+        }
+        .UnregisterConnection { conn_id, shard_id, user_id, last_for_user_on_shard, emptied_groups } => {
+            w.field_str("cmd", "unregister_connection")
+            w.field_str("conn_id", conn_id)
+            w.field_str("shard_id", shard_id)
+            if user_id is .Some(uid) {
+                w.field_str("user_id", uid)
+            }
+            w.field_bool("last_for_user_on_shard", last_for_user_on_shard)
+            if !emptied_groups.is_empty() {
+                w.key("emptied_groups")
+                w.begin_array()
+                for i in 0..emptied_groups.len() {
+                    w.str(emptied_groups[i])
+                }
+                w.end_array()
+            }
+        }
+        .JoinGroup { group, shard_id } => {
+            w.field_str("cmd", "join_group")
+            w.field_str("group", group)
+            w.field_str("shard_id", shard_id)
+        }
+        .LeaveGroup { group, shard_id } => {
+            w.field_str("cmd", "leave_group")
+            w.field_str("group", group)
+            w.field_str("shard_id", shard_id)
+        }
+        .ListAllShards => w.field_str("cmd", "list_all_shards")
+        .ShardsForGroup { group } => {
+            w.field_str("cmd", "shards_for_group")
+            w.field_str("group", group)
+        }
+        .ShardsForGroups { groups } => {
+            w.field_str("cmd", "shards_for_groups")
+            w.key("groups")
+            w.begin_array()
+            for i in 0..groups.len() {
+                w.str(groups[i])
+            }
+            w.end_array()
+        }
+        .ShardsForUser { user_id } => {
+            w.field_str("cmd", "shards_for_user")
+            w.field_str("user_id", user_id)
+        }
+        .ShardsForUsers { user_ids } => {
+            w.field_str("cmd", "shards_for_users")
+            w.key("user_ids")
+            w.begin_array()
+            for i in 0..user_ids.len() {
+                w.str(user_ids[i])
+            }
+            w.end_array()
+        }
+        .ShardForConnection { conn_id } => {
+            w.field_str("cmd", "shard_for_connection")
+            w.field_str("conn_id", conn_id)
+        }
+        .Fanout { command: inner } => {
+            w.field_str("cmd", "fanout")
+            w.key("command")
+            write_hub_control_command_json(mut w, inner)
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn parse_coord_str_vec(c: std.json.Cursor) -> Vec<str> fails { CloudflareError } {
+    let out: Vec<str> = []
+    let cur = c
+    while true {
+        let eo = try { cur.next_elem()? } catch { e => fail .Serialization { message: e.format() } }
+        let .Some(elem) = eo else { break }
+        out.push(try { elem.as_str()? } catch { e => fail .Serialization { message: e.format() } })
+    }
+    out
+}
+
+/// Decodes a `CoordinatorCommand` from JSON text.
+pub fn CoordinatorCommand.from_json(json_text: str) -> CoordinatorCommand fails { CloudflareError } {
+    let bytes = std.bytes.of_str(json_text)
+    let outer = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { outer.next_doc()? } catch { e => fail .Serialization { message: e.format() } }
+    let .Some(doc) = doc_opt else { fail .Serialization { message: "empty CoordinatorCommand JSON" } }
+    let cmd: str = ""
+    let shard_id: str = ""
+    let conn_id: str = ""
+    let group: str = ""
+    let user_id: Option<str> = .None
+    let last_for_user = false
+    let emptied_groups: Vec<str> = []
+    let groups: Vec<str> = []
+    let user_ids: Vec<str> = []
+    let inner_cmd: Option<HubControlCommand> = .None
+    let cur = doc
+    while true {
+        let fo = try { cur.next_field()? } catch { e => fail .Serialization { message: e.format() } }
+        let .Some(f) = fo else { break }
+        let key = try { std.json.key_str(f.key_raw)? } catch { e => fail .Serialization { message: e.format() } }
+        let vk = try { f.value.kind()? } catch { e => fail .Serialization { message: e.format() } }
+        if key == "cmd" {
+            cmd = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "shard_id" {
+            shard_id = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "conn_id" {
+            conn_id = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "group" {
+            group = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "user_id" && vk == .Str {
+            user_id = .Some(try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } })
+        } else if key == "last_for_user_on_shard" {
+            last_for_user = try { f.value.as_bool()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "emptied_groups" {
+            emptied_groups = parse_coord_str_vec(f.value)?
+        } else if key == "groups" {
+            groups = parse_coord_str_vec(f.value)?
+        } else if key == "user_ids" {
+            user_ids = parse_coord_str_vec(f.value)?
+        } else if key == "command" {
+            inner_cmd = .Some(parse_hub_control_command_cursor(f.value)?)
+        }
+    }
+    match cmd {
+        "register_shard" => .RegisterShard { shard_id }
+        "unregister_shard" => .UnregisterShard { shard_id }
+        "register_connection" => .RegisterConnection { conn_id, shard_id, user_id }
+        "unregister_connection" => .UnregisterConnection {
+            conn_id
+            shard_id
+            user_id
+            last_for_user_on_shard: last_for_user
+            emptied_groups
+        }
+        "join_group" => .JoinGroup { group, shard_id }
+        "leave_group" => .LeaveGroup { group, shard_id }
+        "list_all_shards" => .ListAllShards
+        "shards_for_group" => .ShardsForGroup { group }
+        "shards_for_groups" => .ShardsForGroups { groups }
+        "shards_for_user" => .ShardsForUser { user_id: user_id ?? "" }
+        "shards_for_users" => .ShardsForUsers { user_ids }
+        "shard_for_connection" => .ShardForConnection { conn_id }
+        "fanout" => {
+            let .Some(inner) = inner_cmd else {
+                fail .Serialization { message: "missing command in Fanout" }
+            }
+            .Fanout { command: inner }
+        }
+        other => fail .Serialization { message: "unknown CoordinatorCommand '$other'" }
+    }
+}
+
+/// Encodes a `CoordinatorResponse` to JSON text.
+pub fn CoordinatorResponse.to_json(resp: CoordinatorResponse) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    match resp {
+        .Ok => w.field_str("status", "ok")
+        .Shards { shards } => {
+            w.field_str("status", "shards")
+            w.key("shards")
+            w.begin_array()
+            for i in 0..shards.len() {
+                w.str(shards[i])
+            }
+            w.end_array()
+        }
+        .Shard { shard } => {
+            w.field_str("status", "shard")
+            match shard {
+                .Some(s) => w.field_str("shard", s)
+                .None => w.field_null("shard")
+            }
+        }
+        .Error { message } => {
+            w.field_str("status", "error")
+            w.field_str("message", message)
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes a `CoordinatorResponse` from JSON text.
+pub fn CoordinatorResponse.from_json(json_text: str) -> CoordinatorResponse fails { CloudflareError } {
+    let bytes = std.bytes.of_str(json_text)
+    let outer = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { outer.next_doc()? } catch { e => fail .Serialization { message: e.format() } }
+    let .Some(doc) = doc_opt else { fail .Serialization { message: "empty CoordinatorResponse JSON" } }
+    let status: str = ""
+    let shards: Vec<str> = []
+    let shard: Option<str> = .None
+    let message: str = ""
+    let cur = doc
+    while true {
+        let fo = try { cur.next_field()? } catch { e => fail .Serialization { message: e.format() } }
+        let .Some(f) = fo else { break }
+        let key = try { std.json.key_str(f.key_raw)? } catch { e => fail .Serialization { message: e.format() } }
+        let vk = try { f.value.kind()? } catch { e => fail .Serialization { message: e.format() } }
+        if key == "status" {
+            status = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        } else if key == "shards" {
+            shards = parse_coord_str_vec(f.value)?
+        } else if key == "shard" && vk == .Str {
+            shard = .Some(try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } })
+        } else if key == "message" {
+            message = try { f.value.as_str()? } catch { e => fail .Serialization { message: e.format() } }
+        }
+    }
+    match status {
+        "ok" => .Ok
+        "shards" => .Shards { shards }
+        "shard" => .Shard { shard }
+        "error" => .Error { message }
+        other => fail .Serialization { message: "unknown CoordinatorResponse '$other'" }
+    }
+}
+
+/// Hibernation-safe SQLite-backed directory and fan-out coordinator (`SignalRCoordinatorDO` core).
+/// Persists shards (`signalr_shards`), connections, group->shard, and user->shard indices strictly
+/// in SQLite so coordinator hibernation loses zero routing state.
+@derive(Copy)
+pub struct SignalRCoordinatorCore {
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates a `SignalRCoordinatorCore` and initializes its directory schema idempotently.
+pub fn SignalRCoordinatorCore.new() -> SignalRCoordinatorCore needs { DoSqlStorage } fails { CloudflareError } {
+    SignalRCoordinatorCore.with_sip_key(bsignalr_server.default_sip_key())?
+}
+
+/// Creates a `SignalRCoordinatorCore` with an explicit `SipKey`.
+pub fn SignalRCoordinatorCore.with_sip_key(
+    sip_key: std.crypto.SipKey,
+) -> SignalRCoordinatorCore needs { DoSqlStorage } fails { CloudflareError } {
+    let core = SignalRCoordinatorCore { sip_key }
+    core.init_schema()?
+    core
+}
+
+/// Creates a `SignalRCoordinatorCore` handle without re-running DDL.
+pub fn SignalRCoordinatorCore.handle(sip_key: std.crypto.SipKey) -> SignalRCoordinatorCore {
+    SignalRCoordinatorCore { sip_key }
+}
+
+/// Initializes coordinator SQLite directory tables idempotently.
+pub fn SignalRCoordinatorCore.init_schema(
+    c: SignalRCoordinatorCore,
+) needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = c
+    let _ = DoSqlStorage.exec(SQL_CREATE_SHARDS, [])?
+    let _ = DoSqlStorage.exec(
+        "CREATE TABLE IF NOT EXISTS coord_connections (connection_id TEXT PRIMARY KEY, shard_id TEXT NOT NULL, user_id TEXT) WITHOUT ROWID",
+        [],
+    )?
+    let _ = DoSqlStorage.exec(
+        "CREATE INDEX IF NOT EXISTS idx_coord_connections_shard ON coord_connections (shard_id)",
+        [],
+    )?
+    let _ = DoSqlStorage.exec(
+        "CREATE TABLE IF NOT EXISTS coord_group_shards (group_name TEXT NOT NULL, shard_id TEXT NOT NULL, PRIMARY KEY (group_name, shard_id)) WITHOUT ROWID",
+        [],
+    )?
+    let _ = DoSqlStorage.exec(
+        "CREATE TABLE IF NOT EXISTS coord_user_shards (user_id TEXT NOT NULL, shard_id TEXT NOT NULL, PRIMARY KEY (user_id, shard_id)) WITHOUT ROWID",
+        [],
+    )?
+}
+
+/// Handles a non-fanout `CoordinatorCommand` against SQLite.
+pub fn SignalRCoordinatorCore.handle_directory_command(
+    c: SignalRCoordinatorCore,
+    command: CoordinatorCommand,
+) -> CoordinatorResponse needs { DoSqlStorage } fails { CloudflareError } {
+    match command {
+        .RegisterShard { shard_id } => {
+            let _ = DoSqlStorage.exec(
+                "INSERT OR IGNORE INTO signalr_shards (shard_id) VALUES (?)",
+                [.Text { value: shard_id.clone() }],
+            )?
+            .Ok
+        }
+        .UnregisterShard { shard_id } => {
+            let _ = DoSqlStorage.exec(
+                "DELETE FROM coord_connections WHERE shard_id = ?",
+                [.Text { value: shard_id.clone() }],
+            )?
+            let _ = DoSqlStorage.exec(
+                "DELETE FROM coord_group_shards WHERE shard_id = ?",
+                [.Text { value: shard_id.clone() }],
+            )?
+            let _ = DoSqlStorage.exec(
+                "DELETE FROM coord_user_shards WHERE shard_id = ?",
+                [.Text { value: shard_id.clone() }],
+            )?
+            let _ = DoSqlStorage.exec(
+                "DELETE FROM signalr_shards WHERE shard_id = ?",
+                [.Text { value: shard_id.clone() }],
+            )?
+            .Ok
+        }
+        .RegisterConnection { conn_id, shard_id, user_id } => {
+            let _ = DoSqlStorage.exec(
+                "INSERT OR IGNORE INTO signalr_shards (shard_id) VALUES (?)",
+                [.Text { value: shard_id.clone() }],
+            )?
+            let _ = DoSqlStorage.exec(
+                "INSERT OR REPLACE INTO coord_connections (connection_id, shard_id, user_id) VALUES (?, ?, ?)",
+                [
+                    .Text { value: conn_id.clone() },
+                    .Text { value: shard_id.clone() },
+                    SqlValue.opt_text(user_id),
+                ],
+            )?
+            if user_id is .Some(uid) {
+                if !uid.is_empty() {
+                    let _ = DoSqlStorage.exec(
+                        "INSERT OR IGNORE INTO coord_user_shards (user_id, shard_id) VALUES (?, ?)",
+                        [.Text { value: uid.clone() }, .Text { value: shard_id.clone() }],
+                    )?
+                }
+            }
+            .Ok
+        }
+        .UnregisterConnection { conn_id, shard_id, user_id, last_for_user_on_shard, emptied_groups } => {
+            let _ = DoSqlStorage.exec(
+                "DELETE FROM coord_connections WHERE connection_id = ?",
+                [.Text { value: conn_id.clone() }],
+            )?
+            if last_for_user_on_shard {
+                if user_id is .Some(uid) {
+                    let _ = DoSqlStorage.exec(
+                        "DELETE FROM coord_user_shards WHERE user_id = ? AND shard_id = ?",
+                        [.Text { value: uid.clone() }, .Text { value: shard_id.clone() }],
+                    )?
+                }
+            }
+            for i in 0..emptied_groups.len() {
+                let _ = DoSqlStorage.exec(
+                    "DELETE FROM coord_group_shards WHERE group_name = ? AND shard_id = ?",
+                    [.Text { value: emptied_groups[i].clone() }, .Text { value: shard_id.clone() }],
+                )?
+            }
+            .Ok
+        }
+        .JoinGroup { group, shard_id } => {
+            let _ = DoSqlStorage.exec(
+                "INSERT OR IGNORE INTO signalr_shards (shard_id) VALUES (?)",
+                [.Text { value: shard_id.clone() }],
+            )?
+            let _ = DoSqlStorage.exec(
+                "INSERT OR IGNORE INTO coord_group_shards (group_name, shard_id) VALUES (?, ?)",
+                [.Text { value: group.clone() }, .Text { value: shard_id.clone() }],
+            )?
+            .Ok
+        }
+        .LeaveGroup { group, shard_id } => {
+            let _ = DoSqlStorage.exec(
+                "DELETE FROM coord_group_shards WHERE group_name = ? AND shard_id = ?",
+                [.Text { value: group.clone() }, .Text { value: shard_id.clone() }],
+            )?
+            .Ok
+        }
+        .ListAllShards => .Shards { shards: c.list_all_shards()? }
+        .ShardsForGroup { group } => .Shards { shards: c.shards_for_group(group)? }
+        .ShardsForGroups { groups } => .Shards { shards: c.shards_for_groups(groups.view_of())? }
+        .ShardsForUser { user_id } => .Shards { shards: c.shards_for_user(user_id)? }
+        .ShardsForUsers { user_ids } => .Shards { shards: c.shards_for_users(user_ids.view_of())? }
+        .ShardForConnection { conn_id } => .Shard { shard: c.shard_for_connection(conn_id)? }
+        .Fanout { .. } => fail .InvalidConfig {
+            message: "use handle_command for Fanout commands requiring DoShardClient"
+        }
+    }
+}
+
+/// Resolves target shard IDs for a `HubControlCommand` fan-out.
+pub fn SignalRCoordinatorCore.target_shards_for_command(
+    c: SignalRCoordinatorCore,
+    cmd: HubControlCommand,
+) -> Vec<str> needs { DoSqlStorage } fails { CloudflareError } {
+    match cmd {
+        .SendAll { .. } | .SendAllExcept { .. } => c.list_all_shards()?
+        .SendConnection { conn_id, .. }
+        | .AddToGroup { conn_id, .. }
+        | .RemoveFromGroup { conn_id, .. }
+        | .InvokeConnection { conn_id, .. } => {
+            match c.shard_for_connection(conn_id)? {
+                .Some(s) => [s]
+                .None => []
+            }
+        }
+        .SendConnections { conn_ids, .. } => {
+            let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(c.sip_key)
+            for i in 0..conn_ids.len() {
+                if c.shard_for_connection(conn_ids[i])? is .Some(s) {
+                    seen.insert(s, true)
+                }
+            }
+            sorted_secure_set_keys(seen)
+        }
+        .SendGroup { group, .. } | .SendGroupExcept { group, .. } => c.shards_for_group(group)?
+        .SendGroups { groups, .. } => c.shards_for_groups(groups.view_of())?
+        .SendUser { user_id, .. } => c.shards_for_user(user_id)?
+        .SendUsers { user_ids, .. } => c.shards_for_users(user_ids.view_of())?
+        .DeliverClientResult { .. } | .AbortClientResults { .. } => c.list_all_shards()?
+    }
+}
+
+/// Handles any `CoordinatorCommand`, executing `Fanout` through `DoShardClient`.
+pub fn SignalRCoordinatorCore.handle_command(
+    c: SignalRCoordinatorCore,
+    command: CoordinatorCommand,
+) -> CoordinatorResponse needs { DoSqlStorage, DoShardClient } fails { CloudflareError } {
+    match command {
+        .Fanout { command: cmd } => {
+            let targets = c.target_shards_for_command(cmd)?
+            for i in 0..targets.len() {
+                let res: Result<HubControlResponse, CloudflareError> = try {
+                    Result.Ok(DoShardClient.dispatch_to_shard(targets[i].clone(), cmd)?)
+                } catch {
+                    e => Result.Err(e)
+                }
+                let _ = res
+            }
+            .Ok
+        }
+        other => c.handle_directory_command(other)?
+    }
+}
+
+/// Clears all coordinator directory tables.
+pub fn SignalRCoordinatorCore.clear_all(
+    c: SignalRCoordinatorCore,
+) needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = c
+    let _ = DoSqlStorage.exec("DELETE FROM coord_connections", [])?
+    let _ = DoSqlStorage.exec("DELETE FROM coord_group_shards", [])?
+    let _ = DoSqlStorage.exec("DELETE FROM coord_user_shards", [])?
+    let _ = DoSqlStorage.exec("DELETE FROM signalr_shards", [])?
+}
+
+priv fn SignalRCoordinatorCore.list_all_shards(
+    c: SignalRCoordinatorCore,
+) -> Vec<str> needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = c
+    let rows = DoSqlStorage.exec("SELECT shard_id FROM signalr_shards ORDER BY shard_id ASC", [])?
+    extract_text_col0(rows.view_of())
+}
+
+priv fn SignalRCoordinatorCore.shards_for_group(
+    c: SignalRCoordinatorCore,
+    group: str,
+) -> Vec<str> needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = c
+    let rows = DoSqlStorage.exec(
+        "SELECT shard_id FROM coord_group_shards WHERE group_name = ? ORDER BY shard_id ASC",
+        [.Text { value: group.clone() }],
+    )?
+    extract_text_col0(rows.view_of())
+}
+
+priv fn SignalRCoordinatorCore.shards_for_groups(
+    c: SignalRCoordinatorCore,
+    groups: [str],
+) -> Vec<str> needs { DoSqlStorage } fails { CloudflareError } {
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(c.sip_key)
+    for i in 0..groups.len() {
+        let found = c.shards_for_group(groups[i])?
+        for j in 0..found.len() {
+            seen.insert(found[j].clone(), true)
+        }
+    }
+    sorted_secure_set_keys(seen)
+}
+
+priv fn SignalRCoordinatorCore.shards_for_user(
+    c: SignalRCoordinatorCore,
+    user_id: str,
+) -> Vec<str> needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = c
+    let rows = DoSqlStorage.exec(
+        "SELECT shard_id FROM coord_user_shards WHERE user_id = ? ORDER BY shard_id ASC",
+        [.Text { value: user_id.clone() }],
+    )?
+    extract_text_col0(rows.view_of())
+}
+
+priv fn SignalRCoordinatorCore.shards_for_users(
+    c: SignalRCoordinatorCore,
+    user_ids: [str],
+) -> Vec<str> needs { DoSqlStorage } fails { CloudflareError } {
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(c.sip_key)
+    for i in 0..user_ids.len() {
+        let found = c.shards_for_user(user_ids[i])?
+        for j in 0..found.len() {
+            seen.insert(found[j].clone(), true)
+        }
+    }
+    sorted_secure_set_keys(seen)
+}
+
+priv fn SignalRCoordinatorCore.shard_for_connection(
+    c: SignalRCoordinatorCore,
+    conn_id: str,
+) -> Option<str> needs { DoSqlStorage } fails { CloudflareError } {
+    let _ = c
+    let rows = DoSqlStorage.exec(
+        "SELECT shard_id FROM coord_connections WHERE connection_id = ?",
+        [.Text { value: conn_id.clone() }],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    match rows[0].first() {
+        .Some(.Text { value }) => .Some(value)
+        _ => .None
+    }
+}
+
+/// Multi-shard Durable Objects lifetime manager coordinating across shards via
+/// `SignalRCoordinatorDO` and inter-DO `/__dispatch` fan-out.
+pub struct MultiShardCloudflareLifetimeManager {
+    pub local: DoLocalLifetimeManager
+    priv result_ttl_ms: i64
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates a `MultiShardCloudflareLifetimeManager` wrapping `local`.
+pub fn MultiShardCloudflareLifetimeManager.new(
+    move local: DoLocalLifetimeManager,
+) -> MultiShardCloudflareLifetimeManager {
+    MultiShardCloudflareLifetimeManager.with_sip_key(move local, bsignalr_server.default_sip_key())
+}
+
+/// Creates a `MultiShardCloudflareLifetimeManager` with an explicit `SipKey`.
+pub fn MultiShardCloudflareLifetimeManager.with_sip_key(
+    move local: DoLocalLifetimeManager,
+    sip_key: std.crypto.SipKey,
+) -> MultiShardCloudflareLifetimeManager {
+    MultiShardCloudflareLifetimeManager {
+        local
+        result_ttl_ms: DEFAULT_CROSS_SHARD_RESULT_TTL_MS
+        sip_key
+    }
+}
+
+/// Sets the TTL in milliseconds for cross-shard pending client results.
+pub fn MultiShardCloudflareLifetimeManager.set_result_ttl_ms(
+    mut m: MultiShardCloudflareLifetimeManager,
+    ttl_ms: i64,
+) {
+    m.result_ttl_ms = if ttl_ms < 1 { 1 } else { ttl_ms }
+}
+
+/// Returns this shard's logical identifier.
+pub fn MultiShardCloudflareLifetimeManager.shard_id(
+    m: MultiShardCloudflareLifetimeManager,
+) -> str needs { DoState } {
+    let _ = m
+    DoState.shard_id()
+}
+
+priv fn MultiShardCloudflareLifetimeManager.query_shards(
+    m: MultiShardCloudflareLifetimeManager,
+    cmd: CoordinatorCommand,
+) -> Vec<str> needs { DoShardClient } fails { CloudflareError } {
+    let _ = m
+    match DoShardClient.dispatch_to_coordinator(cmd)? {
+        .Shards { shards } => shards
+        .Shard { shard } => match shard { .Some(s) => [s], .None => [] }
+        .Ok => []
+        .Error { message } => fail .Dispatch { message }
+    }
+}
+
+priv fn MultiShardCloudflareLifetimeManager.fanout_remote_shards(
+    m: MultiShardCloudflareLifetimeManager,
+    target_shards: [str],
+    cmd: HubControlCommand,
+) needs { DoState, DoShardClient } {
+    let _ = m
+    let my_shard = DoState.shard_id()
+    for i in 0..target_shards.len() {
+        let target = target_shards[i].clone()
+        if target == my_shard {
+            continue
+        }
+        // Per-shard fault isolation: one unreachable remote shard must never throw.
+        let res: Result<HubControlResponse, CloudflareError> = try {
+            Result.Ok(DoShardClient.dispatch_to_shard(target, cmd)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        let _ = res
+    }
+}
+
+/// Handles an incoming internal `/__dispatch` `HubControlCommand` targeted at this shard.
+pub fn MultiShardCloudflareLifetimeManager.handle_internal_dispatch(
+    mut m: MultiShardCloudflareLifetimeManager,
+    command: HubControlCommand,
+) -> HubControlResponse needs { DoState, DoSqlStorage, DoShardClient } fails { CloudflareError } {
+    match command {
+        .AddToGroup { conn_id, group } => {
+            let .Some(t) = m.local.add_local_to_group(conn_id, group)? else {
+                return .ConnectionNotFound
+            }
+            if t.became_non_empty {
+                let res: Result<CoordinatorResponse, CloudflareError> = try {
+                    Result.Ok(DoShardClient.dispatch_to_coordinator(.JoinGroup {
+                        group: group.clone()
+                        shard_id: DoState.shard_id()
+                    })?)
+                } catch {
+                    e => Result.Err(e)
+                }
+                let _ = res
+            }
+            .GroupUpdated {
+                became_non_empty: t.became_non_empty
+                became_empty: t.became_empty
+            }
+        }
+        .RemoveFromGroup { conn_id, group } => {
+            let .Some(t) = m.local.remove_local_from_group(conn_id, group)? else {
+                return .ConnectionNotFound
+            }
+            if t.became_empty {
+                let res: Result<CoordinatorResponse, CloudflareError> = try {
+                    Result.Ok(DoShardClient.dispatch_to_coordinator(.LeaveGroup {
+                        group: group.clone()
+                        shard_id: DoState.shard_id()
+                    })?)
+                } catch {
+                    e => Result.Err(e)
+                }
+                let _ = res
+            }
+            .GroupUpdated {
+                became_non_empty: t.became_non_empty
+                became_empty: t.became_empty
+            }
+        }
+        .InvokeConnection { conn_id, invocation_id, origin_shard, method, args } => {
+            if !m.local.has_connection(conn_id) {
+                return .ConnectionNotFound
+            }
+            let expires_at_ms = sat_add_i64(DoState.now_epoch_ms(), m.result_ttl_ms)
+            m.local.store.insert_pending_result(
+                invocation_id,
+                conn_id,
+                origin_shard,
+                expires_at_ms,
+            )?
+            let send_res: Result<bool, CloudflareError> = try {
+                Result.Ok(m.local.send_local_client_invocation(
+                    conn_id,
+                    invocation_id,
+                    method,
+                    args.view_of(),
+                )?)
+            } catch {
+                e => Result.Err(e)
+            }
+            match send_res {
+                .Ok(true) => .Delivered
+                .Ok(false) => {
+                    let _: Result<(), CloudflareError> = try { m.local.store.delete_pending_result(invocation_id)?; Result.Ok(()) } catch { e => Result.Err(e) }
+                    .ConnectionNotFound
+                }
+                .Err(err) => {
+                    let _: Result<(), CloudflareError> = try { m.local.store.delete_pending_result(invocation_id)?; Result.Ok(()) } catch { e => Result.Err(e) }
+                    .Error { message: cloudflare_error_message(err) }
+                }
+            }
+        }
+        other => handle_local_internal_dispatch(mut m.local, other)?
+    }
+}
+
+/// Registers a newly connected connection locally and in `SignalRCoordinatorDO`.
+pub fn MultiShardCloudflareLifetimeManager.on_connected(
+    mut m: MultiShardCloudflareLifetimeManager,
+    conn: bsignalr_server.HubConnectionContext,
+) needs { DoState, DoSqlStorage, DoShardClient } fails { CloudflareError } {
+    let cid = conn.connection_id.clone()
+    let user_id = conn.user_identifier.clone()
+    m.local.on_connected(conn)?
+    let _ = DoShardClient.dispatch_to_coordinator(.RegisterConnection {
+        conn_id: cid
+        shard_id: DoState.shard_id()
+        user_id
+    })?
+}
+
+/// Disconnects a connection locally, updates coordinator on `1 -> 0` transitions, and notifies
+/// remote origin shards to abort pending client results.
+pub fn MultiShardCloudflareLifetimeManager.on_disconnected(
+    mut m: MultiShardCloudflareLifetimeManager,
+    conn_id: str,
+    user_id: Option<str>,
+) needs { DoState, DoSqlStorage, DoShardClient } fails { CloudflareError } {
+    let pair = m.local.cleanup_disconnected(conn_id)?
+    let emptied_groups = pair.0
+    let pending_origins = pair.1
+    let last_for_user = match user_id {
+        .Some(uid) => m.local.local_user_connection_count(uid) == 0
+        .None => false
+    }
+    let reg_res: Result<CoordinatorResponse, CloudflareError> = try {
+        Result.Ok(DoShardClient.dispatch_to_coordinator(.UnregisterConnection {
+            conn_id: conn_id.clone()
+            shard_id: DoState.shard_id()
+            user_id: user_id.clone()
+            last_for_user_on_shard: last_for_user
+            emptied_groups
+        })?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let _ = reg_res
+    for i in 0..pending_origins.len() {
+        let abort_res: Result<HubControlResponse, CloudflareError> = try {
+            Result.Ok(DoShardClient.dispatch_to_shard(
+                pending_origins[i].clone(),
+                .AbortClientResults { conn_id: conn_id.clone() },
+            )?)
+        } catch {
+            e => Result.Err(e)
+        }
+        let _ = abort_res
+    }
+}
+
+/// Broadcasts `method(args)` across all shards.
+pub fn MultiShardCloudflareLifetimeManager.send_all(
+    mut m: MultiShardCloudflareLifetimeManager,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoState, DoSqlStorage, DoShardClient } fails { CloudflareError } {
+    let shards = m.query_shards(.ListAllShards)?
+    m.local.send_all(method, args)
+    m.fanout_remote_shards(shards.view_of(), .SendAll {
+        method: method.clone()
+        args: bsignalr_server.clone_encoded_args(args)
+    })
+}
+
+/// Broadcasts `method(args)` across all shards excluding `excluded`.
+pub fn MultiShardCloudflareLifetimeManager.send_all_except(
+    mut m: MultiShardCloudflareLifetimeManager,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+    excluded: [str],
+) needs { DoState, DoSqlStorage, DoShardClient } fails { CloudflareError } {
+    let shards = m.query_shards(.ListAllShards)?
+    m.local.send_all_except(method, args, excluded)
+    m.fanout_remote_shards(shards.view_of(), .SendAllExcept {
+        method: method.clone()
+        args: bsignalr_server.clone_encoded_args(args)
+        excluded: bsignalr_protocol.clone_str_vec(excluded)
+    })
+}
+
+/// Sends `method(args)` to `conn_id` using a zero-coordinator local fast-path when hosted locally.
+pub fn MultiShardCloudflareLifetimeManager.send_connection(
+    mut m: MultiShardCloudflareLifetimeManager,
+    conn_id: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoState, DoSqlStorage, DoShardClient } fails { CloudflareError } {
+    // Local fast-path: bypasses coordinator/backplane publish (Scaleout spec 12/23!).
+    if m.local.has_connection(conn_id) {
+        m.local.send_connection(conn_id, method, args)
+        return
+    }
+    let shards = m.query_shards(.ShardForConnection { conn_id: conn_id.clone() })?
+    m.fanout_remote_shards(shards.view_of(), .SendConnection {
+        conn_id: conn_id.clone()
+        method: method.clone()
+        args: bsignalr_server.clone_encoded_args(args)
+    })
+}
+
+/// Sends `method(args)` to multiple connections, keeping local IDs on the local fast-path.
+pub fn MultiShardCloudflareLifetimeManager.send_connections(
+    mut m: MultiShardCloudflareLifetimeManager,
+    conn_ids: [str],
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoState, DoSqlStorage, DoShardClient } {
+    let local_ids: Vec<str> = []
+    let remote_ids: Vec<str> = []
+    for i in 0..conn_ids.len() {
+        let cid = conn_ids[i].clone()
+        if m.local.has_connection(cid) {
+            local_ids.push(cid)
+        } else {
+            remote_ids.push(cid)
+        }
+    }
+    if !local_ids.is_empty() {
+        m.local.send_connections(local_ids.view_of(), method, args)
+    }
+    if !remote_ids.is_empty() {
+        let target_set: std.SecureMap<str, bool> = std.SecureMap.with_key(m.sip_key)
+        for i in 0..remote_ids.len() {
+            let qr: Result<Vec<str>, CloudflareError> = try {
+                Result.Ok(m.query_shards(.ShardForConnection { conn_id: remote_ids[i].clone() })?)
+            } catch {
+                e => Result.Err(e)
+            }
+            if qr is .Ok(found) {
+                for j in 0..found.len() {
+                    target_set.insert(found[j].clone(), true)
+                }
+            }
+        }
+        let targets = sorted_secure_set_keys(target_set)
+        m.fanout_remote_shards(targets.view_of(), .SendConnections {
+            conn_ids: remote_ids
+            method: method.clone()
+            args: bsignalr_server.clone_encoded_args(args)
+        })
+    }
+}
+
+/// Sends `method(args)` to all members of `group` across all hosting shards.
+pub fn MultiShardCloudflareLifetimeManager.send_group(
+    mut m: MultiShardCloudflareLifetimeManager,
+    group: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoState, DoSqlStorage, DoShardClient } fails { CloudflareError } {
+    let shards = m.query_shards(.ShardsForGroup { group: group.clone() })?
+    m.local.send_group(group, method, args)?
+    m.fanout_remote_shards(shards.view_of(), .SendGroup {
+        group: group.clone()
+        method: method.clone()
+        args: bsignalr_server.clone_encoded_args(args)
+    })
+}
+
+/// Sends `method(args)` to all members of `group` except `excluded` across all hosting shards.
+pub fn MultiShardCloudflareLifetimeManager.send_group_except(
+    mut m: MultiShardCloudflareLifetimeManager,
+    group: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+    excluded: [str],
+) needs { DoState, DoSqlStorage, DoShardClient } fails { CloudflareError } {
+    let shards = m.query_shards(.ShardsForGroup { group: group.clone() })?
+    m.local.send_group_except(group, method, args, excluded)?
+    m.fanout_remote_shards(shards.view_of(), .SendGroupExcept {
+        group: group.clone()
+        method: method.clone()
+        args: bsignalr_server.clone_encoded_args(args)
+        excluded: bsignalr_protocol.clone_str_vec(excluded)
+    })
+}
+
+/// Sends `method(args)` to all members of any of `groups` across all hosting shards.
+pub fn MultiShardCloudflareLifetimeManager.send_groups(
+    mut m: MultiShardCloudflareLifetimeManager,
+    groups: [str],
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoState, DoSqlStorage, DoShardClient } fails { CloudflareError } {
+    let shards = m.query_shards(.ShardsForGroups { groups: bsignalr_protocol.clone_str_vec(groups) })?
+    m.local.send_groups(groups, method, args)?
+    m.fanout_remote_shards(shards.view_of(), .SendGroups {
+        groups: bsignalr_protocol.clone_str_vec(groups)
+        method: method.clone()
+        args: bsignalr_server.clone_encoded_args(args)
+    })
+}
+
+/// Sends `method(args)` to all connections belonging to `user_id` across all hosting shards.
+pub fn MultiShardCloudflareLifetimeManager.send_user(
+    mut m: MultiShardCloudflareLifetimeManager,
+    user_id: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoState, DoSqlStorage, DoShardClient } fails { CloudflareError } {
+    let shards = m.query_shards(.ShardsForUser { user_id: user_id.clone() })?
+    m.local.send_user(user_id, method, args)
+    m.fanout_remote_shards(shards.view_of(), .SendUser {
+        user_id: user_id.clone()
+        method: method.clone()
+        args: bsignalr_server.clone_encoded_args(args)
+    })
+}
+
+/// Sends `method(args)` to all connections belonging to any of `user_ids` across all hosting shards.
+pub fn MultiShardCloudflareLifetimeManager.send_users(
+    mut m: MultiShardCloudflareLifetimeManager,
+    user_ids: [str],
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+) needs { DoState, DoSqlStorage, DoShardClient } fails { CloudflareError } {
+    let shards = m.query_shards(.ShardsForUsers { user_ids: bsignalr_protocol.clone_str_vec(user_ids) })?
+    m.local.send_users(user_ids, method, args)
+    m.fanout_remote_shards(shards.view_of(), .SendUsers {
+        user_ids: bsignalr_protocol.clone_str_vec(user_ids)
+        method: method.clone()
+        args: bsignalr_server.clone_encoded_args(args)
+    })
+}
+
+/// Adds `conn_id` to `group`, updating the coordinator strictly on `0 -> 1` transitions.
+pub fn MultiShardCloudflareLifetimeManager.add_to_group(
+    m: MultiShardCloudflareLifetimeManager,
+    conn_id: str,
+    group: str,
+) needs { DoState, DoSqlStorage, DoShardClient } fails { CloudflareError } {
+    if m.local.add_local_to_group(conn_id, group)? is .Some(t) {
+        if t.became_non_empty {
+            let res: Result<CoordinatorResponse, CloudflareError> = try {
+                Result.Ok(DoShardClient.dispatch_to_coordinator(.JoinGroup {
+                    group: group.clone()
+                    shard_id: DoState.shard_id()
+                })?)
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = res
+        }
+        return
+    }
+    let shards = m.query_shards(.ShardForConnection { conn_id: conn_id.clone() })?
+    m.fanout_remote_shards(shards.view_of(), .AddToGroup { conn_id: conn_id.clone(), group: group.clone() })
+}
+
+/// Removes `conn_id` from `group`, updating the coordinator strictly on `1 -> 0` transitions.
+pub fn MultiShardCloudflareLifetimeManager.remove_from_group(
+    m: MultiShardCloudflareLifetimeManager,
+    conn_id: str,
+    group: str,
+) needs { DoState, DoSqlStorage, DoShardClient } fails { CloudflareError } {
+    if m.local.remove_local_from_group(conn_id, group)? is .Some(t) {
+        if t.became_empty {
+            let res: Result<CoordinatorResponse, CloudflareError> = try {
+                Result.Ok(DoShardClient.dispatch_to_coordinator(.LeaveGroup {
+                    group: group.clone()
+                    shard_id: DoState.shard_id()
+                })?)
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = res
+        }
+        return
+    }
+    let shards = m.query_shards(.ShardForConnection { conn_id: conn_id.clone() })?
+    m.fanout_remote_shards(shards.view_of(), .RemoveFromGroup { conn_id: conn_id.clone(), group: group.clone() })
+}
+
+/// Starts a local or cross-shard server-to-client invocation expecting a return value.
+/// Returns the generated unique `invocation_id`.
+pub fn MultiShardCloudflareLifetimeManager.start_invoke_connection(
+    mut m: MultiShardCloudflareLifetimeManager,
+    conn_id: str,
+    method: str,
+    args: [bsignalr_server.EncodedArg],
+    cancel: bsignalr_server.CancellationToken,
+) -> str needs { DoState, DoSqlStorage, DoShardClient } fails { CloudflareError } {
+    if cancel.is_cancelled() {
+        fail from_server_err(.Cancelled)
+    }
+    // Local fast-path: never hits coordinator/backplane.
+    if m.local.has_connection(conn_id) {
+        return m.local.start_invoke_connection(conn_id, method, args, cancel)?
+    }
+    let target_shards = m.query_shards(.ShardForConnection { conn_id: conn_id.clone() })?
+    if target_shards.is_empty() {
+        fail from_server_err(.ConnectionNotFound { connection_id: conn_id.clone() })
+    }
+    let target_shard = target_shards[0].clone()
+    let inv_id = m.local.next_invocation_id()
+    m.local.client_results.add_invocation(
+        conn_id,
+        inv_id,
+        bsignalr_server.ReturnTypeDescriptor.of("Payload"),
+        cancel,
+    )
+    let disp_res: Result<HubControlResponse, CloudflareError> = try {
+        Result.Ok(DoShardClient.dispatch_to_shard(
+            target_shard,
+            .InvokeConnection {
+                conn_id: conn_id.clone()
+                invocation_id: inv_id.clone()
+                origin_shard: DoState.shard_id()
+                method: method.clone()
+                args: bsignalr_server.clone_encoded_args(args)
+            },
+        )?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match disp_res {
+        .Ok(.Delivered) => inv_id
+        .Ok(.ConnectionNotFound) => {
+            m.local.client_results.remove_invocation(inv_id)
+            fail from_server_err(.ConnectionNotFound { connection_id: conn_id.clone() })
+        }
+        .Ok(.Error { message }) => {
+            m.local.client_results.remove_invocation(inv_id)
+            fail .Dispatch { message }
+        }
+        .Ok(_) => inv_id
+        .Err(err) => {
+            m.local.client_results.remove_invocation(inv_id)
+            fail err
+        }
+    }
+}
+
+/// Delivers a client's completion outcome locally or forwards it back to the origin shard recorded
+/// in SQLite `signalr_pending_results` (surviving target DO hibernation!).
+pub fn MultiShardCloudflareLifetimeManager.set_connection_result(
+    mut m: MultiShardCloudflareLifetimeManager,
+    conn_id: str,
+    invocation_id: str,
+    outcome: bsignalr_protocol.CompletionOutcome,
+) needs { DoSqlStorage, DoShardClient } fails { CloudflareError } {
+    if m.local.client_results.try_get_return_type(invocation_id).is_some() {
+        try {
+            m.local.client_results.try_complete_result(conn_id, invocation_id, outcome)?
+        } catch {
+            e => fail from_server_err(e)
+        }
+        return
+    }
+    let .Some(pending) = m.local.store.lookup_pending_result(invocation_id)? else {
+        return
+    }
+    let expected_conn_id = pending.0
+    let origin_shard = pending.1
+    if expected_conn_id != conn_id {
+        fail from_server_err(.InvalidOperation {
+            message: "Connection ID '$conn_id' is not valid for invocation ID '$invocation_id'."
+        })
+    }
+    m.local.store.delete_pending_result(invocation_id)?
+    let wire_outcome = WireCompletionOutcome.from_owned(outcome)
+    let resp = DoShardClient.dispatch_to_shard(
+        origin_shard,
+        .DeliverClientResult {
+            conn_id: conn_id.clone()
+            invocation_id: invocation_id.clone()
+            outcome: wire_outcome
+        },
+    )?
+    if resp is .Error { message } {
+        fail from_server_err(.InvalidOperation { message })
+    }
+}
+
+/// Retrieves and removes a completed client-result outcome from this origin shard.
+pub fn MultiShardCloudflareLifetimeManager.take_invocation_result(
+    mut m: MultiShardCloudflareLifetimeManager,
+    invocation_id: str,
+) -> Option<Result<bsignalr_protocol.Payload, bsignalr_server.ServerError>> {
+    m.local.take_invocation_result(invocation_id)
+}
+
+/// Looks up the expected `ReturnTypeDescriptor` for an active invocation on this origin shard.
+pub fn MultiShardCloudflareLifetimeManager.try_get_return_type(
+    m: MultiShardCloudflareLifetimeManager,
+    invocation_id: str,
+) -> Option<bsignalr_server.ReturnTypeDescriptor> {
+    m.local.try_get_return_type(invocation_id)
+}

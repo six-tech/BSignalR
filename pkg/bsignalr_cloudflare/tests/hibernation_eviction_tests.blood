@@ -1,0 +1,246 @@
+namespace bsignalr_cloudflare_tests
+
+priv fn hib_join_group(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = streams
+    let group: str = try { args[0].decode<str>()? } catch { e => return .Err(e) }
+    ctx.add_to_group(ctx.context.connection_id(), group)
+    .Ok(.Some(bsignalr_server.EncodedArg.from_str("joined:$group")))
+}
+
+priv fn hib_send_to_group(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = streams
+    let group: str = try { args[0].decode<str>()? } catch { e => return .Err(e) }
+    let msg: str = try { args[1].decode<str>()? } catch { e => return .Err(e) }
+    ctx.send_to(.Group { group_name: group }, "GroupMsg", [bsignalr_server.EncodedArg.from_str(msg)])
+    .Ok(.None)
+}
+
+priv fn hib_set_big_item(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = streams
+    let key: str = try { args[0].decode<str>()? } catch { e => return .Err(e) }
+    let value: str = try { args[1].decode<str>()? } catch { e => return .Err(e) }
+    ctx.context.set_item(key, std.json.encode(value))
+    .Ok(.Some(bsignalr_server.EncodedArg.from_bool(true)))
+}
+
+priv fn hib_get_item_len(
+    mut ctx: bsignalr_server.HubMethodContext,
+    args: [bsignalr_server.EncodedArg],
+    mut streams: Vec<bsignalr_server.ClientStreamReceiver>,
+) -> Result<Option<bsignalr_server.EncodedArg>, bsignalr_server.ServerError> {
+    let _ = streams
+    let key: str = try { args[0].decode<str>()? } catch { e => return .Err(e) }
+    let len: i64 = match ctx.context.get_item(key) {
+        .Some(raw) => {
+            let s: str = std.json.decode<str>(raw) ?? ""
+            s.len().to_i64()
+        }
+        .None => 0
+    }
+    .Ok(.Some(bsignalr_server.EncodedArg.from_i64(len)))
+}
+
+priv fn build_hibernation_descriptor() -> bsignalr_server.HubDescriptor fails { bsignalr_server.ServerError } {
+    let b = bsignalr_server.HubBuilder.new("HibernationHub")
+    b.method("JoinGroup", hib_join_group)?
+    b.method("SendToGroup", hib_send_to_group)?
+    b.method("SetBigItem", hib_set_big_item)?
+    b.method("GetItemLen", hib_get_item_len)?
+    b.build()
+}
+
+priv fn make_hib_core(
+    s: view std.sync.Shared<std.sync.Mutex<MockDoStateData>>,
+    spill_bytes: u64,
+) -> bsignalr_cloudflare.SignalRHubDoCore fails { bsignalr_cloudflare.CloudflareError } {
+    let desc = try { build_hibernation_descriptor()? } catch { e => fail bsignalr_cloudflare.from_server_err(e) }
+    let opts = bsignalr_cloudflare.CloudflareHubOptions.default()
+    opts.attachment_spill_threshold_bytes = spill_bytes
+    provide { MockDoStateLayer(s), MockDoSqlLayer(s) } {
+        bsignalr_cloudflare.SignalRHubDoCore.new(move desc, bsignalr_server.ServiceProvider.new(), opts)?
+    }
+}
+
+priv fn deliver_frame(
+    s: view std.sync.Shared<std.sync.Mutex<MockDoStateData>>,
+    mut core: bsignalr_cloudflare.SignalRHubDoCore,
+    socket_id: str,
+    frame: bsignalr_server.RawFrame,
+) fails { bsignalr_cloudflare.CloudflareError } {
+    let handled = s.with_mutex { mut st =>
+        st.try_edge_auto_response(socket_id.clone(), frame.duplicate())
+    }
+    if handled {
+        return
+    }
+    provide { MockDoStateLayer(s), MockDoSqlLayer(s) } {
+        core.websocket_message(socket_id, frame)?
+    }
+}
+
+test "full hibernation lifecycle handshake groups broadcast items spill and cleanup" {
+    let s = std.sync.Shared.new_mutex(MockDoStateData.new("shard-hib", 1700000000000))
+    defer std.sync.Shared.release_mutex(move s)
+    let sip_key = bsignalr_server.default_sip_key()
+    let hibernations: u64 = 0
+
+    let core = make_hib_core(s, 2048)?
+
+    // 1. Connect two clients & complete JSON handshakes.
+    provide { MockDoStateLayer(s), MockDoSqlLayer(s) } {
+        core.accept_websocket("conn-1", bsignalr_cloudflare.UpgradeMetadata.new("conn-1", .Some("user-a"), "/test", sip_key))?
+        core.accept_websocket("conn-2", bsignalr_cloudflare.UpgradeMetadata.new("conn-2", .Some("user-b"), "/test", sip_key))?
+    }
+    let alarm_after_accept = s.with_mutex { mut st => st.alarm_ms }
+    assert alarm_after_accept.is_some()
+
+    deliver_frame(s, mut core, "conn-1", .Text { text: "{\"protocol\":\"json\",\"version\":1}\u{001e}" })?
+    deliver_frame(s, mut core, "conn-2", .Text { text: "{\"protocol\":\"json\",\"version\":1}\u{001e}" })?
+    assert (s.with_mutex { mut st => st.pop_outbound("conn-1") }) == .Some(.Text { text: "{}\u{001e}" })
+    assert (s.with_mutex { mut st => st.pop_outbound("conn-2") }) == .Some(.Text { text: "{}\u{001e}" })
+    assert (s.with_mutex { mut st => st.alarm_ms }).is_none()
+
+    // HIBERNATE #1 — drop and reconstruct DO core solely from durable SQLite + attachments.
+    core = make_hib_core(s, 2048)?
+    hibernations += 1
+
+    // 2. Both clients join group "room-42" after hibernation wakeup.
+    deliver_frame(s, mut core, "conn-1", .Text { text: "{\"type\":1,\"invocationId\":\"j1\",\"target\":\"JoinGroup\",\"arguments\":[\"room-42\"]}\u{001e}" })?
+    deliver_frame(s, mut core, "conn-2", .Text { text: "{\"type\":1,\"invocationId\":\"j2\",\"target\":\"JoinGroup\",\"arguments\":[\"room-42\"]}\u{001e}" })?
+    let .Some(.Text { text: j1_out }) = s.with_mutex { mut st => st.pop_outbound("conn-1") } else { assert false; return }
+    let .Some(.Text { text: j2_out }) = s.with_mutex { mut st => st.pop_outbound("conn-2") } else { assert false; return }
+    assert j1_out.contains("joined:room-42")
+    assert j2_out.contains("joined:room-42")
+
+    // HIBERNATE #2 — wipes ephemeral protocol_cache; SQLite signalr_groups survives.
+    core = make_hib_core(s, 2048)?
+    hibernations += 1
+
+    // 3. conn-1 broadcasts to "room-42" -> both members receive after cold wakeup.
+    deliver_frame(s, mut core, "conn-1", .Text { text: "{\"type\":1,\"target\":\"SendToGroup\",\"arguments\":[\"room-42\",\"after-hibernation\"]}\u{001e}" })?
+    let .Some(.Text { text: b1 }) = s.with_mutex { mut st => st.pop_outbound("conn-1") } else { assert false; return }
+    let .Some(.Text { text: b2 }) = s.with_mutex { mut st => st.pop_outbound("conn-2") } else { assert false; return }
+    assert b1.contains("GroupMsg") && b1.contains("after-hibernation")
+    assert b2.contains("GroupMsg") && b2.contains("after-hibernation")
+
+    // HIBERNATE #3 — write oversized HubCallerContext.Items entry (10 KiB > 2 KiB spill threshold).
+    core = make_hib_core(s, 2048)?
+    hibernations += 1
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10000)
+    for i in 0..10000 { let _ = i; buf.push_byte(0x5a) }
+    let big_payload = buf.to_str()?
+    let set_frame = "{\"type\":1,\"invocationId\":\"big-1\",\"target\":\"SetBigItem\",\"arguments\":[\"blob\",\"$big_payload\"]}\u{001e}"
+    deliver_frame(s, mut core, "conn-1", .Text { text: set_frame })?
+    let .Some(.Text { text: set_reply }) = s.with_mutex { mut st => st.pop_outbound("conn-1") } else { assert false; return }
+    assert set_reply.contains("\"result\":true")
+
+    let .Some(att_len) = s.with_mutex { mut st => st.attachment_len("conn-1") } else { assert false; return }
+    assert att_len <= 1024
+    assert att_len <= bsignalr_cloudflare.MAX_ATTACHMENT_BYTES
+    let spilled = provide { MockDoSqlLayer(s) } {
+        core.store.load_connection_items("conn-1")?
+    }
+    assert spilled.len() == 1
+    assert spilled[0].key == "blob"
+    assert (std.json.decode<str>(spilled[0].value_json)?).len() == 10000
+
+    // HIBERNATE #4 — rehydrate spilled items transparently and read them back in a hub method.
+    core = make_hib_core(s, 2048)?
+    hibernations += 1
+    deliver_frame(s, mut core, "conn-1", .Text { text: "{\"type\":1,\"invocationId\":\"get-1\",\"target\":\"GetItemLen\",\"arguments\":[\"blob\"]}\u{001e}" })?
+    let .Some(.Text { text: len_reply }) = s.with_mutex { mut st => st.pop_outbound("conn-1") } else { assert false; return }
+    assert len_reply.contains("\"result\":10000")
+
+    // 5. Disconnect conn-1 -> cleans up groups and spilled items; conn-2 remains.
+    s.with_mutex { mut st => st.remove_socket("conn-1") }
+    provide { MockDoStateLayer(s), MockDoSqlLayer(s) } {
+        core.websocket_close("conn-1", 1000, "normal", true)?
+    }
+    core = make_hib_core(s, 2048)?
+    hibernations += 1
+
+    let members_after = provide { MockDoSqlLayer(s) } { core.store.group_members("room-42")? }
+    assert members_after.len() == 1
+    assert members_after[0] == "conn-2"
+    let c1_items = provide { MockDoSqlLayer(s) } { core.store.load_connection_items("conn-1")? }
+    assert c1_items.is_empty()
+
+    // Disconnect conn-2 -> room-42 completely emptied.
+    s.with_mutex { mut st => st.remove_socket("conn-2") }
+    provide { MockDoStateLayer(s), MockDoSqlLayer(s) } {
+        core.websocket_close("conn-2", 1000, "normal", true)?
+    }
+    let members_final = provide { MockDoSqlLayer(s) } { core.store.group_members("room-42")? }
+    assert members_final.is_empty()
+    assert hibernations == 5
+}
+
+test "cold start orphan reconciliation and multiplexed alarm handshake timeout" {
+    let s = std.sync.Shared.new_mutex(MockDoStateData.new("shard-alarm", 1700000000000))
+    defer std.sync.Shared.release_mutex(move s)
+    let sip_key = bsignalr_server.default_sip_key()
+    let core = make_hib_core(s, bsignalr_cloudflare.DEFAULT_ATTACHMENT_SPILL_THRESHOLD_BYTES)?
+
+    // 1. Inject orphaned SQLite rows simulating ungraceful crash/reset.
+    provide { MockDoSqlLayer(s) } {
+        let _ = core.store.add_to_group("ghost-room", "ghost-conn")?
+        let _ = bsignalr_cloudflare.DoSqlStorage.exec(
+            "INSERT OR REPLACE INTO signalr_connection_items (connection_id, item_key, item_value) VALUES (?, ?, ?)",
+            [.Text { value: "ghost-conn" }, .Text { value: "k" }, .Text { value: "\"v\"" }],
+        )?
+    }
+
+    // Hibernate & cold start -> reconciles orphans against live sockets.
+    core = make_hib_core(s, bsignalr_cloudflare.DEFAULT_ATTACHMENT_SPILL_THRESHOLD_BYTES)?
+    let report = core.cold_start_reconcile_report()
+    assert report.orphaned_connection_ids.len() == 1
+    assert report.orphaned_connection_ids[0] == "ghost-conn"
+    assert report.emptied_groups.len() == 1
+    assert report.emptied_groups[0] == "ghost-room"
+    let ghost_members = provide { MockDoSqlLayer(s) } { core.store.group_members("ghost-room")? }
+    assert ghost_members.is_empty()
+    let ghost_items = provide { MockDoSqlLayer(s) } { core.store.load_connection_items("ghost-conn")? }
+    assert ghost_items.is_empty()
+
+    // 2. Multiplexed single DO alarm: silent client (15s handshake timeout) + later timer (60s).
+    let now = s.with_mutex { mut st => st.now_ms }
+    provide { MockDoStateLayer(s), MockDoSqlLayer(s) } {
+        core.accept_websocket("silent-conn", bsignalr_cloudflare.UpgradeMetadata.new("silent-conn", .None, "/test", sip_key))?
+    }
+    let expected_hs_deadline = now + 15000
+    assert (s.with_mutex { mut st => st.alarm_ms }) == .Some(expected_hs_deadline)
+
+    provide { MockDoStateLayer(s), MockDoSqlLayer(s) } {
+        core.alarms.schedule_typed("later-timer", .Custom { name: "audit" }, "", now + 60000, [])?
+    }
+    assert (s.with_mutex { mut st => st.alarm_ms }) == .Some(expected_hs_deadline)
+
+    // Hibernate before alarm fires.
+    core = make_hib_core(s, bsignalr_cloudflare.DEFAULT_ATTACHMENT_SPILL_THRESHOLD_BYTES)?
+
+    // Advance 15s and fire DO alarm -> silent socket closed 1008, alarm reschedules to +60s.
+    s.with_mutex { mut st => st.now_ms += 15000 }
+    let fired = provide { MockDoStateLayer(s), MockDoSqlLayer(s) } { core.alarm()? }
+    assert fired == 1
+    assert (s.with_mutex { mut st => st.closed_state("silent-conn") })
+        == .Some((.Some(1008), .Some("Handshake timed out.")))
+    assert (s.with_mutex { mut st => st.alarm_ms }) == .Some(now + 60000)
+
+    // Advance remaining 45s and fire alarm -> second timer fires and alarm clears to .None.
+    s.with_mutex { mut st => st.now_ms += 45000 }
+    let fired2 = provide { MockDoStateLayer(s), MockDoSqlLayer(s) } { core.alarm()? }
+    assert fired2 == 1
+    assert (s.with_mutex { mut st => st.alarm_ms }).is_none()
+}

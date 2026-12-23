@@ -1,0 +1,26 @@
+namespace bsignalr_cloudflare
+
+// BSignalR Cloudflare Workers and Durable Objects adapter (`caps: []`, zero `unsafe`).
+//
+// Modules in this namespace:
+// - `error.blood`: `CloudflareError` and `bsignalr_server.ServerError` conversions
+// - `platform.blood`: Cloudflare hard limits, ping constants, `SqlValue`/`SqlRow`, `DoSqlStorage`,
+//   `DoWebSocket`, `DoState`, `DoShardClient`, `DoClock`, `WsFrameSink`, limit validators
+// - `negotiate_token.blood`: stateless HMAC-SHA256 signed `connectionToken` (zero DO wake)
+// - `attachment.blood`: immutable `cid:`/`uid:` tags and `ConnectionAttachment` SQLite spill
+// - `sqlite_store.blood`: exact SQLite schemas (`signalr_groups`, `signalr_connection_items`,
+//   `signalr_timers`, `signalr_upload_streams`, `signalr_pending_results`, `signalr_shards`),
+//   orphan reconciliation, and `SqliteGroupStore` layer
+// - `alarms.blood`: single-DO-alarm `MIN(fire_at_ms)` multiplexer over `signalr_timers`
+// - `edge.blood`: stateless Edge Worker router, CORS, HS256 JWT/Bearer auth, header sanitization,
+//   `SingleShardRouter`/`PathPartitionShardRouter`/`StickyPoolShardRouter`, `/__dispatch` 403 block
+// - `hub_context.blood`: `HubControlCommand`/`HubControlResponse`/`WireCompletionOutcome` JSON
+//   wire codecs and external `CloudflareHubContext`
+// - `lifetime.blood`: hibernation-first `DoLocalLifetimeManager` with `SerializedHubMessage`
+// - `multi_shard.blood`: `SignalRCoordinatorCore` + `MultiShardCloudflareLifetimeManager`
+// - `do_hub.blood`: hibernation-first `SignalRHubDoCore` engine
+
+/// Returns the BSignalR Cloudflare adapter package version.
+pub fn bsignalr_cloudflare_version() -> str {
+    "1.2.1"
+}
