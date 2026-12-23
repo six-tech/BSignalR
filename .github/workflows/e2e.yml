@@ -99,9 +99,8 @@ jobs:
                 cat "artifacts-temp/examples-bin/${ex}.log"
                 exit 1
               fi
-              LINE=$(grep -m1 '^LISTENING ' "artifacts-temp/examples-bin/${ex}.log" || true)
-              if [ -n "$LINE" ]; then
-                URL="${LINE#LISTENING }"
+              URL=$(grep -oEm1 'http://127\.0\.0\.1:[0-9]+' "artifacts-temp/examples-bin/${ex}.log" || true)
+              if [ -n "$URL" ]; then
                 break
               fi
               sleep 0.25
