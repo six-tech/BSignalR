@@ -1,0 +1,14 @@
+/// BSignalR 2-stage codegen CLI consuming `blood --json map --sig --docs --all`.
+Package {
+    name: "bsignalr_gen"
+    version: "1.2.0"
+    entry: "bsignalr_gen.main"
+    caps: [.Fs, .Env, .Process, .Stdio]
+    test_caps: [.Fs, .Env, .Process, .Stdio]
+    deps: [
+        Dep { name: "bsignalr_protocol" }
+    ]
+    test_deps: [
+        Dep { name: "bsignalr_server" }
+    ]
+}

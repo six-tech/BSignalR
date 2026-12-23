@@ -14,8 +14,8 @@ Documentation: https://six-tech.github.io/BSignalR/
 | `bsignalr_msgpack` | `pkg/bsignalr_msgpack` | `[]` | MessagePack Hub Protocol (`1..=9`, `0x95` error completion) and 5-byte max LEB128 varint framing via Blood `pkg/msgpack` |
 | `bsignalr_server` | `pkg/bsignalr_server` | `[]` | Sans-I/O `ConnectionMachine`, hubs, groups (`std.SecureMap`), streams, client results, filters, auth policies, and `test_support` |
 | `bsignalr_gen` | `pkg/bsignalr_gen` | `[.Fs, .Env, .Process, .Stdio]` | 2-stage codegen CLI consuming `blood --json map --sig --docs --all` to validate and emit deterministic `*_gen.blood` hubs and typed proxies |
-| `bsignalr_server_http` | `pkg/bsignalr_server_http` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | Native HTTP/1.1 SignalR host over Blood `pkg/http` (`WsServer`, SSE, Long Polling, `/negotiate`, `/refresh`) |
-| `bsignalr_client` | `pkg/bsignalr_client` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | Native SignalR client with Sans-I/O lifecycle, `ClientHandler` + `Channel<HubEvent>`, WS/SSE/LP transports, streaming, and reconnect |
+| `bsignalr_server_http` | `pkg/bsignalr_server_http` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | Native HTTP/1.1 SignalR host over Blood `pkg/http` (`WsServer`, SSE, Long Polling, `/negotiate`, `/refresh`) |
+| `bsignalr_client` | `pkg/bsignalr_client` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | Native SignalR client with Sans-I/O lifecycle, `ClientHandler` + `Channel<HubEvent>`, WS/SSE/LP transports, streaming, and reconnect |
 
 > **Security caveat:** Blood's `pkg/tls` and `std.crypto` are pre-alpha and unaudited. Do not treat TLS/crypto layers as production-audited.
 

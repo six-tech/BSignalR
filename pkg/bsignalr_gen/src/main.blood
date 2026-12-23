@@ -1,0 +1,12 @@
+namespace bsignalr_gen
+
+/// Returns the tool version matching the BSignalR workspace.
+pub fn tool_version() -> str {
+    "1.2.0"
+}
+
+/// CLI entry point for `bsignalr_gen` (stub in Wave 0).
+pub fn main() -> u8 {
+    let _ = bsignalr_protocol.protocol_name(.Json)
+    0
+}

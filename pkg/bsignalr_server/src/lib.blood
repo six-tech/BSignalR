@@ -1,0 +1,9 @@
+namespace bsignalr_server
+
+/// Returns whether the core server package supports a given hub protocol kind.
+pub fn supports_protocol(kind: bsignalr_protocol.HubProtocolKind) -> bool {
+    match kind {
+        .Json => true
+        .MessagePack => bsignalr_msgpack.kind() == .MessagePack
+    }
+}

@@ -1,0 +1,11 @@
+namespace bsignalr_msgpack
+
+/// Returns the hub protocol kind implemented by this package.
+pub fn kind() -> bsignalr_protocol.HubProtocolKind {
+    .MessagePack
+}
+
+/// Returns the binary transfer format required by MessagePack Hub Protocol.
+pub fn transfer_format() -> bsignalr_protocol.TransferFormat {
+    bsignalr_protocol.transfer_format_of(.MessagePack)
+}

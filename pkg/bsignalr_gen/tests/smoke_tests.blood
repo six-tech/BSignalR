@@ -1,0 +1,6 @@
+namespace bsignalr_gen
+
+test "smoke: codegen version matches workspace" {
+    assert tool_version() == "1.2.0"
+    assert bsignalr_server.supports_protocol(.Json)
+}

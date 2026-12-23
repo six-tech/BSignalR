@@ -1,0 +1,10 @@
+namespace bsignalr_server_http
+
+/// Returns whether the HTTP host exposes a given SignalR transport.
+pub fn supports_transport(transport: bsignalr_protocol.TransportKind) -> bool {
+    match transport {
+        .WebSockets => true
+        .ServerSentEvents => true
+        .LongPolling => true
+    }
+}

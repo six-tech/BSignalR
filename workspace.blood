@@ -1,0 +1,15 @@
+/// BSignalR — 6-package capability-isolated workspace for ASP.NET Core SignalR in Blood.
+Workspace {
+    members: [
+        "pkg/bsignalr_protocol"
+        "pkg/bsignalr_msgpack"
+        "pkg/bsignalr_server"
+        "pkg/bsignalr_gen"
+        "pkg/bsignalr_server_http"
+        "pkg/bsignalr_client"
+    ]
+    grants: [
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

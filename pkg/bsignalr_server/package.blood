@@ -1,0 +1,11 @@
+/// BSignalR Sans-I/O SignalR server state machine, hubs, groups, streams, and auth policies.
+Package {
+    name: "bsignalr_server"
+    version: "1.2.0"
+    caps: []
+    test_caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "bsignalr_protocol" }
+        Dep { name: "bsignalr_msgpack" }
+    ]
+}

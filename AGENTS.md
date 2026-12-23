@@ -50,8 +50,8 @@ Native Blood (`0.0.19`) port of `dXn.SignalR v1.2.0` (`e466ef53`) organized as a
 - `pkg/bsignalr_msgpack` (`caps: []`, dep `bsignalr_protocol` + `msgpack`) — MessagePack positional-array Hub Protocol (`1..=9`, `0x95` error completion) and 5-byte max LEB128 varint framing.
 - `pkg/bsignalr_server` (`caps: []`, dep `bsignalr_protocol` + `bsignalr_msgpack`) — Sans-I/O `ConnectionMachine`, hubs, groups (`std.SecureMap`), streams, client results, filters, auth policies, `test_support`.
 - `pkg/bsignalr_gen` (`caps: [.Fs, .Env, .Process, .Stdio]`) — 2-stage codegen CLI consuming `blood --json map --sig --docs --all` and emitting deterministic `*_gen.blood` hubs and typed proxies (`--check` drift mode).
-- `pkg/bsignalr_server_http` (`caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`) — native HTTP/1.1 host over `pkg/http` (`WsServer`, SSE, Long Polling, `/negotiate`, `/refresh`).
-- `pkg/bsignalr_client` (`caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`) — native client (`ClientLifecycle`, `ClientHandler` + `Channel<HubEvent>`, WS/SSE/LP transports, streaming, reconnect).
+- `pkg/bsignalr_server_http` (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`) — native HTTP/1.1 host over `pkg/http` (`WsServer`, SSE, Long Polling, `/negotiate`, `/refresh`).
+- `pkg/bsignalr_client` (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`) — native client (`ClientLifecycle`, `ClientHandler` + `Channel<HubEvent>`, WS/SSE/LP transports, streaming, reconnect).
 - `docs/` — Astro 7 documentation site (`pnpm install --frozen-lockfile && pnpm build && pnpm check:links`).
 - `.github/workflows/{ci.yml,release.yml,docs.yml}` — CI, release, and GitHub Pages workflows.
 

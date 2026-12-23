@@ -1,0 +1,7 @@
+/// BSignalR wire types, JSON Hub Protocol, framing, handshake, negotiate, and stateful buffer.
+Package {
+    name: "bsignalr_protocol"
+    version: "1.2.0"
+    caps: []
+    test_caps: [.Fs, .Env, .Stdio]
+}

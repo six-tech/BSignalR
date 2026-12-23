@@ -1,0 +1,12 @@
+namespace bsignalr_client
+
+/// Returns whether a protocol/transport pairing is valid for the native client.
+pub fn is_transport_compatible(
+    protocol: bsignalr_protocol.HubProtocolKind,
+    transport: bsignalr_protocol.TransportKind,
+) -> bool {
+    match (protocol, transport) {
+        (.MessagePack, .ServerSentEvents) => false
+        _ => true
+    }
+}
