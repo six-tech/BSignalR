@@ -1757,3 +1757,57 @@ test "e2e_live_hub_host_client_result_msgpack_cross_protocol" {
         }
     }
 }
+
+// ===========================================================================
+// 16. Structured WsWritePipe (`with_pipelined_ws` + `send_live` + `invoke_live`)
+// ===========================================================================
+priv fn cli_ws_pipelined_burst(port: u16) -> str needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, AccessTokenProvider, ClientTransport } {
+    try {
+        let c = SignalRClient.new(e2e_client_cfg(port, "hub", .Json, bsignalr_protocol.Transports.web_sockets()))?
+        defer SignalRClient.close(move c)
+        c.start_live()?
+        let ok_str = c.with_pipelined_ws { mut c =>
+            try {
+                for _i in 0u64..32u64 {
+                    c.send_live("Notify", [bsignalr_protocol.Payload.from_json("burst")])?
+                }
+                let out = c.invoke_live("Echo", [bsignalr_protocol.Payload.from_json("pipelined-ok")], 3_000u64)?
+                let echoed = match out {
+                    .Value { value } => try { value.decode_json<str>()? } catch { e => fail from_protocol_error(e) }
+                    .Error { message } => fail Error.hub(message)
+                    .Void => fail Error.serialization("Echo returned void")
+                }
+                .Ok(echoed)
+            } catch {
+                e => .Err(e)
+            }
+        }?
+        c.disconnect()
+        if ok_str == "pipelined-ok" { "" } else { "expected pipelined-ok, got '$ok_str'" }
+    } catch { e => "pipelined ws error: ${e.message}" }
+}
+
+test "e2e_ws_pipelined_send_burst_and_invoke" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, NoTokenProvider, NoopClientHandler, NoopClientTransport } {
+        let desc = build_e2e_hub()?
+        let opts = bsignalr_server_http.HttpConnectionDispatcherOptions.new()
+        let hub_opts = bsignalr_server.HubOptions.new()
+        let (srv, handle) = bsignalr_server_http.BoundSignalRServer.bind_hub("/hub", opts, move desc, hub_opts, bsignalr_server.ServiceProvider.new())?
+        let port = srv.port()
+        let h_cli = srv.handle()
+        handle.release()
+        defer h_cli.release()
+
+        let (srv_ok, cli_err): (bool, str) = scope {
+            let t_cli = fork {
+                defer h_cli.shutdown()
+                cli_ws_pipelined_burst(port)
+            }
+            let ok = match (try srv.run()) { .Ok(()) => true, .Err(_) => false }
+            let ce = t_cli.join_ok()
+            (ok, ce)
+        }
+        assert srv_ok
+        assert cli_err == ""
+    }
+}
