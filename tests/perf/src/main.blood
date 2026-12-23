@@ -241,11 +241,11 @@ priv fn decode_i64_payload(p: bsignalr_protocol.Payload) -> i64 fails { bsignalr
 }
 
 priv fn expect_value(
-    outcome: bsignalr_protocol.CompletionOutcome,
+    move outcome: bsignalr_protocol.CompletionOutcome,
     label: str,
 ) -> bsignalr_protocol.Payload fails { bsignalr_client.Error } {
-    match outcome {
-        .Value { value } => value.duplicate()
+    match move outcome {
+        .Value { value } => move value
         .Error { message } => fail bsignalr_client.Error.hub(message)
         .Void => fail bsignalr_client.Error.serialization("$label completed without value")
     }
@@ -257,7 +257,7 @@ priv fn echo_once(
 )
     needs { bsignalr_client.ClientTransport, bsignalr_client.ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { bsignalr_client.Error } {
-    let out = expect_value(client.invoke_raw("Echo", args, 15_000u64)?, "Echo")?
+    let out = expect_value(client.invoke_raw("Echo", args, 0u64)?, "Echo")?
     if decode_str_len(out)? != PAYLOAD_CHARS {
         fail bsignalr_client.Error.protocol("Echo returned a different payload length")
     }

@@ -543,6 +543,7 @@ pub linear struct WsSession {
     priv liveness: bsignalr_protocol.LivenessTracker
     priv protocol: bsignalr_protocol.HubProtocolKind
     priv want_write: bool
+    priv is_blocking: bool
     priv pending: Vec<TransportFrame>
     priv pending_head: u64
     priv rx_buf: std.bytes.Bytes
@@ -563,6 +564,10 @@ pub fn WsSession.raw_fd(s: WsSession) -> i32 {
 pub fn WsSession.flush_sync(mut s: WsSession)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random }
     fails { Error } {
+    if s.is_blocking {
+        let _nb: bool = try { std.sys.Net.set_nonblocking(s.fd, true)?; true } catch { std.sys.IoError { .. } => false }
+        s.is_blocking = false
+    }
     if s.client.has_pending_reply() || s.client.has_tx() {
         let new_ww = ws_flush_tx(s.fd, mut s.client, mut s.tx_scratch, mut s.mask_pool, mut s.mask_pos)?
         ws_rearm_io_if_changed(mut s.slot, s.fd, mut s.io_src, mut s.want_write, new_ww)?
@@ -899,6 +904,7 @@ pub fn WsSession.open(
         liveness
         protocol: req.protocol
         want_write
+        is_blocking: false
         pending
         pending_head: 0u64
         rx_buf
@@ -1085,6 +1091,58 @@ pub fn WsSession.recv(mut s: WsSession, timeout_ms: u64) -> Option<TransportFram
     }
     if s.closed {
         return .Some(.Closed { clean: true, code: 1000u16, reason: "" })
+    }
+    let flags0 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(s.watch_flags, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(std.sync.Ordering.Relaxed)
+    })
+    let use_cmd0 = !s.cmd_closed && (flags0 & 1u64) != 0u64
+    let use_cancel0 = (flags0 & 2u64) != 0u64
+    // Zero-spin 1-syscall blocking recv fast path when caller passes no deadline (`timeout_ms == 0`)
+    // and no channel/cancel sources are active (eliminates redundant WSAPoll kernel transition).
+    if timeout_ms == 0u64 && !use_cmd0 && !use_cancel0 && !s.want_write && s.write_pipe.is_none() {
+        if !s.is_blocking {
+            let _nb: bool = try { std.sys.Net.set_nonblocking(s.fd, false)?; true } catch { std.sys.IoError { .. } => false }
+            s.is_blocking = true
+        }
+        loop {
+            s.rx_buf.clear()
+            let read_res: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_upto(s.fd, mut s.rx_buf, WS_READ_CHUNK_BYTES)?)
+            } catch {
+                err => .Err(err)
+            }
+            match read_res {
+                .Ok(0u64) => {
+                    s.events_scratch.clear()
+                    s.client.on_eof(mut s.events_scratch)
+                    let _ = ws_convert_events(mut s.events_scratch, mut s.pending)
+                    s.closed = true
+                }
+                .Ok(_) => {
+                    s.events_scratch.clear()
+                    try {
+                        s.client.receive(s.rx_buf.view_of(), mut s.events_scratch)?
+                    } catch {
+                        err => fail Error.protocol("WebSocket frame error: $err")
+                    }
+                    let _ = ws_convert_events(mut s.events_scratch, mut s.pending)
+                    if s.client.has_pending_reply() || s.client.has_tx() {
+                        let _ = ws_flush_tx(s.fd, mut s.client, mut s.tx_scratch, mut s.mask_pool, mut s.mask_pos)?
+                    }
+                }
+                .Err(err) => fail Error.transport_failure(.Some(.WebSockets), "WebSocket recv failed: $err")
+            }
+            if ws_pop_pending(mut s.pending, mut s.pending_head) is .Some(frame) {
+                return .Some(move frame)
+            }
+            if s.closed {
+                return .Some(.Closed { clean: false, code: 1006u16, reason: "unexpected EOF" })
+            }
+        }
+    }
+    if s.is_blocking {
+        let _nb: bool = try { std.sys.Net.set_nonblocking(s.fd, true)?; true } catch { std.sys.IoError { .. } => false }
+        s.is_blocking = false
     }
     let deadline = ws_deadline_ns(timeout_ms)
     loop {
@@ -1292,6 +1350,7 @@ pub fn WsSession.close(move s: WsSession)
         liveness: _,
         protocol: _,
         want_write: _,
+        is_blocking: _,
         pending: _,
         pending_head: _,
         rx_buf: _,
@@ -1371,6 +1430,7 @@ pub fn WsSession.abort(move s: WsSession)
         liveness: _,
         protocol: _,
         want_write: _,
+        is_blocking: _,
         pending: _,
         pending_head: _,
         rx_buf: _,
