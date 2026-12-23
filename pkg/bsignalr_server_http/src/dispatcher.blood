@@ -534,6 +534,43 @@ pub fn LiveHubHost.share(h: LiveHubHost) -> LiveHubHost {
     }
 }
 
+/// Portable shared handle to `LiveHubHost`'s mutable hub runtime state (without the
+/// `!Portable` `HubDescriptor` function pointers), allowing forked WebSocket worker tasks to
+/// reconstruct a worker-local `LiveHubHost` and dispatch frames directly on the worker thread.
+pub linear struct SharedLiveHubState {
+    priv sip_key: std.crypto.SipKey
+    priv inner: std.sync.Shared<std.sync.Mutex<LiveHubState>>
+}
+
+/// Returns a `Portable` shared handle to `h`'s underlying mutex-guarded hub state.
+pub fn LiveHubHost.share_state(h: LiveHubHost) -> SharedLiveHubState {
+    SharedLiveHubState {
+        sip_key: h.sip_key
+        inner: std.sync.Shared.share<std.sync.Mutex<LiveHubState>>(h.inner)
+    }
+}
+
+/// Reconstructs a `LiveHubHost` on a worker thread from a local `HubDescriptor` and a
+/// `SharedLiveHubState`.
+pub fn LiveHubHost.from_shared_state(
+    move descriptor: bsignalr_server.HubDescriptor,
+    move state: SharedLiveHubState,
+) -> LiveHubHost {
+    let SharedLiveHubState { sip_key, inner } = move state
+    LiveHubHost { descriptor, sip_key, inner }
+}
+
+/// Returns the `SipKey` associated with `state`.
+pub fn SharedLiveHubState.sip_key(s: SharedLiveHubState) -> std.crypto.SipKey {
+    s.sip_key
+}
+
+/// Releases one reference to `s`.
+pub fn SharedLiveHubState.release(move s: SharedLiveHubState) {
+    let SharedLiveHubState { inner, .. } = move s
+    std.sync.Shared.release_mutex<LiveHubState>(move inner)
+}
+
 /// Releases one reference to `h`.
 pub fn LiveHubHost.release(move h: LiveHubHost) {
     let LiveHubHost { inner, .. } = move h

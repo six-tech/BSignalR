@@ -5,6 +5,7 @@ priv linear struct TestRoute {
     priv pattern: str
     priv negotiate_path: str
     priv refresh_path: str
+    priv hub_name: str
     priv require_auth: bool
     priv options: bsignalr_server_http.HttpConnectionDispatcherOptions
     priv dispatcher: bsignalr_server_http.HttpConnectionDispatcher
@@ -20,6 +21,7 @@ priv fn TestRoute.release(move r: TestRoute) {
 priv linear struct UpgradedWsJob {
     priv conn_id: http.ConnId
     priv route_idx: u64
+    priv hub_name: str
     priv fd: std.os.Fd
     priv buffered: std.bytes.Bytes
     priv ws_config: bsignalr_server_http.WsServerConfig
@@ -28,6 +30,10 @@ priv linear struct UpgradedWsJob {
     priv poll_gen: u64
     priv out_ch: std.sync.Channel<bsignalr_server_http.WsOutboundCmd>
     priv cancel_ch: std.sync.Channel<()>
+    priv controls: TestControls
+    priv manager: bsignalr_server_http.HttpConnectionManager
+    priv connection: bsignalr_server_http.HttpConnectionContext
+    priv hub_state: bsignalr_server_http.SharedLiveHubState
 }
 
 priv enum WsEvent {
@@ -88,12 +94,16 @@ priv fn WsBridge.share(b: WsBridge) -> WsBridge {
 }
 
 priv fn close_ws_job(move job: UpgradedWsJob) needs { std.sys.Net } {
-    let UpgradedWsJob { fd, out_ch, cancel_ch, .. } = move job
+    let UpgradedWsJob { fd, out_ch, cancel_ch, controls, manager, connection, hub_state, .. } = move job
     std.sys.Net.close_quiet(move fd)
     out_ch.close()
     out_ch.release()
     cancel_ch.close()
     cancel_ch.release()
+    controls.release()
+    manager.release()
+    connection.release()
+    hub_state.release()
 }
 
 priv fn WsBridge.release(move b: WsBridge) needs { std.sys.Net } {
@@ -601,6 +611,157 @@ priv fn emit_perf_stream(
             }
         }
     }
+}
+
+priv fn emit_perf_stream_direct(
+    controls: TestControls,
+    cid: str,
+    mut ws: bsignalr_server_http.WsServer,
+    inv_id: str,
+    count: i64,
+    size: i64,
+) {
+    let kind = controls.protocol_of(cid)
+    let data = build_repeat_x(size)
+    let n = if count <= 0i64 { 0i64 } else { count }
+    match kind {
+        .Json => {
+            let prefix = std.bytes.Bytes.with_capacity(inv_id.len() + 48u64)
+            prefix.push_str("{\"type\":2,\"invocationId\":")
+            std.json.push_str(mut prefix, inv_id)
+            prefix.push_str(",\"item\":{\"sequence\":")
+            let prefix_str = (try prefix.to_str()).ok() ?? ""
+            let suffix = std.bytes.Bytes.with_capacity(data.len() + 16u64)
+            suffix.push_str(",\"data\":")
+            std.json.push_str(mut suffix, data)
+            suffix.push_str("}}\x1e")
+            let suffix_str = (try suffix.to_str()).ok() ?? ""
+            let seq: i64 = 1i64
+            let frame_buf = std.bytes.Bytes.with_capacity(prefix_str.len() + suffix_str.len() + 16u64)
+            while seq <= n {
+                frame_buf.clear()
+                frame_buf.push_str(prefix_str)
+                frame_buf.push_i64(seq)
+                frame_buf.push_str(suffix_str)
+                let text = (try frame_buf.to_str()).ok() ?? ""
+                if (try ws.send_text(text)) is .Err(_) {
+                    return
+                }
+                seq += 1i64
+            }
+            let done_buf = std.bytes.Bytes.with_capacity(inv_id.len() + 32u64)
+            done_buf.push_str("{\"type\":3,\"invocationId\":")
+            std.json.push_str(mut done_buf, inv_id)
+            done_buf.push_str("}\x1e")
+            let done_text = (try done_buf.to_str()).ok() ?? ""
+            if (try ws.send_text(done_text)) is .Err(_) { () }
+        }
+        .MessagePack => {
+            let empty_hdrs: Map<str, str> = Map.new()
+            let seq: i64 = 1i64
+            while seq <= n {
+                let item_val: msgpack.Value = .Map([
+                    msgpack.Entry { key: .Str("sequence"), value: .Uint(seq.to_u64()) }
+                    msgpack.Entry { key: .Str("data"), value: .Str(data.clone()) }
+                ])
+                match (try bsignalr_msgpack.encode_value(item_val)) {
+                    .Ok(item_bytes) => {
+                        match (try bsignalr_msgpack.encode_stream_item_raw_with_headers(inv_id, item_bytes.view_of(), empty_hdrs)) {
+                            .Ok(framed) => {
+                                if (try ws.send_binary(framed.view_of())) is .Err(_) {
+                                    return
+                                }
+                            }
+                            .Err(_) => return
+                        }
+                    }
+                    .Err(_) => return
+                }
+                seq += 1i64
+            }
+            match (try bsignalr_msgpack.encode_completion_void_with_headers(inv_id, empty_hdrs)) {
+                .Ok(done_framed) => {
+                    if (try ws.send_binary(done_framed.view_of())) is .Err(_) { () }
+                }
+                .Err(_) => ()
+            }
+        }
+    }
+}
+
+priv fn dispatch_test_frame_direct(
+    controls: TestControls,
+    host: bsignalr_server_http.LiveHubHost,
+    mgr: bsignalr_server_http.HttpConnectionManager,
+    conn: bsignalr_server_http.HttpConnectionContext,
+    mut ws: bsignalr_server_http.WsServer,
+    frame: bsignalr_server.RawFrame,
+    now_ms: i64,
+) -> bool {
+    let cid = conn.connection_id()
+    let plan = intercept_test_frame(controls, cid, frame)
+    let closed_now = false
+
+    for i in 0u64..plan.forward_frames.len() {
+        let (emitted, did_close) = host.step_frame(cid, plan.forward_frames[i].duplicate(), now_ms)
+        for j in 0u64..emitted.len() {
+            let (tcid, out_f) = emitted[j]
+            if tcid == cid {
+                if (try ws.send_raw_frame(out_f)) is .Err(_) { () }
+            } else {
+                deliver_frame_to_cid(controls, mgr, conn, cid, host, tcid, out_f, true)
+            }
+        }
+        if did_close {
+            closed_now = true
+        }
+    }
+
+    for i in 0u64..plan.pending_check_invs.len() {
+        let inv_id = plan.pending_check_invs[i]
+        if host.take_invocation_result(inv_id) is .Some(res) {
+            match res {
+                .Ok(payload) => {
+                    if decode_client_result_i64(payload) is .Some(val) {
+                        controls.record_client_result(cid, val)
+                    }
+                }
+                .Err(err) => {
+                    controls.record_client_result_error(cid, bsignalr_server.server_error_message(err))
+                }
+            }
+        }
+    }
+
+    for i in 0u64..plan.client_invokes.len() {
+        let (cb, val) = plan.client_invokes[i]
+        match (try host.start_invoke_connection(cid, cb, [.from_i64(val)], .none())) {
+            .Ok(inv_id) => {
+                controls.track_pending_client_result(inv_id, cid)
+                let out_frames = host.drain_outbound(cid)
+                for k in 0u64..out_frames.len() {
+                    if (try ws.send_raw_frame(out_frames[k].duplicate())) is .Err(_) { () }
+                }
+            }
+            .Err(err) => {
+                controls.record_client_result_error(cid, bsignalr_server.server_error_message(err))
+            }
+        }
+    }
+
+    for i in 0u64..plan.perf_streams.len() {
+        let (inv_id, count, size) = plan.perf_streams[i]
+        emit_perf_stream_direct(controls, cid, mut ws, inv_id, count, size)
+    }
+
+    for i in 0u64..plan.direct_replies.len() {
+        if (try ws.send_raw_frame(plan.direct_replies[i].duplicate())) is .Err(_) { () }
+    }
+
+    if plan.force_close {
+        closed_now = true
+    }
+    closed_now
 }
 
 priv fn dispatch_test_frame(
@@ -1323,7 +1484,6 @@ impl http.StreamHandler for TestStreamHandler {
         }
         conn.attach_ws_channels(move out_sink, move cancel_sink)
         let conn_token = conn.connection_token()
-        conn.release()
         let ws_opts = h.routes[route_idx].options.web_sockets
         let ws_cfg = bsignalr_server_http.WsServerConfig {
             max_frame_bytes: ws_opts.max_frame_bytes
@@ -1333,6 +1493,7 @@ impl http.StreamHandler for TestStreamHandler {
         let job = UpgradedWsJob {
             conn_id
             route_idx
+            hub_name: h.routes[route_idx].hub_name.clone()
             fd
             buffered
             ws_config: ws_cfg
@@ -1341,6 +1502,10 @@ impl http.StreamHandler for TestStreamHandler {
             poll_gen
             out_ch
             cancel_ch
+            controls: h.controls.share()
+            manager: h.routes[route_idx].dispatcher.manager()
+            connection: move conn
+            hub_state: h.routes[route_idx].host.share_state()
         }
         if move h.ws_bridge.push_job_deferred(move job) is .Some(unused) {
             h.deferred_jobs.push(move unused)
@@ -1499,24 +1664,100 @@ priv fn pump_active_streams(
     }
 }
 
+priv fn ws_worker_drive(
+    move duplex: http.Duplex,
+    ws_config: bsignalr_server_http.WsServerConfig,
+    close_timeout_ms: u64,
+    move out_rx: std.sync.Receiver<bsignalr_server_http.WsOutboundCmd>,
+    move cancel_rx: std.sync.Receiver<()>,
+    controls: TestControls,
+    host: bsignalr_server_http.LiveHubHost,
+    manager: bsignalr_server_http.HttpConnectionManager,
+    connection: bsignalr_server_http.HttpConnectionContext,
+    poll_gen: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    bsignalr_server_http.run_ws_duplex_direct(move duplex, ws_config, close_timeout_ms, move out_rx, move cancel_rx) { mut ws, msg =>
+        if !connection.is_poll_superseded(poll_gen) {
+            let raw_frame = bsignalr_server_http.ws_message_to_frame(msg)
+            let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+            let closed = dispatch_test_frame_direct(controls, host, manager, connection, mut ws, raw_frame, now_ms)
+            if closed {
+                false
+            } else {
+                true
+            }
+        } else {
+            true
+        }
+    }
+}
+
 priv fn ws_worker_run(bridge: WsBridge, job_id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let b = bridge.share()
     defer b.release()
     let .Some(job) = b.take_job(job_id) else { return }
-    let UpgradedWsJob { conn_id, route_idx, fd, buffered, ws_config, close_timeout_ms, conn_token, poll_gen, out_ch, cancel_ch } = move job
+    let UpgradedWsJob {
+        conn_id,
+        route_idx: _,
+        hub_name,
+        fd,
+        buffered,
+        ws_config,
+        close_timeout_ms,
+        conn_token: _,
+        poll_gen,
+        out_ch,
+        cancel_ch,
+        controls,
+        manager,
+        connection,
+        hub_state,
+    } = move job
+    let sip_key = hub_state.sip_key()
+    let desc_res = if hub_name == "PerfHub" {
+        try build_perf_hub_descriptor(hub_name, sip_key)
+    } else {
+        try build_test_hub_descriptor(hub_name, sip_key)
+    }
+    let desc = match desc_res {
+        .Ok(d) => d
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            out_ch.close()
+            out_ch.release()
+            cancel_ch.close()
+            cancel_ch.release()
+            controls.release()
+            manager.release()
+            connection.release()
+            hub_state.release()
+            return
+        }
+    }
+    let host = bsignalr_server_http.LiveHubHost.from_shared_state(move desc, move hub_state)
     let duplex = http.Duplex.from_fd(conn_id, move fd, move buffered)
     let out_rx = out_ch.with_receiver(|r: std.sync.Receiver<bsignalr_server_http.WsOutboundCmd>| -> std.sync.Receiver<bsignalr_server_http.WsOutboundCmd> { r.share() })
     let cancel_rx = cancel_ch.with_receiver(|r: std.sync.Receiver<()>| -> std.sync.Receiver<()> { r.share() })
-    let graceful = bsignalr_server_http.run_ws_duplex(move duplex, ws_config, close_timeout_ms, move out_rx, move cancel_rx) { msg =>
-        let raw_frame = bsignalr_server_http.ws_message_to_frame(msg)
-        b.emit_event(.Frame { route_idx, conn_token: conn_token.clone(), poll_gen, frame: raw_frame })
-        true
-    }
+    let graceful = ws_worker_drive(move duplex, ws_config, close_timeout_ms, move out_rx, move cancel_rx, controls, host, manager, connection, poll_gen)
     out_ch.close()
     out_ch.release()
     cancel_ch.close()
     cancel_ch.release()
-    b.emit_event(.Closed { route_idx, conn_token, poll_gen, graceful })
+    let close_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+    if !connection.is_poll_superseded(poll_gen) {
+        connection.detach_ws_channels()
+        if graceful || !connection.client_reconnect_expected() {
+            let _ = host.disconnect(connection.connection_id(), close_ms)
+            if (try manager.dispose_and_remove(connection, true)) is .Err(_) { () }
+        } else {
+            host.mark_transport_disconnected(connection.connection_id())
+            connection.mark_inactive(close_ms)
+        }
+    }
+    host.release()
+    connection.release()
+    manager.release()
+    controls.release()
 }
 
 priv fn drain_ws_accept_loop(bridge: WsBridge) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -1569,6 +1810,7 @@ priv fn make_route(
         pattern: pattern.clone()
         negotiate_path: "$pattern/negotiate"
         refresh_path: "$pattern/refresh"
+        hub_name: hub_name.clone()
         require_auth
         options: options.duplicate()
         dispatcher: disp

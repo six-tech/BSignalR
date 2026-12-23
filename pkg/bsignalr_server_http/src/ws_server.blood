@@ -19,7 +19,7 @@ pub const WS_CLOSE_MESSAGE_TOO_BIG: u16 = 1009u16
 pub const WS_CLOSE_INTERNAL_ERROR: u16 = 1011u16
 
 priv const WS_MAX_CONTROL_BYTES: u64 = 125u64
-priv const WS_READ_CHUNK_BYTES: u64 = 16_384u64
+priv const WS_READ_CHUNK_BYTES: u64 = 65_536u64
 
 /// Computes the RFC 6455 `Sec-WebSocket-Accept` response header value for `sec_websocket_key`,
 /// delegating directly to `http.websocket_accept_key`.
@@ -229,6 +229,21 @@ pub fn WsServer.take_tx(mut s: WsServer) -> std.bytes.Bytes {
     std.mem.replace(mut s.tx, std.bytes.Bytes.new())
 }
 
+/// Swaps `s`'s outbound wire buffer with `other` in O(1) without copying or reallocating.
+pub fn WsServer.swap_tx(mut s: WsServer, mut other: std.bytes.Bytes) {
+    let prev = std.mem.replace(mut s.tx, std.bytes.Bytes.new())
+    let taken = std.mem.replace(mut other, move prev)
+    s.tx = move taken
+}
+
+/// Encodes one SignalR `RawFrame` (`Text` or `Binary`) directly into `s`'s outbound buffer.
+pub fn WsServer.send_raw_frame(mut s: WsServer, frame: bsignalr_server.RawFrame) fails { WsServerError } {
+    match frame {
+        .Text { text } => s.send_text(text)?
+        .Binary { bytes } => s.send_binary(bytes.view_of())?
+    }
+}
+
 /// Encodes an unmasked server text frame into `s`'s outbound buffer.
 pub fn WsServer.send_text(mut s: WsServer, text: str) fails { WsServerError } {
     if s.phase != .Open {
@@ -326,14 +341,14 @@ priv fn compact_rx(mut s: WsServer) {
         return
     }
     if s.rx_at >= s.rx.len() {
-        s.rx = std.bytes.Bytes.new()
+        s.rx.clear()
         s.rx_at = 0u64
         return
     }
     if s.rx_at >= 4096u64 || s.rx_at * 2u64 >= s.rx.len() {
-        let rem: Vec<u8> = bsignalr_server.copy_bytes(s.rx.view_range(s.rx_at, s.rx.len()))
-        let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem.len())
-        next.push_bytes(rem.view_of())
+        let rem_len = s.rx.len() - s.rx_at
+        let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem_len)
+        next.push_bytes(s.rx.view_range(s.rx_at, s.rx.len()))
         s.rx = move next
         s.rx_at = 0u64
     }
@@ -574,7 +589,7 @@ priv fn flush_duplex_bytes(
             .Failed { .. } => return (move d, move buf, at, true)
         }
     }
-    buf = std.bytes.Bytes.new()
+    buf.clear()
     at = 0u64
     if d.wants_write() {
         let (d2, fl) = d.flush()
@@ -595,31 +610,27 @@ pub enum WsOutboundCmd {
     Close { code: u16, reason: str }
 }
 
-/// Drives a full-duplex RFC 6455 server WebSocket over `http.Duplex` in a single-owner loop
-/// using `std.sync.IoSlot` + `std.sync.wait_any` (multiplexing socket `Io`, outbound `Chan`,
-/// cancel `Chan`, and optional keepalive/close timeout `Timer`).
-///
-/// Always removes the `Io` wait source before closing `duplex`.
-/// Returns `true` if the peer completed a graceful RFC 6455 Close handshake, or `false` on
-/// abnormal disconnect, write error, or cancel (allowing stateful reconnect to retain the session).
-pub fn run_ws_duplex(
+/// Drives a full-duplex RFC 6455 server WebSocket over `http.Duplex` in a single-owner loop,
+/// passing `mut WsServer` into `on_message` so replies can be encoded directly on the worker
+/// thread and flushed immediately without an outbound channel round-trip.
+pub fn run_ws_duplex_direct(
     move duplex: http.Duplex,
     config: WsServerConfig,
     close_timeout_ms: u64,
     move outbound_rx: std.sync.Receiver<WsOutboundCmd>,
     move cancel_rx: std.sync.Receiver<()>,
-    on_message: (http.WsMessage) -> bool from { on_message },
+    on_message: (mut WsServer, http.WsMessage) -> bool from { on_message },
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     // Preserve any unread trailing bytes already attached to `Duplex` by draining them first.
     let trailing: Vec<u8> = bsignalr_server.copy_bytes(duplex.buffered_view())
     let ws: WsServer = WsServer.new(config, trailing.view_of())
     let d: http.Duplex = move duplex
-    let read_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let read_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WS_READ_CHUNK_BYTES)
     if trailing.len() > 0u64 {
         // Consume the already-copied buffered bytes from `d` so they are never processed twice.
         let (d_next, _) = d.read(mut read_buf, trailing.len())
         d = move d_next
-        read_buf = std.bytes.Bytes.new()
+        read_buf.clear()
     }
 
     let raw_fd: i32 = d.fd()
@@ -631,7 +642,7 @@ pub fn run_ws_duplex(
 
     let want_write_reg: bool = false
     let io_src: Option<std.sync.WaitSource> = .None
-    let out_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WS_READ_CHUNK_BYTES)
     let out_at: u64 = 0u64
     let graceful_close: bool = false
     let closing_deadline_ns: Option<u64> = .None
@@ -648,7 +659,7 @@ pub fn run_ws_duplex(
             match ev_res {
                 .Ok(.Some(ev)) => match ev {
                     .Message { message } => {
-                        if !on_message(message) {
+                        if !on_message(mut ws, message) {
                             if (try ws.send_close(WS_CLOSE_NORMAL, "")) is .Err(_) {
                                 done = true
                             }
@@ -674,10 +685,16 @@ pub fn run_ws_duplex(
             }
         }
 
-        // 2. Move newly encoded `ws.tx` bytes into `out_buf` and flush non-blockingly.
+        // 2. Move newly encoded `ws.tx` bytes into `out_buf` (zero-copy swap when empty) and flush.
         if ws.has_pending_tx() {
-            let pending = ws.take_tx()
-            out_buf.push_bytes(pending.view_of())
+            if out_at >= out_buf.len() {
+                out_buf.clear()
+                out_at = 0u64
+                ws.swap_tx(mut out_buf)
+            } else {
+                let pending = ws.take_tx()
+                out_buf.push_bytes(pending.view_of())
+            }
         }
         if out_at < out_buf.len() || d.wants_write() {
             let (d2, b2, at2, wfail) = flush_duplex_bytes(d, move out_buf, out_at)
@@ -735,28 +752,36 @@ pub fn run_ws_duplex(
             }
         }
 
-        // 5. Build active wait sources (cancel, socket io, outbound channel).
-        let sources: Vec<std.sync.WaitSource> = []
+        // 5. Wait on active sources using stack arrays (zero Vec allocation per loop).
         let idx_cancel: i64 = -1i64
         let idx_io: i64 = -1i64
         let idx_out: i64 = -1i64
-        if !cancel_closed {
-            idx_cancel = sources.len().to_i64()
-            sources.push(cancel_src)
+        let wait_res: Option<Option<u32>> = match io_src {
+            .Some(s_io) => {
+                if !cancel_closed && !outbound_closed && ws.phase() == .Open {
+                    idx_cancel = 0i64
+                    idx_io = 1i64
+                    idx_out = 2i64
+                    let srcs: [std.sync.WaitSource; 3] = [cancel_src, s_io, out_src]
+                    try std.sync.wait_any(mut slot, srcs, closing_deadline_ns)
+                } else if !cancel_closed {
+                    idx_cancel = 0i64
+                    idx_io = 1i64
+                    let srcs: [std.sync.WaitSource; 2] = [cancel_src, s_io]
+                    try std.sync.wait_any(mut slot, srcs, closing_deadline_ns)
+                } else if !outbound_closed && ws.phase() == .Open {
+                    idx_io = 0i64
+                    idx_out = 1i64
+                    let srcs: [std.sync.WaitSource; 2] = [s_io, out_src]
+                    try std.sync.wait_any(mut slot, srcs, closing_deadline_ns)
+                } else {
+                    idx_io = 0i64
+                    let srcs: [std.sync.WaitSource; 1] = [s_io]
+                    try std.sync.wait_any(mut slot, srcs, closing_deadline_ns)
+                }
+            }
+            .None => break
         }
-        if io_src is .Some(s_io) {
-            idx_io = sources.len().to_i64()
-            sources.push(s_io)
-        }
-        if !outbound_closed && ws.phase() == .Open {
-            idx_out = sources.len().to_i64()
-            sources.push(out_src)
-        }
-        if sources.is_empty() {
-            break
-        }
-
-        let wait_res: Option<Option<u32>> = try std.sync.wait_any(mut slot, sources.view_of(), closing_deadline_ns)
         let woken_idx: i64 = match wait_res {
             .Some(.Some(i)) => i.to_i64()
             .Some(.None) => {
@@ -789,27 +814,38 @@ pub fn run_ws_duplex(
                 .Err(.Empty) => ()
             }
         } else if idx_out >= 0i64 && woken_idx == idx_out {
-            match slot.chan_recv(out_chan) {
-                .Ok(cmd) => match cmd {
-                    .Text { text } => {
-                        if (try ws.send_text(text)) is .Err(_) { done = true }
+            // Drain all immediately queued outbound commands to coalesce WS frames into one write.
+            loop {
+                match slot.chan_recv(out_chan) {
+                    .Ok(cmd) => match cmd {
+                        .Text { text } => {
+                            if (try ws.send_text(text)) is .Err(_) {
+                                done = true
+                                break
+                            }
+                        }
+                        .Binary { data } => {
+                            if (try ws.send_binary(data.view_of())) is .Err(_) {
+                                done = true
+                                break
+                            }
+                        }
+                        .Close { code, reason } => {
+                            if (try ws.send_close(code, reason)) is .Err(_) { done = true }
+                            closing_deadline_ns = .Some(std.sys.Clock.now() + close_timeout_ms * 1_000_000u64)
+                            break
+                        }
                     }
-                    .Binary { data } => {
-                        if (try ws.send_binary(data.view_of())) is .Err(_) { done = true }
+                    .Err(.Closed) => {
+                        outbound_closed = true
+                        if ws.phase() == .Open {
+                            if (try ws.send_close(WS_CLOSE_NORMAL, "")) is .Err(_) { done = true }
+                            closing_deadline_ns = .Some(std.sys.Clock.now() + close_timeout_ms * 1_000_000u64)
+                        }
+                        break
                     }
-                    .Close { code, reason } => {
-                        if (try ws.send_close(code, reason)) is .Err(_) { done = true }
-                        closing_deadline_ns = .Some(std.sys.Clock.now() + close_timeout_ms * 1_000_000u64)
-                    }
+                    .Err(.Empty) => break
                 }
-                .Err(.Closed) => {
-                    outbound_closed = true
-                    if ws.phase() == .Open {
-                        if (try ws.send_close(WS_CLOSE_NORMAL, "")) is .Err(_) { done = true }
-                        closing_deadline_ns = .Some(std.sys.Clock.now() + close_timeout_ms * 1_000_000u64)
-                    }
-                }
-                .Err(.Empty) => ()
             }
         } else if idx_io >= 0i64 && woken_idx == idx_io {
             // Flush any queued outbound bytes first when writable.
@@ -825,7 +861,7 @@ pub fn run_ws_duplex(
             // Drain all immediately readable bytes into `ws`.
             if !done {
                 loop {
-                    read_buf = std.bytes.Bytes.new()
+                    read_buf.clear()
                     let (d2, rflow) = d.read(mut read_buf, WS_READ_CHUNK_BYTES)
                     d = move d2
                     match rflow {
@@ -865,4 +901,24 @@ pub fn run_ws_duplex(
     cancel_rx.release()
     d.close()
     graceful_close
+}
+
+/// Drives a full-duplex RFC 6455 server WebSocket over `http.Duplex` in a single-owner loop
+/// using `std.sync.IoSlot` + `std.sync.wait_any` (multiplexing socket `Io`, outbound `Chan`,
+/// cancel `Chan`, and optional keepalive/close timeout `Timer`).
+///
+/// Always removes the `Io` wait source before closing `duplex`.
+/// Returns `true` if the peer completed a graceful RFC 6455 Close handshake, or `false` on
+/// abnormal disconnect, write error, or cancel (allowing stateful reconnect to retain the session).
+pub fn run_ws_duplex(
+    move duplex: http.Duplex,
+    config: WsServerConfig,
+    close_timeout_ms: u64,
+    move outbound_rx: std.sync.Receiver<WsOutboundCmd>,
+    move cancel_rx: std.sync.Receiver<()>,
+    on_message: (http.WsMessage) -> bool from { on_message },
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    run_ws_duplex_direct(move duplex, config, close_timeout_ms, move outbound_rx, move cancel_rx) { mut _ws, msg =>
+        on_message(msg)
+    }
 }
