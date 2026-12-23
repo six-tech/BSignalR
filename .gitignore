@@ -1,0 +1,8 @@
+.blood/
+*.exe
+*.obj
+*.pdb
+target/
+docs/dist/
+docs/node_modules/
+artifacts-temp/
