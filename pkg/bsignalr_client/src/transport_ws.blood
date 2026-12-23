@@ -1,0 +1,824 @@
+namespace bsignalr_client
+
+// Full-duplex RFC 6455 WebSocket transport driven by sans-I/O `http.WsClient` inside a
+// single-owner event loop over `std.sync.IoSlot` + `std.sync.wait_any`.
+// Multiplexes:
+//   - socket `Io` (`std.os.Fd`)
+//   - outbound `Chan` (`WsOutboundCmd`)
+//   - keepalive / server-timeout `Timer`
+//   - immediate shutdown `InboxSignal` (never relies on `Channel.recv` waking on `CancelToken`)
+// Zero `pkg/tls` types leak into any public signature here.
+
+/// Outbound command accepted by the WebSocket event loop's channel source.
+@derive(Eq, Show)
+pub enum WsOutboundCmd {
+    SendText { text: str }
+    SendBinary { bytes: Vec<u8> }
+    SendPing { bytes: Vec<u8> }
+    Close
+}
+
+priv fn ws_random_nonce() -> [u8; 16] needs { std.sys.Random } fails { Error } {
+    let raw = try { std.sys.Random.bytes(16u64)? } catch {
+        err => fail Error.transport_failure(.Some(.WebSockets), "random nonce failed: $err")
+    }
+    if raw.len() < 16u64 {
+        fail Error.transport_failure(.Some(.WebSockets), "short random nonce")
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+priv fn ws_random_mask() -> [u8; 4] needs { std.sys.Random } fails { Error } {
+    let raw = try { std.sys.Random.bytes(4u64)? } catch {
+        err => fail Error.transport_failure(.Some(.WebSockets), "random mask failed: $err")
+    }
+    if raw.len() < 4u64 {
+        fail Error.transport_failure(.Some(.WebSockets), "short random mask")
+    }
+    [raw[0], raw[1], raw[2], raw[3]]
+}
+
+priv fn ws_interest(want_write: bool) -> std.sys.Interest {
+    let read_only = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    if want_write {
+        read_only.with(std.sys.InterestFlag.Writable)
+    } else {
+        read_only
+    }
+}
+
+priv fn ws_now_ms() -> u64 {
+    std.sync.wait_clock_ns() / 1_000_000u64
+}
+
+priv fn ws_deadline_ns(timeout_ms: u64) -> Option<u64> {
+    if timeout_ms == 0u64 {
+        return .None
+    }
+    let delta = if timeout_ms > std.u64.MAX / 1_000_000u64 {
+        std.u64.MAX
+    } else {
+        timeout_ms * 1_000_000u64
+    }
+    let now = std.sync.wait_clock_ns()
+    if delta > std.u64.MAX - now {
+        .Some(std.u64.MAX)
+    } else {
+        .Some(now + delta)
+    }
+}
+
+priv fn ws_format_host_header(parsed: http.Url) -> str {
+    let port = if parsed.port == 0u16 { http.default_port(parsed.scheme) } else { parsed.port }
+    if port == http.default_port(parsed.scheme) {
+        parsed.host.clone()
+    } else {
+        "${parsed.host}:$port"
+    }
+}
+
+priv fn ws_resolve_v4_addr(host: str, port: u16, allow_private: bool) -> std.sys.SocketAddr
+    needs { http.HostLookup }
+    fails { Error } {
+    let resolved_ip: Option<http.Ip> = match http.parse_ip(host) {
+        .Some(ip) => .Some(ip)
+        .None => {
+            let addrs = try { http.HostLookup.resolve(host)? } catch {
+                err => fail Error.transport_failure(.Some(.WebSockets), "DNS lookup failed for '$host': $err")
+            }
+            let picked: Option<http.Ip> = .None
+            for i in 0u64..addrs.len() {
+                if http.parse_ip(addrs[i]) is .Some(ip) {
+                    if ip is http.Ip.V4 { .. } {
+                        if allow_private || !http.is_private(addrs[i]) {
+                            picked = .Some(ip)
+                            break
+                        }
+                    }
+                }
+            }
+            picked
+        }
+    }
+    match resolved_ip {
+        .Some(http.Ip.V4 { addr }) => {
+            let ip_text = host.clone()
+            if !allow_private && http.is_private(ip_text) {
+                fail Error.configuration("allow_private_ips", "refusing private address '$host'")
+            }
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port)
+        }
+        .Some(http.Ip.V6 { .. }) => {
+            fail Error.transport_failure(.Some(.WebSockets), "IPv6 WebSocket dial is not supported on Windows Blood 0.0.19; use IPv4 127.0.0.1")
+        }
+        .None => fail Error.transport_failure(.Some(.WebSockets), "no IPv4 address resolved for '$host'")
+    }
+}
+
+priv fn ws_connect_fd_nonblocking(
+    addr: std.sys.SocketAddr,
+    timeout_ms: u64,
+) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll }
+    fails { Error } {
+    let start = try { std.sys.Net.connect_start(addr)? } catch {
+        err => fail Error.transport_failure(.Some(.WebSockets), "TCP connect failed: $err")
+    }
+    match move start {
+        std.os.TcpConnectStart.Connected { fd } => move fd
+        std.os.TcpConnectStart.InProgress { fd } => {
+            let slot = std.sync.IoSlot.new()
+            let src = try {
+                slot.io(fd.borrow(), std.sys.Interest.of(std.sys.InterestFlag.Writable))?
+            } catch {
+                err => {
+                    let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+                    std.sys.Net.close_quiet(move fd)
+                    fail Error.transport_failure(.Some(.WebSockets), "poll register failed: $err")
+                }
+            }
+            let deadline = ws_deadline_ns(timeout_ms)
+            let wait_res: Option<u32> = try {
+                std.sync.wait_any(mut slot, [src], deadline)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    let _ = try { slot.remove(src)? } catch { std.sys.IoError { .. } => false }
+                    let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+                    std.sys.Net.close_quiet(move fd)
+                    fail Error.transport_failure(.Some(.WebSockets), "connect wait failed")
+                }
+                std.tasks.Cancelled { .. } => {
+                    let _ = try { slot.remove(src)? } catch { std.sys.IoError { .. } => false }
+                    let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+                    std.sys.Net.close_quiet(move fd)
+                    fail Error.canceled("connect canceled")
+                }
+            }
+            let _ = try { slot.remove(src)? } catch { std.sys.IoError { .. } => false }
+            let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+            match wait_res {
+                .None => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail Error.timeout(.Connect, timeout_ms)
+                }
+                .Some(_) => {
+                    try {
+                        std.sys.Net.connect_finish(fd)?
+                    } catch {
+                        err => {
+                            std.sys.Net.close_quiet(move fd)
+                            fail Error.transport_failure(.Some(.WebSockets), "TCP connect finish failed: $err")
+                        }
+                    }
+                    move fd
+                }
+            }
+        }
+    }
+}
+
+priv fn ws_flush_tx(
+    fd: std.os.Fd,
+    mut client: http.WsClient,
+) -> bool
+    needs { std.sys.Net, std.sys.Random }
+    fails { Error } {
+    while client.has_pending_reply() {
+        let mask = ws_random_mask()?
+        let _ = client.encode_next_reply(mask)
+    }
+    while client.has_tx() {
+        let tx = client.tx_view()
+        if tx.is_empty() { break }
+        let buf = std.bytes.Bytes.with_capacity(tx.len())
+        buf.push_bytes(tx)
+        let sent_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, buf, 0u64)?)
+        } catch {
+            err => .Err(err)
+        }
+        match sent_res {
+            .Ok(0u64) => return true
+            .Ok(n) => client.consume_tx(n)
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => return true
+            .Err(err) => fail Error.transport_failure(.Some(.WebSockets), "WebSocket send failed: $err")
+        }
+    }
+    false
+}
+
+priv fn ws_convert_events(
+    events: [http.WsEvent],
+    mut pending: Vec<TransportFrame>,
+) -> bool {
+    let opened = false
+    for i in 0u64..events.len() {
+        match events[i] {
+            http.WsEvent.Opened { .. } => opened = true
+            http.WsEvent.Message(http.WsMessage.Text(text)) => {
+                pending.push(.Text { text: text.clone() })
+            }
+            http.WsEvent.Message(http.WsMessage.Binary(bytes)) => {
+                pending.push(.Binary { bytes: copy_bytes(bytes.view_of()) })
+            }
+            http.WsEvent.Ping(_) | http.WsEvent.Pong(_) => ()
+            http.WsEvent.Closed(http.WsClosed.Clean(http.WsClose.NoStatus)) => {
+                pending.push(.Closed { clean: true, code: 1005u16, reason: "" })
+            }
+            http.WsEvent.Closed(http.WsClosed.Clean(http.WsClose.Status { code, reason })) => {
+                pending.push(.Closed { clean: true, code, reason: reason.clone() })
+            }
+            http.WsEvent.Closed(http.WsClosed.Abnormal) => {
+                pending.push(.Closed { clean: false, code: 1006u16, reason: "unexpected EOF" })
+            }
+        }
+    }
+    opened
+}
+
+/// Single-owner full-duplex WebSocket transport wrapping sans-I/O `http.WsClient` and
+/// `std.sync.IoSlot` + `std.sync.wait_any`.
+pub linear struct WsSession {
+    priv fd: std.os.Fd
+    priv client: http.WsClient
+    priv slot: std.sync.IoSlot
+    priv io_src: std.sync.WaitSource
+    priv cmd_ch: std.sync.Channel<WsOutboundCmd>
+    priv cmd_src: std.sync.ChanSource<WsOutboundCmd>
+    priv cmd_sink: std.sync.Sink<WsOutboundCmd>
+    priv cmd_closed: bool
+    priv cancel_src: std.sync.WaitSource
+    priv cancel_sig: Option<std.sync.InboxSignal>
+    priv timer_src: std.sync.WaitSource
+    priv liveness: bsignalr_protocol.LivenessTracker
+    priv protocol: bsignalr_protocol.HubProtocolKind
+    priv want_write: bool
+    priv pending: Vec<TransportFrame>
+    priv rx_buf: std.bytes.Bytes
+    priv closed: bool
+}
+
+/// Returns a thread-safe outbound command sink feeding this `WsSession`'s `IoSlot`.
+pub fn WsSession.command_sink(s: WsSession) -> std.sync.Sink<WsOutboundCmd> {
+    s.cmd_sink.share()
+}
+
+/// Returns an immediate wake/cancel signal registered on this `WsSession`'s `IoSlot`.
+pub fn WsSession.cancel_signal(s: WsSession) -> Option<std.sync.InboxSignal> {
+    match s.cancel_sig {
+        .Some(sig) => .Some(sig.share())
+        .None => .None
+    }
+}
+
+priv fn ws_rearm_io(
+    mut slot: std.sync.IoSlot,
+    fd: std.os.Fd,
+    mut io_src: std.sync.WaitSource,
+    want_write: bool,
+) needs { std.sys.Poll } fails { Error } {
+    let _ = try { slot.remove(io_src)? } catch { std.sys.IoError { .. } => false }
+    io_src = try { slot.io(fd.borrow(), ws_interest(want_write))? } catch {
+        err => fail Error.transport_failure(.Some(.WebSockets), "poll rearm failed: $err")
+    }
+}
+
+priv fn ws_read_and_receive(
+    fd: std.os.Fd,
+    mut client: http.WsClient,
+    mut rx_buf: std.bytes.Bytes,
+    mut pending: Vec<TransportFrame>,
+    mut liveness: bsignalr_protocol.LivenessTracker,
+) -> (bool, bool)
+    needs { std.sys.Net }
+    fails { Error } {
+    let got_eof = false
+    let opened = false
+    loop {
+        rx_buf.clear()
+        let read_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv(fd, mut rx_buf)?)
+        } catch {
+            err => .Err(err)
+        }
+        match read_res {
+            .Ok(0u64) => {
+                let events: Vec<http.WsEvent> = []
+                client.on_eof(mut events)
+                if ws_convert_events(events.view_of(), mut pending) {
+                    opened = true
+                }
+                got_eof = true
+                break
+            }
+            .Ok(_) => {
+                let events: Vec<http.WsEvent> = []
+                try {
+                    client.receive(rx_buf.view_of(), mut events)?
+                } catch {
+                    err => fail Error.protocol("WebSocket frame error: $err")
+                }
+                liveness.on_received(ws_now_ms())
+                if ws_convert_events(events.view_of(), mut pending) {
+                    opened = true
+                }
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break
+            .Err(err) => fail Error.transport_failure(.Some(.WebSockets), "WebSocket recv failed: $err")
+        }
+    }
+    (opened, got_eof)
+}
+
+/// Opens a `ws://` WebSocket connection using sans-I/O `http.WsClient` and completes the
+/// RFC 6455 HTTP/1.1 101 upgrade inside the `std.sync.IoSlot` + `std.sync.wait_any` loop.
+pub fn WsSession.open(
+    req: TransportOpenRequest,
+    liveness_cfg: bsignalr_protocol.LivenessConfig,
+) -> WsSession
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup }
+    fails { Error } {
+    let parsed = try { http.ws_parse_url(req.url)? } catch {
+        err => fail Error.configuration("url", "invalid WebSocket URL: $err")
+    }
+    if parsed.scheme is http.Scheme.Http && !req.allow_insecure {
+        fail Error.configuration("allow_insecure", "cleartext ws:// requires allow_insecure")
+    }
+    if parsed.scheme is http.Scheme.Https {
+        fail Error.tls("wss:// via raw IoSlot requires TLS stream wrapping; use ws:// for local loopback or enable TLS wrapper")
+    }
+    let port = if parsed.port == 0u16 { http.default_port(parsed.scheme) } else { parsed.port }
+    let addr = ws_resolve_v4_addr(parsed.host, port, req.allow_private_ips)?
+    let nonce = ws_random_nonce()?
+    let fd = ws_connect_fd_nonblocking(addr, req.connect_timeout_ms)?
+    let max_msg = req.max_message_size ?? 4_194_304u64
+    let max_frame = if max_msg > 1_048_576u64 { max_msg } else { 1_048_576u64 }
+    let ws_cfg = http.WsClientConfig {
+        max_frame_bytes: max_frame
+        max_message_bytes: max_msg
+        max_header_bytes: 16_384u64
+        auto_pong: true
+    }
+    let host_hdr = ws_format_host_header(parsed)
+    let client = try {
+        http.WsClient.connect(host_hdr, parsed.target, nonce, req.headers.view_of(), .None, ws_cfg)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error.transport_failure(.Some(.WebSockets), "WebSocket handshake build failed: $err")
+        }
+    }
+    let cmd_ch = std.sync.Channel.new<WsOutboundCmd>(64u64)
+    let cmd_sink = cmd_ch.sink()
+    let cmd_rx: std.sync.Receiver<WsOutboundCmd> = cmd_ch.with_receiver { r => r.share() }
+    let slot = std.sync.IoSlot.new()
+    let cmd_src = slot.chan(cmd_rx)
+    cmd_rx.release()
+    let cancel_src = slot.inbox()
+    let cancel_sig = slot.inbox_signal(cancel_src)
+    let now_ms = ws_now_ms()
+    let liveness = bsignalr_protocol.LivenessTracker.new(liveness_cfg, now_ms)
+    let timer_ns = liveness.ping_deadline() * 1_000_000u64
+    let timer_src = slot.timer(timer_ns)
+    let want_write = try { ws_flush_tx(fd, mut client)? } catch {
+        err => {
+            let _ = slot.remove_chan(move cmd_src)
+            let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+            cmd_sink.release()
+    cmd_ch.release()
+            match move cancel_sig { .Some(s) => s.release(), .None => () }
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+    let io_src = try { slot.io(fd.borrow(), ws_interest(want_write))? } catch {
+        err => {
+            let _ = slot.remove_chan(move cmd_src)
+            let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+            cmd_sink.release()
+    cmd_ch.release()
+            match move cancel_sig { .Some(s) => s.release(), .None => () }
+            std.sys.Net.close_quiet(move fd)
+            fail Error.transport_failure(.Some(.WebSockets), "poll register failed: $err")
+        }
+    }
+    let pending: Vec<TransportFrame> = []
+    let rx_buf = std.bytes.Bytes.with_capacity(16_384u64)
+    let hs_deadline = ws_deadline_ns(req.connect_timeout_ms)
+    let opened = false
+    while !opened {
+        let ready: Option<u32> = try {
+            std.sync.wait_any(mut slot, [cancel_src, io_src], hs_deadline)?
+        } catch {
+            std.sys.IoError { .. } => {
+                let _ = try { slot.remove(io_src)? } catch { std.sys.IoError { .. } => false }
+                let _ = slot.remove_chan(move cmd_src)
+                let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+                cmd_sink.release()
+    cmd_ch.release()
+                match move cancel_sig { .Some(s) => s.release(), .None => () }
+                std.sys.Net.close_quiet(move fd)
+                fail Error.transport_failure(.Some(.WebSockets), "upgrade wait failed")
+            }
+            std.tasks.Cancelled { .. } => {
+                let _ = try { slot.remove(io_src)? } catch { std.sys.IoError { .. } => false }
+                let _ = slot.remove_chan(move cmd_src)
+                let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+                cmd_sink.release()
+    cmd_ch.release()
+                match move cancel_sig { .Some(s) => s.release(), .None => () }
+                std.sys.Net.close_quiet(move fd)
+                fail Error.canceled("upgrade canceled")
+            }
+        }
+        match ready {
+            .None => {
+                let _ = try { slot.remove(io_src)? } catch { std.sys.IoError { .. } => false }
+                let _ = slot.remove_chan(move cmd_src)
+                let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+                cmd_sink.release()
+    cmd_ch.release()
+                match move cancel_sig { .Some(s) => s.release(), .None => () }
+                std.sys.Net.close_quiet(move fd)
+                fail Error.timeout(.Connect, req.connect_timeout_ms)
+            }
+            .Some(0u32) => {
+                let _ = try { slot.remove(io_src)? } catch { std.sys.IoError { .. } => false }
+                let _ = slot.remove_chan(move cmd_src)
+                let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+                cmd_sink.release()
+    cmd_ch.release()
+                match move cancel_sig { .Some(s) => s.release(), .None => () }
+                std.sys.Net.close_quiet(move fd)
+                fail Error.canceled("upgrade canceled")
+            }
+            .Some(_) => {
+                want_write = try { ws_flush_tx(fd, mut client)? } catch {
+                    err => {
+                        let _ = try { slot.remove(io_src)? } catch { std.sys.IoError { .. } => false }
+                        let _ = slot.remove_chan(move cmd_src)
+                        let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+                        cmd_sink.release()
+    cmd_ch.release()
+                        match move cancel_sig { .Some(s) => s.release(), .None => () }
+                        std.sys.Net.close_quiet(move fd)
+                        fail err
+                    }
+                }
+                let step_res: Result<(bool, bool), Error> = try {
+                    .Ok(ws_read_and_receive(fd, mut client, mut rx_buf, mut pending, mut liveness)?)
+                } catch {
+                    err => .Err(err)
+                }
+                match step_res {
+                    .Ok((did_open, got_eof)) => {
+                        if did_open || client.phase() is http.WsPhase.Open {
+                            opened = true
+                        } else if got_eof {
+                            let _ = try { slot.remove(io_src)? } catch { std.sys.IoError { .. } => false }
+                            let _ = slot.remove_chan(move cmd_src)
+                            let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+                            cmd_sink.release()
+    cmd_ch.release()
+                            match move cancel_sig { .Some(s) => s.release(), .None => () }
+                            std.sys.Net.close_quiet(move fd)
+                            fail Error.handshake("server closed connection before completing WebSocket upgrade")
+                        } else {
+                            let _rearmed: bool = try {
+                                ws_rearm_io(mut slot, fd, mut io_src, want_write)?
+                                true
+                            } catch {
+                                err => {
+                                    let _ = err.message
+                                    false
+                                }
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        let _ = try { slot.remove(io_src)? } catch { std.sys.IoError { .. } => false }
+                        let _ = slot.remove_chan(move cmd_src)
+                        let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+                        cmd_sink.release()
+    cmd_ch.release()
+                        match move cancel_sig { .Some(s) => s.release(), .None => () }
+                        std.sys.Net.close_quiet(move fd)
+                        fail err
+                    }
+                }
+            }
+        }
+    }
+    let _rearmed_final: bool = try {
+        ws_rearm_io(mut slot, fd, mut io_src, want_write)?
+        true
+    } catch {
+        err => {
+            let _ = err.message
+            false
+        }
+    }
+    WsSession {
+        fd
+        client
+        slot
+        io_src
+        cmd_ch
+        cmd_src
+        cmd_sink
+        cmd_closed: false
+        cancel_src
+        cancel_sig
+        timer_src
+        liveness
+        protocol: req.protocol
+        want_write
+        pending
+        rx_buf
+        closed: false
+    }
+}
+
+priv fn ws_apply_cmd(
+    mut client: http.WsClient,
+    cmd: WsOutboundCmd,
+    mask: [u8; 4],
+) -> bool fails { Error } {
+    match cmd {
+        .SendText { text } => {
+            try { client.send_text(text, mask)? } catch {
+                err => fail Error.transport_failure(.Some(.WebSockets), "send_text failed: $err")
+            }
+            false
+        }
+        .SendBinary { bytes } => {
+            try { client.send_binary(bytes.view_of(), mask)? } catch {
+                err => fail Error.transport_failure(.Some(.WebSockets), "send_binary failed: $err")
+            }
+            false
+        }
+        .SendPing { bytes } => {
+            try { client.send_ping(bytes.view_of(), mask)? } catch {
+                err => fail Error.transport_failure(.Some(.WebSockets), "send_ping failed: $err")
+            }
+            false
+        }
+        .Close => {
+            let _closed_ok: bool = try { client.close(http.WsClose.normal(), mask)?; true } catch {
+                http.WsError.InvalidState => false
+                http.WsError.ControlTooLarge { .. } => false
+                http.WsError.MalformedFrame => false
+                http.WsError.BadUrl { .. } => false
+                http.WsError.BadHeader { .. } => false
+                http.WsError.BadUpgrade { .. } => false
+                http.WsError.BadAcceptKey => false
+                http.WsError.HeaderTooLarge { .. } => false
+                http.WsError.MaskedServerFrame => false
+                http.WsError.FragmentedControl => false
+                http.WsError.UnexpectedContinuation => false
+                http.WsError.InterleavedDataFrame => false
+                http.WsError.InvalidUtf8 => false
+                http.WsError.TooLarge { .. } => false
+            }
+            true
+        }
+    }
+}
+
+/// Sends one `TransportFrame` immediately through the sans-I/O `WsClient` and flushes to socket.
+pub fn WsSession.send(mut s: WsSession, frame: TransportFrame)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { Error } {
+    if s.closed {
+        fail Error.closed_locally()
+    }
+    let mask = ws_random_mask()?
+    let should_close = match frame {
+        .Text { text } => ws_apply_cmd(mut s.client, .SendText { text: text.clone() }, mask)?
+        .Binary { bytes } => ws_apply_cmd(mut s.client, .SendBinary { bytes: copy_bytes(bytes.view_of()) }, mask)?
+        .Closed { .. } => ws_apply_cmd(mut s.client, .Close, mask)?
+    }
+    s.want_write = ws_flush_tx(s.fd, mut s.client)?
+    s.liveness.on_sent(ws_now_ms())
+    ws_rearm_io(mut s.slot, s.fd, mut s.io_src, s.want_write)?
+    if should_close {
+        s.closed = true
+    }
+}
+
+/// Waits up to `timeout_ms` via `std.sync.wait_any` multiplexing cancel inbox, outbound command
+/// channel, socket I/O, and keepalive/server-timeout timer.
+pub fn WsSession.recv(mut s: WsSession, timeout_ms: u64) -> Option<TransportFrame>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { Error } {
+    if !s.pending.is_empty() {
+        let first = s.pending[0].duplicate()
+        let rest: Vec<TransportFrame> = Vec.with_capacity(s.pending.len())
+        for i in 1u64..s.pending.len() {
+            rest.push(s.pending[i].duplicate())
+        }
+        s.pending = rest
+        return .Some(first)
+    }
+    if s.closed {
+        return .Some(.Closed { clean: true, code: 1000u16, reason: "" })
+    }
+    let deadline = ws_deadline_ns(timeout_ms)
+    loop {
+        let next_t = s.liveness.ping_deadline()
+        let _ = s.slot.set_timer(s.timer_src, next_t * 1_000_000u64)
+        let sources: Vec<std.sync.WaitSource> = if s.cmd_closed {
+            [s.cancel_src, s.io_src, s.timer_src]
+        } else {
+            [s.cancel_src, s.io_src, s.cmd_src.source(), s.timer_src]
+        }
+        let ready: Option<u32> = try {
+            std.sync.wait_any(
+                mut s.slot,
+                sources.view_of(),
+                deadline,
+            )?
+        } catch {
+            std.sys.IoError { .. } => fail Error.transport_failure(.Some(.WebSockets), "wait_any failed")
+            std.tasks.Cancelled { .. } => fail Error.canceled("WebSocket receive canceled")
+        }
+        let winner = match ready {
+            .None => return .None
+            .Some(idx) => {
+                if s.cmd_closed && idx >= 2u32 { 3u32 } else { idx }
+            }
+        }
+        match winner {
+            0u32 => {
+                s.closed = true
+                return .Some(.Closed { clean: true, code: 1000u16, reason: "canceled" })
+            }
+            2u32 => {
+                loop {
+                    match s.slot.chan_recv(s.cmd_src) {
+                        .Ok(cmd) => {
+                            let mask = ws_random_mask()?
+                            if ws_apply_cmd(mut s.client, cmd, mask)? {
+                                s.closed = true
+                            }
+                            s.liveness.on_sent(ws_now_ms())
+                        }
+                        .Err(std.sync.TryRecvError.Closed) => {
+                            s.cmd_closed = true
+                            break
+                        }
+                        .Err(std.sync.TryRecvError.Empty) => break
+                    }
+                }
+                s.want_write = ws_flush_tx(s.fd, mut s.client)?
+                ws_rearm_io(mut s.slot, s.fd, mut s.io_src, s.want_write)?
+                if s.closed {
+                    return .Some(.Closed { clean: true, code: 1000u16, reason: "" })
+                }
+            }
+            1u32 => {
+                s.want_write = ws_flush_tx(s.fd, mut s.client)?
+                let (_, got_eof) = ws_read_and_receive(
+                    s.fd,
+                    mut s.client,
+                    mut s.rx_buf,
+                    mut s.pending,
+                    mut s.liveness,
+                )?
+                if s.client.has_pending_reply() || s.client.has_tx() {
+                    s.want_write = ws_flush_tx(s.fd, mut s.client)?
+                }
+                ws_rearm_io(mut s.slot, s.fd, mut s.io_src, s.want_write)?
+                if got_eof {
+                    s.closed = true
+                }
+                if !s.pending.is_empty() {
+                    let first = s.pending[0].duplicate()
+                    let rest: Vec<TransportFrame> = Vec.with_capacity(s.pending.len())
+                    for i in 1u64..s.pending.len() {
+                        rest.push(s.pending[i].duplicate())
+                    }
+                    s.pending = rest
+                    return .Some(first)
+                }
+                if s.closed {
+                    return .Some(.Closed { clean: false, code: 1006u16, reason: "unexpected EOF" })
+                }
+            }
+            _ => {
+                let tick_ms = ws_now_ms()
+                match s.liveness.poll(tick_ms) {
+                    bsignalr_protocol.LivenessAction.Idle { .. } => ()
+                    bsignalr_protocol.LivenessAction.SendPing => {
+                        let ping = bsignalr_protocol.ping_frame(s.protocol)
+                        let tf = transport_frame_from_serialized(ping)?
+                        s.send(tf)?
+                    }
+                    bsignalr_protocol.LivenessAction.TimedOut => {
+                        s.closed = true
+                        fail Error.timeout(.ServerTimeout, 0u64)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs the single-owner WebSocket event loop forwarding inbound frames to `out_tx` until
+/// closed, canceled via `InboxSignal`, or fatal error.
+pub fn WsSession.run_loop(mut s: WsSession, out_tx: std.sync.Sink<TransportFrame>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    loop {
+        let next_res: Result<Option<TransportFrame>, Error> = try {
+            .Ok(s.recv(5_000u64)?)
+        } catch {
+            err => .Err(err)
+        }
+        match next_res {
+            .Ok(.Some(.Closed { clean, code, reason })) => {
+                let _ = out_tx.send(.Closed { clean, code, reason })
+                break
+            }
+            .Ok(.Some(frame)) => {
+                if out_tx.send(frame) is .Err(_) {
+                    break
+                }
+            }
+            .Ok(.None) => ()
+            .Err(err) => {
+                let _ = out_tx.send(.Closed { clean: false, code: 1006u16, reason: err.message })
+                break
+            }
+        }
+    }
+}
+
+/// Sends a best-effort Close frame, removes all `IoSlot` registrations, closes `IoSlot`,
+/// releases channels, and closes the underlying TCP socket.
+pub fn WsSession.close(move s: WsSession)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let WsSession {
+        fd,
+        client,
+        slot,
+        io_src,
+        cmd_ch,
+        cmd_src,
+        cmd_sink,
+        cmd_closed: _,
+        cancel_src: _,
+        cancel_sig,
+        timer_src: _,
+        liveness: _,
+        protocol: _,
+        want_write: _,
+        pending: _,
+        rx_buf: _,
+        closed,
+    } = move s
+    if !closed {
+        let mask_res: Result<[u8; 4], Error> = try { .Ok(ws_random_mask()?) } catch { e => .Err(e) }
+        if mask_res is .Ok(mask) {
+            let _close_ok: bool = try { client.close(http.WsClose.normal(), mask)?; true } catch {
+                http.WsError.InvalidState => false
+                http.WsError.ControlTooLarge { .. } => false
+                http.WsError.MalformedFrame => false
+                http.WsError.BadUrl { .. } => false
+                http.WsError.BadHeader { .. } => false
+                http.WsError.BadUpgrade { .. } => false
+                http.WsError.BadAcceptKey => false
+                http.WsError.HeaderTooLarge { .. } => false
+                http.WsError.MaskedServerFrame => false
+                http.WsError.FragmentedControl => false
+                http.WsError.UnexpectedContinuation => false
+                http.WsError.InterleavedDataFrame => false
+                http.WsError.InvalidUtf8 => false
+                http.WsError.TooLarge { .. } => false
+            }
+            let _flush_ok: bool = try {
+                let _ = ws_flush_tx(fd, mut client)?
+                true
+            } catch {
+                err => {
+                    let _ = err.message
+                    false
+                }
+            }
+        }
+    }
+    // Remove descriptor from poller BEFORE closing fd.
+    let _ = try { slot.remove(io_src)? } catch { std.sys.IoError { .. } => false }
+    let _ = slot.remove_chan(move cmd_src)
+    let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+    cmd_sink.release()
+    cmd_ch.release()
+    match move cancel_sig {
+        .Some(sig) => sig.release()
+        .None => ()
+    }
+    std.sys.Net.close_quiet(move fd)
+}

@@ -1,0 +1,201 @@
+namespace bsignalr_client
+
+// Native HTTP Long Polling transport backed by `http.ClientFetch`:
+// - Initial `GET ?id=<token>` must return `200 OK`.
+// - Subsequent `GET` polls deliver `Text` or `Binary` frames (`204 No Content` ends cleanly).
+// - Outbound sends use `POST` (`text/plain` or `application/octet-stream`).
+// - Stop sends a best-effort `DELETE ?id=<token>` to notify the server.
+
+/// Classification of a Long Polling `GET` HTTP status code.
+@derive(Eq, Show, Copy)
+pub enum PollOutcome {
+    Frames
+    Ended
+    Failed { status: u16 }
+}
+
+/// Classifies a Long Polling response status matching ASP.NET Core / `LongPollingTransport`.
+pub fn classify_poll_status(status: u16) -> PollOutcome {
+    if status == 200u16 {
+        .Frames
+    } else if status == 204u16 {
+        .Ended
+    } else {
+        .Failed { status }
+    }
+}
+
+/// Converts a Long Polling response body into a `TransportFrame` in the active transfer format.
+pub fn poll_frame_from_bytes(body: [u8], binary: bool) -> TransportFrame fails { Error } {
+    if binary {
+        .Binary { bytes: copy_bytes(body) }
+    } else {
+        let text = try { std.text.from_utf8_slice(body)? } catch {
+            std.Malformed { .. } => fail Error.protocol("the server sent a Long Polling body that is not UTF-8")
+        }
+        .Text { text }
+    }
+}
+
+/// Live HTTP Long Polling transport session.
+pub struct LpSession {
+    priv http_url: str
+    priv headers: Vec<(str, str)>
+    priv binary: bool
+    priv poll_timeout_ms: u64
+    priv request_timeout_ms: u64
+    priv allow_insecure: bool
+    priv allow_private_ips: bool
+    priv pending: Vec<TransportFrame>
+    priv closed: bool
+    priv delete_sent: bool
+}
+
+/// Opens a Long Polling session by performing the mandatory initial `GET ?id=<token>`.
+pub fn LpSession.open(req: TransportOpenRequest) -> LpSession
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let req_timeout = if req.connect_timeout_ms == 0u64 { 30_000u64 } else { req.connect_timeout_ms }
+    let poll_timeout = req.long_polling_timeout_ms + req_timeout
+    let resp = execute_http_exchange(HttpExchangeRequest {
+        method: "GET"
+        url: req.http_url.clone()
+        headers: copy_headers(req.headers.view_of())
+        body: []
+        timeout_ms: req_timeout
+        allow_insecure: req.allow_insecure
+        allow_private_ips: req.allow_private_ips
+    })?
+    if resp.status == 401u16 || resp.status == 403u16 {
+        fail Error.authentication(.Some(resp.status), "Long Polling initial GET returned HTTP ${resp.status}")
+    }
+    if resp.status != 200u16 {
+        fail Error.transport_failure(.Some(.LongPolling), "Long Polling initial GET returned HTTP ${resp.status}")
+    }
+    let binary = req.protocol is .MessagePack
+    let pending: Vec<TransportFrame> = []
+    if !resp.body.is_empty() {
+        pending.push(poll_frame_from_bytes(resp.body.view_of(), binary)?)
+    }
+    LpSession {
+        http_url: req.http_url.clone()
+        headers: copy_headers(req.headers.view_of())
+        binary
+        poll_timeout_ms: poll_timeout
+        request_timeout_ms: req_timeout
+        allow_insecure: req.allow_insecure
+        allow_private_ips: req.allow_private_ips
+        pending
+        closed: false
+        delete_sent: false
+    }
+}
+
+/// Sends one outbound frame via HTTP `POST`.
+pub fn LpSession.send(mut s: LpSession, frame: TransportFrame)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    if s.closed {
+        fail Error.closed_locally()
+    }
+    let (body_bytes, content_type): (Vec<u8>, str) = match frame {
+        .Text { text } => (std.bytes.of_str(text), "text/plain; charset=utf-8")
+        .Binary { bytes } => (copy_bytes(bytes.view_of()), "application/octet-stream")
+        .Closed { .. } => {
+            s.close()
+            return
+        }
+    }
+    let post_headers = copy_headers(s.headers.view_of())
+    post_headers.push(("Content-Type", content_type))
+    let resp = execute_http_exchange(HttpExchangeRequest {
+        method: "POST"
+        url: s.http_url.clone()
+        headers: post_headers
+        body: body_bytes
+        timeout_ms: s.request_timeout_ms
+        allow_insecure: s.allow_insecure
+        allow_private_ips: s.allow_private_ips
+    })?
+    if resp.status == 401u16 || resp.status == 403u16 {
+        fail Error.authentication(.Some(resp.status), "Long Polling POST returned HTTP ${resp.status}")
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail Error.transport_failure(.Some(.LongPolling), "Long Polling POST returned HTTP ${resp.status}")
+    }
+}
+
+/// Issues the next `GET` poll (returning any buffered initial frames first).
+pub fn LpSession.recv(mut s: LpSession, timeout_ms: u64) -> Option<TransportFrame>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    if !s.pending.is_empty() {
+        let first = s.pending[0].duplicate()
+        let rest: Vec<TransportFrame> = Vec.with_capacity(s.pending.len())
+        for i in 1u64..s.pending.len() {
+            rest.push(s.pending[i].duplicate())
+        }
+        s.pending = rest
+        return .Some(first)
+    }
+    if s.closed {
+        return .Some(.Closed { clean: true, code: 1000u16, reason: "" })
+    }
+    let effective_timeout = if timeout_ms > 0u64 { timeout_ms } else { s.poll_timeout_ms }
+    let resp = execute_http_exchange(HttpExchangeRequest {
+        method: "GET"
+        url: s.http_url.clone()
+        headers: copy_headers(s.headers.view_of())
+        body: []
+        timeout_ms: effective_timeout
+        allow_insecure: s.allow_insecure
+        allow_private_ips: s.allow_private_ips
+    })?
+    match classify_poll_status(resp.status) {
+        .Frames => {
+            if resp.body.is_empty() {
+                .None
+            } else {
+                .Some(poll_frame_from_bytes(resp.body.view_of(), s.binary)?)
+            }
+        }
+        .Ended => {
+            s.closed = true
+            .Some(.Closed { clean: true, code: 1000u16, reason: "" })
+        }
+        .Failed { status } => {
+            s.closed = true
+            if status == 401u16 || status == 403u16 {
+                fail Error.authentication(.Some(status), "Long Polling GET returned HTTP $status")
+            }
+            fail Error.transport_failure(.Some(.LongPolling), "Long Polling GET returned HTTP $status")
+        }
+    }
+}
+
+/// Sends a best-effort HTTP `DELETE ?id=<token>` and marks the session closed.
+pub fn LpSession.close(mut s: LpSession)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if !s.delete_sent {
+        s.delete_sent = true
+        let delete_ok: bool = try {
+            let resp = execute_http_exchange(HttpExchangeRequest {
+                method: "DELETE"
+                url: s.http_url.clone()
+                headers: copy_headers(s.headers.view_of())
+                body: []
+                timeout_ms: s.request_timeout_ms
+                allow_insecure: s.allow_insecure
+                allow_private_ips: s.allow_private_ips
+            })?
+            resp.status < 400u16
+        } catch {
+            err => {
+                let _ignored = err.message
+                false
+            }
+        }
+        let _ = delete_ok
+    }
+    s.closed = true
+}

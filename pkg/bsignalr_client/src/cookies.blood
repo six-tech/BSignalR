@@ -1,0 +1,429 @@
+namespace bsignalr_client
+
+// Pure RFC 6265 cookie jar matching upstream `dxn-signalr-client/src/communication/cookies.rs`.
+// Safe, value-based, deterministic (caller passes `now_secs: i64`), zero ambient I/O.
+
+/// Default per-domain cookie cap.
+pub const COOKIE_PER_DOMAIN_CAPACITY: u64 = 50u64
+/// Default total cookie cap across all domains.
+pub const COOKIE_TOTAL_CAPACITY: u64 = 300u64
+
+@derive(Eq, Show)
+pub struct StoredCookie {
+    pub name: str
+    pub value: str
+    pub domain: str
+    pub path: str
+    pub host_only: bool
+    pub secure: bool
+    pub expires_at: Option<i64>
+    pub created: u64
+}
+
+/// Deep-copies a `StoredCookie`.
+pub fn StoredCookie.duplicate(c: StoredCookie) -> StoredCookie {
+    StoredCookie {
+        name: c.name.clone()
+        value: c.value.clone()
+        domain: c.domain.clone()
+        path: c.path.clone()
+        host_only: c.host_only
+        secure: c.secure
+        expires_at: c.expires_at
+        created: c.created
+    }
+}
+
+@derive(Eq, Show)
+priv struct CookieOrigin {
+    priv host: str
+    priv path: str
+    priv secure: bool
+}
+
+priv fn cj_lower_str(s: str) -> str {
+    bsignalr_protocol.fold_lower(s)
+}
+
+priv fn parse_cookie_origin(url: str) -> Option<CookieOrigin> {
+    let scheme_pos = try { url.find("://")? } catch { std.NotFound { .. } => return .None }
+    let scheme = cj_lower_str(url[0u64..scheme_pos].clone())
+    let secure = if scheme == "https" || scheme == "wss" {
+        true
+    } else if scheme == "http" || scheme == "ws" {
+        false
+    } else {
+        return .None
+    }
+    let after_scheme = url[(scheme_pos + 3u64)..url.len()]
+    let path_idx = after_scheme.len()
+    for i in 0u64..after_scheme.len() {
+        let b = after_scheme.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            path_idx = i
+            break
+        }
+    }
+    let authority = after_scheme[0u64..path_idx]
+    let host_part = match try { authority.find("@")? } catch { std.NotFound { .. } => authority.len() } {
+        idx if idx < authority.len() => authority[(idx + 1u64)..authority.len()]
+        _ => authority
+    }
+    if host_part.is_empty() { return .None }
+    let host_end = host_part.len()
+    if host_part.byte(0u64) == 91u8 {
+        match try { host_part.find("]")? } catch { std.NotFound { .. } => host_part.len() } {
+            rb if rb < host_part.len() => host_end = rb + 1u64
+            _ => return .None
+        }
+    } else {
+        for i in 0u64..host_part.len() {
+            if host_part.byte(i) == 58u8 {
+                host_end = i
+                break
+            }
+        }
+    }
+    let host = cj_lower_str(host_part[0u64..host_end].clone())
+    if host.is_empty() { return .None }
+    let raw_path = if path_idx < after_scheme.len() && after_scheme.byte(path_idx) == 47u8 {
+        let tail = after_scheme[path_idx..after_scheme.len()]
+        let end = tail.len()
+        for i in 0u64..tail.len() {
+            let b = tail.byte(i)
+            if b == 63u8 || b == 35u8 {
+                end = i
+                break
+            }
+        }
+        tail[0u64..end].clone()
+    } else {
+        "/"
+    }
+    .Some(CookieOrigin { host, path: raw_path.clone(), secure })
+}
+
+priv fn default_cookie_path(request_path: str) -> str {
+    if request_path.is_empty() || request_path.byte(0u64) != 47u8 {
+        return "/"
+    }
+    let last_slash = 0u64
+    let found = false
+    for i in 0u64..request_path.len() {
+        if request_path.byte(i) == 47u8 {
+            last_slash = i
+            found = true
+        }
+    }
+    if !found || last_slash == 0u64 {
+        "/"
+    } else {
+        request_path[0u64..last_slash].clone()
+    }
+}
+
+priv fn domain_matches(host: str, domain: str, host_only: bool) -> bool {
+    if host_only { return host == domain }
+    if host == domain { return true }
+    if host.len() <= domain.len() { return false }
+    if !host.ends_with(domain) { return false }
+    let dot_pos = host.len() - domain.len() - 1u64
+    host.byte(dot_pos) == 46u8
+}
+
+priv fn path_matches(request_path: str, cookie_path: str) -> bool {
+    if request_path == cookie_path { return true }
+    if !request_path.starts_with(cookie_path) { return false }
+    if cookie_path.ends_with("/") { return true }
+    request_path.len() > cookie_path.len() && request_path.byte(cookie_path.len()) == 47u8
+}
+
+priv fn strip_leading_dot(domain: str) -> str {
+    let start: u64 = 0u64
+    while start < domain.len() && domain.byte(start) == 46u8 {
+        start += 1u64
+    }
+    domain[start..domain.len()].clone()
+}
+
+priv fn parse_set_cookie_header(origin: CookieOrigin, header: str, now_secs: i64) -> Option<StoredCookie> {
+    let parts = header.split(";")
+    if parts.is_empty() { return .None }
+    let first = parts[0].trim()
+    let eq_pos = try { first.find("=")? } catch { std.NotFound { .. } => return .None }
+    let name = first[0u64..eq_pos].trim()
+    if name.is_empty() { return .None }
+    let value = first[(eq_pos + 1u64)..first.len()].trim()
+    let domain = origin.host.clone()
+    let host_only = true
+    let path = default_cookie_path(origin.path)
+    let secure = false
+    let expires_at: Option<i64> = .None
+    for i in 1u64..parts.len() {
+        let attr = parts[i].trim()
+        if attr.is_empty() { continue }
+        let eq = try { attr.find("=")? } catch { std.NotFound { .. } => attr.len() }
+        let attr_name = cj_lower_str(attr[0u64..eq].trim())
+        let attr_val = if eq < attr.len() { attr[(eq + 1u64)..attr.len()].trim() } else { "" }
+        if attr_name == "domain" && !attr_val.is_empty() {
+            let candidate = strip_leading_dot(cj_lower_str(attr_val))
+            if !candidate.is_empty() && domain_matches(origin.host, candidate, false) {
+                domain = candidate
+                host_only = false
+            }
+        } else if attr_name == "path" && attr_val.starts_with("/") {
+            path = attr_val.clone()
+        } else if attr_name == "secure" {
+            secure = true
+        } else if attr_name == "max-age" {
+            let parsed_age: Option<i64> = try {
+                let v = std.num.parse_i64(attr_val)?
+                .Some(v)
+            } catch {
+                std.Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            match parsed_age {
+                .Some(secs) => {
+                    if secs <= 0i64 {
+                        expires_at = .Some(now_secs)
+                    } else {
+                        expires_at = .Some(now_secs + secs)
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    .Some(StoredCookie {
+        name: name.clone()
+        value: value.clone()
+        domain
+        path
+        host_only
+        secure
+        expires_at
+        created: 0u64
+    })
+}
+
+/// Deterministic RFC 6265 cookie jar stored by value in client configuration.
+@derive(Eq, Show)
+pub struct CookieJar {
+    pub cookies: Vec<StoredCookie>
+    pub sequence: u64
+    pub per_domain_cap: u64
+    pub total_cap: u64
+}
+
+/// Creates an empty `CookieJar` with default RFC 6265 eviction limits.
+pub fn CookieJar.new() -> CookieJar {
+    CookieJar {
+        cookies: []
+        sequence: 0u64
+        per_domain_cap: COOKIE_PER_DOMAIN_CAPACITY
+        total_cap: COOKIE_TOTAL_CAPACITY
+    }
+}
+
+/// Deep-copies a `CookieJar`.
+pub fn CookieJar.duplicate(jar: CookieJar) -> CookieJar {
+    let copied: Vec<StoredCookie> = Vec.with_capacity(jar.cookies.len())
+    for i in 0u64..jar.cookies.len() {
+        copied.push(jar.cookies[i].duplicate())
+    }
+    CookieJar {
+        cookies: copied
+        sequence: jar.sequence
+        per_domain_cap: jar.per_domain_cap
+        total_cap: jar.total_cap
+    }
+}
+
+/// Number of cookies currently retained.
+pub fn CookieJar.len(jar: CookieJar) -> u64 {
+    jar.cookies.len()
+}
+
+/// Whether the jar is empty.
+pub fn CookieJar.is_empty(jar: CookieJar) -> bool {
+    jar.cookies.is_empty()
+}
+
+/// Removes all stored cookies.
+pub fn CookieJar.clear(mut jar: CookieJar) {
+    jar.cookies.clear()
+}
+
+priv fn is_expired(c: StoredCookie, now_secs: i64) -> bool {
+    match c.expires_at {
+        .Some(exp) => exp <= now_secs
+        .None => false
+    }
+}
+
+priv fn prune_and_evict(mut jar: CookieJar, domain: str, now_secs: i64) {
+    let live: Vec<StoredCookie> = Vec.with_capacity(jar.cookies.len())
+    for i in 0u64..jar.cookies.len() {
+        if !is_expired(jar.cookies[i], now_secs) {
+            live.push(jar.cookies[i].duplicate())
+        }
+    }
+    jar.cookies = live
+    loop {
+        let count: u64 = 0u64
+        let oldest_idx: Option<u64> = .None
+        let oldest_seq: u64 = std.u64.MAX
+        for i in 0u64..jar.cookies.len() {
+            if jar.cookies[i].domain == domain {
+                count += 1u64
+                if jar.cookies[i].created < oldest_seq {
+                    oldest_seq = jar.cookies[i].created
+                    oldest_idx = .Some(i)
+                }
+            }
+        }
+        if count <= jar.per_domain_cap { break }
+        match oldest_idx {
+            .Some(idx) => {
+                let kept: Vec<StoredCookie> = Vec.with_capacity(jar.cookies.len())
+                for i in 0u64..jar.cookies.len() {
+                    if i != idx { kept.push(jar.cookies[i].duplicate()) }
+                }
+                jar.cookies = kept
+            }
+            .None => break
+        }
+    }
+    while jar.cookies.len() > jar.total_cap {
+        let oldest_idx: u64 = 0u64
+        let oldest_seq: u64 = jar.cookies[0].created
+        for i in 1u64..jar.cookies.len() {
+            if jar.cookies[i].created < oldest_seq {
+                oldest_seq = jar.cookies[i].created
+                oldest_idx = i
+            }
+        }
+        let kept: Vec<StoredCookie> = Vec.with_capacity(jar.cookies.len())
+        for i in 0u64..jar.cookies.len() {
+            if i != oldest_idx { kept.push(jar.cookies[i].duplicate()) }
+        }
+        jar.cookies = kept
+    }
+}
+
+/// Parses and stores a `Set-Cookie` header received from `url`.
+pub fn CookieJar.store_set_cookie(mut jar: CookieJar, url: str, header: str, now_secs: i64) -> bool {
+    let .Some(origin) = parse_cookie_origin(url) else { return false }
+    let .Some(cookie) = parse_set_cookie_header(origin, header, now_secs) else { return false }
+    let expired = is_expired(cookie, now_secs)
+    let existing_idx: Option<u64> = .None
+    for i in 0u64..jar.cookies.len() {
+        let s = jar.cookies[i]
+        if s.name == cookie.name && s.domain == cookie.domain
+            && s.path == cookie.path && s.host_only == cookie.host_only {
+            existing_idx = .Some(i)
+            break
+        }
+    }
+    match existing_idx {
+        .Some(idx) if expired => {
+            let kept: Vec<StoredCookie> = Vec.with_capacity(jar.cookies.len())
+            for i in 0u64..jar.cookies.len() {
+                if i != idx { kept.push(jar.cookies[i].duplicate()) }
+            }
+            jar.cookies = kept
+            true
+        }
+        .None if expired => false
+        .Some(idx) => {
+            let kept_created = jar.cookies[idx].created
+            let updated = StoredCookie {
+                name: cookie.name
+                value: cookie.value
+                domain: cookie.domain.clone()
+                path: cookie.path
+                host_only: cookie.host_only
+                secure: cookie.secure
+                expires_at: cookie.expires_at
+                created: kept_created
+            }
+            let _ = jar.cookies.replace(idx, updated.duplicate()) catch { std.NotFound { .. } => updated }
+            true
+        }
+        .None => {
+            jar.sequence += 1u64
+            let dom = cookie.domain.clone()
+            let inserted = StoredCookie {
+                name: cookie.name
+                value: cookie.value
+                domain: cookie.domain
+                path: cookie.path
+                host_only: cookie.host_only
+                secure: cookie.secure
+                expires_at: cookie.expires_at
+                created: jar.sequence
+            }
+            jar.cookies.push(move inserted)
+            prune_and_evict(mut jar, dom, now_secs)
+            true
+        }
+    }
+}
+
+/// Stores every `Set-Cookie` header found in `headers` for `url`.
+pub fn CookieJar.store_response_headers(mut jar: CookieJar, url: str, headers: [(str, str)], now_secs: i64) {
+    for i in 0u64..headers.len() {
+        let (k, v) = headers[i]
+        if header_name_eq(k, "set-cookie") {
+            let _ = jar.store_set_cookie(url, v, now_secs)
+        }
+    }
+}
+
+/// Builds the RFC 6265 `Cookie` header value matching `url` (longer paths first, then earlier creation).
+pub fn CookieJar.cookie_header(mut jar: CookieJar, url: str, now_secs: i64) -> Option<str> {
+    let .Some(origin) = parse_cookie_origin(url) else { return .None }
+    let live: Vec<StoredCookie> = Vec.with_capacity(jar.cookies.len())
+    for i in 0u64..jar.cookies.len() {
+        if !is_expired(jar.cookies[i], now_secs) {
+            live.push(jar.cookies[i].duplicate())
+        }
+    }
+    jar.cookies = live
+    let matched: Vec<StoredCookie> = []
+    for i in 0u64..jar.cookies.len() {
+        let c = jar.cookies[i]
+        if (!c.secure || origin.secure)
+            && domain_matches(origin.host, c.domain, c.host_only)
+            && path_matches(origin.path, c.path) {
+            matched.push(c.duplicate())
+        }
+    }
+    if matched.is_empty() { return .None }
+    // Insertion sort: longer path first, then earlier `created`.
+    for i in 1u64..matched.len() {
+        let cur = matched[i].duplicate()
+        let j = i
+        while j > 0u64 {
+            let prev = matched[j - 1u64]
+            let comes_before = cur.path.len() > prev.path.len()
+                || (cur.path.len() == prev.path.len() && cur.created < prev.created)
+            if !comes_before { break }
+            let prev_copy = prev.duplicate()
+            let prev_fb = prev.duplicate()
+            let _ = matched.replace(j, prev_copy) catch { std.NotFound { .. } => prev_fb }
+            j -= 1u64
+        }
+        let cur_fb = cur.duplicate()
+        let _ = matched.replace(j, move cur) catch { std.NotFound { .. } => cur_fb }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..matched.len() {
+        if i > 0u64 { out.push_str("; ") }
+        out.push_str(matched[i].name)
+        out.push_byte(61u8)
+        out.push_str(matched[i].value)
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}

@@ -1,0 +1,540 @@
+namespace bsignalr_client
+
+// Typed error model for `bsignalr_client`, matching upstream `dxn-signalr-client/src/error.rs`.
+// Every error carries a matchable `ErrorKind`, optional structured metadata, and a redacted
+// human-readable message that never exposes bearer tokens, `access_token` query values,
+// `Authorization` values, or credentials embedded in URLs.
+
+/// What went wrong, for match-based error handling.
+@derive(Eq, Hash, Show, Copy)
+pub enum ErrorKind {
+    Configuration
+    Negotiate
+    Authentication
+    Timeout
+    Tls
+    Proxy
+    Transport
+    TransportUnavailable
+    Handshake
+    Protocol
+    Serialization
+    Hub
+    ConnectionClosed
+    Paused
+    Canceled
+    InvalidState
+}
+
+/// The operation bounded by an `ErrorKind.Timeout` error.
+@derive(Eq, Hash, Show, Copy)
+pub enum TimeoutOperation {
+    Connect
+    Negotiate
+    Handshake
+    ServerTimeout
+}
+
+/// Human-readable label for a `TimeoutOperation`.
+pub fn timeout_operation_name(op: TimeoutOperation) -> str {
+    match op {
+        .Connect => "connect"
+        .Negotiate => "negotiate"
+        .Handshake => "handshake"
+        .ServerTimeout => "server timeout"
+    }
+}
+
+/// Why an `ErrorKind.ConnectionClosed` connection closed.
+@derive(Eq, Hash, Show, Copy)
+pub enum CloseReason {
+    Local
+    Server
+    ReconnectExhausted
+}
+
+/// One transport attempt recorded when `ErrorKind.TransportUnavailable` is returned.
+@derive(Eq, Show)
+pub struct TransportAttempt {
+    pub transport: bsignalr_protocol.TransportKind
+    pub error: Error
+}
+
+/// Constructs a `TransportAttempt`.
+pub fn TransportAttempt.new(transport: bsignalr_protocol.TransportKind, error: Error) -> TransportAttempt {
+    TransportAttempt { transport, error: error.duplicate() }
+}
+
+/// Deep-copies a `TransportAttempt`.
+pub fn TransportAttempt.duplicate(attempt: TransportAttempt) -> TransportAttempt {
+    TransportAttempt {
+        transport: attempt.transport
+        error: attempt.error.duplicate()
+    }
+}
+
+/// Unified fallible error type returned across `bsignalr_client`.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+    pub message: str
+    pub setting: Option<str>
+    pub status: Option<u16>
+    pub timeout_operation: Option<TimeoutOperation>
+    pub timeout_ms: Option<u64>
+    pub transport: Option<bsignalr_protocol.TransportKind>
+    pub close_reason: Option<CloseReason>
+    pub server_message: Option<str>
+    pub server_allows_reconnect: bool
+    pub attempts: Vec<TransportAttempt>
+    pub source_message: Option<str>
+}
+
+priv fn base_error(kind: ErrorKind, message: str) -> Error {
+    Error {
+        kind
+        message: redact(message)
+        setting: .None
+        status: .None
+        timeout_operation: .None
+        timeout_ms: .None
+        transport: .None
+        close_reason: .None
+        server_message: .None
+        server_allows_reconnect: false
+        attempts: []
+        source_message: .None
+    }
+}
+
+priv fn duplicate_opt_str(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+priv fn duplicate_attempts(attempts: [TransportAttempt]) -> Vec<TransportAttempt> {
+    let out: Vec<TransportAttempt> = Vec.with_capacity(attempts.len())
+    for i in 0u64..attempts.len() {
+        out.push(attempts[i].duplicate())
+    }
+    out
+}
+
+/// Deep-copies an `Error`.
+pub fn Error.duplicate(err: Error) -> Error {
+    Error {
+        kind: err.kind
+        message: err.message.clone()
+        setting: duplicate_opt_str(err.setting)
+        status: err.status
+        timeout_operation: err.timeout_operation
+        timeout_ms: err.timeout_ms
+        transport: err.transport
+        close_reason: err.close_reason
+        server_message: duplicate_opt_str(err.server_message)
+        server_allows_reconnect: err.server_allows_reconnect
+        attempts: duplicate_attempts(err.attempts.view_of())
+        source_message: duplicate_opt_str(err.source_message)
+    }
+}
+
+/// Creates a configuration error naming the rejected setting.
+pub fn Error.configuration(setting: str, message: str) -> Error {
+    let err = base_error(.Configuration, message)
+    Error {
+        kind: err.kind
+        message: err.message
+        setting: .Some(setting.clone())
+        status: err.status
+        timeout_operation: err.timeout_operation
+        timeout_ms: err.timeout_ms
+        transport: err.transport
+        close_reason: err.close_reason
+        server_message: err.server_message
+        server_allows_reconnect: err.server_allows_reconnect
+        attempts: err.attempts
+        source_message: err.source_message
+    }
+}
+
+/// Creates a negotiate failure error with optional HTTP status code.
+pub fn Error.negotiate(status: Option<u16>, message: str) -> Error {
+    let err = base_error(.Negotiate, message)
+    Error {
+        kind: err.kind
+        message: err.message
+        setting: err.setting
+        status
+        timeout_operation: err.timeout_operation
+        timeout_ms: err.timeout_ms
+        transport: err.transport
+        close_reason: err.close_reason
+        server_message: err.server_message
+        server_allows_reconnect: err.server_allows_reconnect
+        attempts: err.attempts
+        source_message: err.source_message
+    }
+}
+
+/// Creates an authentication failure error with optional HTTP status code.
+pub fn Error.authentication(status: Option<u16>, message: str) -> Error {
+    let err = base_error(.Authentication, message)
+    Error {
+        kind: err.kind
+        message: err.message
+        setting: err.setting
+        status
+        timeout_operation: err.timeout_operation
+        timeout_ms: err.timeout_ms
+        transport: err.transport
+        close_reason: err.close_reason
+        server_message: err.server_message
+        server_allows_reconnect: err.server_allows_reconnect
+        attempts: err.attempts
+        source_message: err.source_message
+    }
+}
+
+/// Creates a timeout error naming the operation and bound in milliseconds.
+pub fn Error.timeout(operation: TimeoutOperation, timeout_ms: u64) -> Error {
+    let op_name = timeout_operation_name(operation)
+    let err = base_error(.Timeout, "$op_name timed out after ${timeout_ms}ms")
+    Error {
+        kind: err.kind
+        message: err.message
+        setting: err.setting
+        status: err.status
+        timeout_operation: .Some(operation)
+        timeout_ms: .Some(timeout_ms)
+        transport: err.transport
+        close_reason: err.close_reason
+        server_message: err.server_message
+        server_allows_reconnect: err.server_allows_reconnect
+        attempts: err.attempts
+        source_message: err.source_message
+    }
+}
+
+/// Creates a TLS error.
+pub fn Error.tls(message: str) -> Error {
+    base_error(.Tls, message)
+}
+
+/// Creates a proxy error.
+pub fn Error.proxy(message: str) -> Error {
+    base_error(.Proxy, message)
+}
+
+/// Creates a transport failure error with optional transport identity.
+pub fn Error.transport_failure(transport: Option<bsignalr_protocol.TransportKind>, message: str) -> Error {
+    let err = base_error(.Transport, message)
+    Error {
+        kind: err.kind
+        message: err.message
+        setting: err.setting
+        status: err.status
+        timeout_operation: err.timeout_operation
+        timeout_ms: err.timeout_ms
+        transport
+        close_reason: err.close_reason
+        server_message: err.server_message
+        server_allows_reconnect: err.server_allows_reconnect
+        attempts: err.attempts
+        source_message: err.source_message
+    }
+}
+
+/// Creates a `TransportUnavailable` error containing every failed/skipped attempt.
+pub fn Error.transport_unavailable(attempts: [TransportAttempt], message: str) -> Error {
+    let err = base_error(.TransportUnavailable, message)
+    Error {
+        kind: err.kind
+        message: err.message
+        setting: err.setting
+        status: err.status
+        timeout_operation: err.timeout_operation
+        timeout_ms: err.timeout_ms
+        transport: err.transport
+        close_reason: err.close_reason
+        server_message: err.server_message
+        server_allows_reconnect: err.server_allows_reconnect
+        attempts: duplicate_attempts(attempts)
+        source_message: err.source_message
+    }
+}
+
+/// Creates a handshake error.
+pub fn Error.handshake(message: str) -> Error {
+    base_error(.Handshake, message)
+}
+
+/// Creates a protocol violation error.
+pub fn Error.protocol(message: str) -> Error {
+    base_error(.Protocol, message)
+}
+
+/// Creates a serialization error.
+pub fn Error.serialization(message: str) -> Error {
+    base_error(.Serialization, message)
+}
+
+/// Creates a hub invocation error carrying the server's error message.
+pub fn Error.hub(message: str) -> Error {
+    let redacted = redact(message)
+    let err = base_error(.Hub, redacted)
+    Error {
+        kind: err.kind
+        message: err.message
+        setting: err.setting
+        status: err.status
+        timeout_operation: err.timeout_operation
+        timeout_ms: err.timeout_ms
+        transport: err.transport
+        close_reason: err.close_reason
+        server_message: .Some(redacted)
+        server_allows_reconnect: err.server_allows_reconnect
+        attempts: err.attempts
+        source_message: err.source_message
+    }
+}
+
+/// Creates a local-close error.
+pub fn Error.closed_locally() -> Error {
+    let err = base_error(.ConnectionClosed, "the connection was closed locally")
+    Error {
+        kind: err.kind
+        message: err.message
+        setting: err.setting
+        status: err.status
+        timeout_operation: err.timeout_operation
+        timeout_ms: err.timeout_ms
+        transport: err.transport
+        close_reason: .Some(.Local)
+        server_message: err.server_message
+        server_allows_reconnect: false
+        attempts: err.attempts
+        source_message: err.source_message
+    }
+}
+
+/// Creates a server-close error carrying optional server text and reconnect permission.
+pub fn Error.closed_by_server(server_error: Option<str>, allow_reconnect: bool) -> Error {
+    let redacted_opt: Option<str> = match server_error {
+        .Some(msg) => .Some(redact(msg))
+        .None => .None
+    }
+    let summary = match redacted_opt {
+        .Some(msg) => {
+            if msg.is_empty() {
+                "the server closed the connection"
+            } else {
+                "the server closed the connection: $msg"
+            }
+        }
+        .None => "the server closed the connection"
+    }
+    let err = base_error(.ConnectionClosed, summary)
+    Error {
+        kind: err.kind
+        message: err.message
+        setting: err.setting
+        status: err.status
+        timeout_operation: err.timeout_operation
+        timeout_ms: err.timeout_ms
+        transport: err.transport
+        close_reason: .Some(.Server)
+        server_message: redacted_opt
+        server_allows_reconnect: allow_reconnect
+        attempts: err.attempts
+        source_message: err.source_message
+    }
+}
+
+/// Creates a reconnect-exhausted close error preserving the last attempt's message.
+pub fn Error.reconnect_exhausted(last_error: Option<Error>) -> Error {
+    let (msg, src): (str, Option<str>) = match last_error {
+        .Some(e) => ("reconnect attempts were exhausted: ${e.message}", .Some(e.message.clone()))
+        .None => ("reconnect attempts were exhausted", .None)
+    }
+    let err = base_error(.ConnectionClosed, msg)
+    Error {
+        kind: err.kind
+        message: err.message
+        setting: err.setting
+        status: err.status
+        timeout_operation: err.timeout_operation
+        timeout_ms: err.timeout_ms
+        transport: err.transport
+        close_reason: .Some(.ReconnectExhausted)
+        server_message: err.server_message
+        server_allows_reconnect: false
+        attempts: err.attempts
+        source_message: src
+    }
+}
+
+/// Creates a paused-connection error.
+pub fn Error.paused() -> Error {
+    base_error(.Paused, "the connection is paused")
+}
+
+/// Creates a canceled error.
+pub fn Error.canceled(message: str) -> Error {
+    base_error(.Canceled, message)
+}
+
+/// Creates an invalid-state error.
+pub fn Error.invalid_state(message: str) -> Error {
+    base_error(.InvalidState, message)
+}
+
+/// Attaches a source description to an `Error`.
+pub fn Error.with_source(err: Error, source: str) -> Error {
+    let copy = err.duplicate()
+    Error {
+        kind: copy.kind
+        message: copy.message
+        setting: copy.setting
+        status: copy.status
+        timeout_operation: copy.timeout_operation
+        timeout_ms: copy.timeout_ms
+        transport: copy.transport
+        close_reason: copy.close_reason
+        server_message: copy.server_message
+        server_allows_reconnect: copy.server_allows_reconnect
+        attempts: copy.attempts
+        source_message: .Some(redact(source))
+    }
+}
+
+/// Prefixes `err.message` with contextual detail while preserving structured fields.
+pub fn Error.context(err: Error, label: str) -> Error {
+    let copy = err.duplicate()
+    let combined = redact("$label: ${copy.message}")
+    Error {
+        kind: copy.kind
+        message: combined
+        setting: copy.setting
+        status: copy.status
+        timeout_operation: copy.timeout_operation
+        timeout_ms: copy.timeout_ms
+        transport: copy.transport
+        close_reason: copy.close_reason
+        server_message: copy.server_message
+        server_allows_reconnect: copy.server_allows_reconnect
+        attempts: copy.attempts
+        source_message: copy.source_message
+    }
+}
+
+/// Returns the human-readable error description.
+pub fn Error.describe(err: Error) -> str {
+    err.message.clone()
+}
+
+/// Converts a `bsignalr_protocol.ProtocolError` into a typed client `Error`.
+pub fn from_protocol_error(err: bsignalr_protocol.ProtocolError) -> Error {
+    match err {
+        bsignalr_protocol.ProtocolError.Protocol { message } => Error.protocol(message)
+        bsignalr_protocol.ProtocolError.Serialization { message } => Error.serialization(message)
+        bsignalr_protocol.ProtocolError.Handshake { message } => Error.handshake(message)
+        bsignalr_protocol.ProtocolError.Incomplete => Error.protocol("incomplete frame")
+        bsignalr_protocol.ProtocolError.Negotiate { message } => Error.negotiate(.None, message)
+        bsignalr_protocol.ProtocolError.Configuration { setting, message } => {
+            Error.configuration(setting, message)
+        }
+        bsignalr_protocol.ProtocolError.Hub { message } => Error.hub(message)
+        bsignalr_protocol.ProtocolError.Canceled { message } => Error.canceled(message)
+        bsignalr_protocol.ProtocolError.StaleTransport { message } => {
+            Error.transport_failure(.None, message)
+        }
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn starts_with_ci_at(text: str, pos: u64, needle: str) -> bool {
+    if pos + needle.len() > text.len() { return false }
+    for i in 0u64..needle.len() {
+        if ascii_lower_byte(text.byte(pos + i)) != ascii_lower_byte(needle.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_token_delim(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 38u8 || b == 35u8
+        || b == 34u8 || b == 39u8 || b == 44u8 || b == 59u8 || b == 62u8 || b == 41u8
+}
+
+/// Redacts bearer tokens, `access_token=` query values, `Authorization:` header values, and
+/// `user:pass@` URL credentials from diagnostic strings.
+pub fn redact(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let n = input.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        if starts_with_ci_at(input, i, "access_token=") {
+            out.push_str("access_token=[redacted]")
+            let j: u64 = i + 13u64
+            while j < n && !is_token_delim(input.byte(j)) {
+                j += 1u64
+            }
+            continue(j)
+        }
+        if starts_with_ci_at(input, i, "authorization:") {
+            out.push_str("Authorization: [redacted]")
+            let j: u64 = i + 14u64
+            while j < n && input.byte(j) != 13u8 && input.byte(j) != 10u8 {
+                j += 1u64
+            }
+            continue(j)
+        }
+        if starts_with_ci_at(input, i, "bearer ") {
+            out.push_str("Bearer [redacted]")
+            let j: u64 = i + 7u64
+            while j < n && !is_token_delim(input.byte(j)) {
+                j += 1u64
+            }
+            continue(j)
+        }
+        if starts_with_ci_at(input, i, "basic ") {
+            out.push_str("Basic [redacted]")
+            let j: u64 = i + 6u64
+            while j < n && !is_token_delim(input.byte(j)) {
+                j += 1u64
+            }
+            continue(j)
+        }
+        if starts_with_ci_at(input, i, "://") {
+            out.push_str("://")
+            let auth_start: u64 = i + 3u64
+            let j: u64 = auth_start
+            let at_pos: Option<u64> = .None
+            while j < n {
+                let b = input.byte(j)
+                if b == 47u8 || b == 63u8 || b == 35u8 || is_token_delim(b) { break }
+                if b == 64u8 {
+                    at_pos = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            match at_pos {
+                .Some(at) => {
+                    out.push_str("[redacted]@")
+                    continue(at + 1u64)
+                }
+                .None => continue(auth_start)
+            }
+        }
+        out.push_byte(input.byte(i))
+        continue(i + 1u64)
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "[redacted]" }
+}

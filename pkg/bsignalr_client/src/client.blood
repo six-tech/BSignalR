@@ -1,0 +1,1000 @@
+namespace bsignalr_client
+
+// `SignalRClient` orchestrating negotiation, transport fallback (WS -> SSE -> LP, skipping
+// SSE automatically for MessagePack), JSON+`0x1E` handshake preserving trailing bytes,
+// stateful reconnect replay (`StatefulMessageBuffer`), `service ClientHandler` + `HubEvent`
+// pull API + non-capturing `CallbackRegistry`, unary `invoke`/`send`, server->client
+// `ServerStream`, and client->server `ClientStreamWriter`.
+
+/// Active transport backing one `SignalRClient` instance.
+priv enum ActiveTransport {
+    None
+    Service { handle: u64, kind: bsignalr_protocol.TransportKind }
+    LiveWs { session: WsSession }
+    LiveSse { session: SseSession }
+    LiveLp { session: LpSession }
+}
+
+/// Native SignalR client handle. Linear so live sockets, `IoSlot`, and `HttpStream` resources
+/// are always explicitly released via `SignalRClient.close(move client)`.
+pub linear struct SignalRClient {
+    pub config: ConnectionConfiguration
+    priv lifecycle: Lifecycle
+    priv connection_id: Option<str>
+    priv connection_token: str
+    priv active_kind: Option<bsignalr_protocol.TransportKind>
+    priv transport: ActiveTransport
+    priv text_records: bsignalr_protocol.TextRecords
+    priv binary_records: bsignalr_protocol.BinaryRecords
+    priv stateful_buffer: Option<bsignalr_protocol.StatefulMessageBuffer>
+    priv stateful_enabled: bool
+    priv invocations: InvocationRegistry
+    priv callbacks: CallbackRegistry
+    priv events: Vec<HubEvent>
+    priv event_sink: Option<std.sync.Sink<HubEvent>>
+    priv liveness: bsignalr_protocol.LivenessTracker
+    priv pending_frames: Vec<TransportFrame>
+    priv last_disconnect_error: Option<Error>
+}
+
+/// Creates a new disconnected `SignalRClient` from `config` (validating invariants immediately).
+pub fn SignalRClient.new(config: ConnectionConfiguration) -> SignalRClient
+    needs { std.sys.Random }
+    fails { Error } {
+    config.validate()?
+    let max_size = config.maximum_message_size
+    let invocations = InvocationRegistry.new()?
+    let callbacks = CallbackRegistry.new()?
+    SignalRClient {
+        config: config.duplicate()
+        lifecycle: Lifecycle.new()
+        connection_id: .None
+        connection_token: ""
+        active_kind: .None
+        transport: .None
+        text_records: bsignalr_protocol.TextRecords.new(max_size)
+        binary_records: bsignalr_protocol.BinaryRecords.new(max_size)
+        stateful_buffer: .None
+        stateful_enabled: false
+        invocations
+        callbacks
+        events: []
+        event_sink: .None
+        liveness: bsignalr_protocol.LivenessTracker.new(config.liveness, 0u64)
+        pending_frames: []
+        last_disconnect_error: .None
+    }
+}
+
+/// Creates a `SignalRClient` from a full `http://`, `https://`, `ws://`, or `wss://` URL.
+pub fn SignalRClient.from_url(url: str) -> SignalRClient
+    needs { std.sys.Random }
+    fails { Error } {
+    let cfg = ConnectionConfiguration.from_url(url)?
+    SignalRClient.new(cfg)?
+}
+
+/// Attaches a `std.sync.Sink<HubEvent>` (from `EventStream.sink()`) to mirror lifecycle and
+/// hub events to a `Channel<HubEvent>` pull consumer.
+pub fn SignalRClient.attach_event_sink(mut client: SignalRClient, move sink: std.sync.Sink<HubEvent>) {
+    let old = std.mem.replace(mut client.event_sink, .Some(move sink))
+    match move old {
+        .Some(prev) => prev.release()
+        .None => ()
+    }
+}
+
+/// Current closed `ConnectionStatus`.
+pub fn SignalRClient.status(client: SignalRClient) -> ConnectionStatus {
+    client.lifecycle.current_status()
+}
+
+/// Current monotonic lifecycle generation counter.
+pub fn SignalRClient.generation(client: SignalRClient) -> u64 {
+    client.lifecycle.current_generation()
+}
+
+/// Negotiated connection ID while connected, if issued.
+pub fn SignalRClient.connection_id(client: SignalRClient) -> Option<str> {
+    match client.connection_id {
+        .Some(id) => .Some(id.clone())
+        .None => .None
+    }
+}
+
+/// Active transport kind when connected.
+pub fn SignalRClient.active_transport(client: SignalRClient) -> Option<bsignalr_protocol.TransportKind> {
+    client.active_kind
+}
+
+/// Whether stateful reconnect was negotiated and enabled on this connection.
+pub fn SignalRClient.is_stateful(client: SignalRClient) -> bool {
+    client.stateful_enabled
+}
+
+/// Registers a callback target slot and returns its unique registration ID.
+pub fn SignalRClient.register_callback(
+    mut client: SignalRClient,
+    target: str,
+) -> u64 {
+    client.callbacks.register(target)
+}
+
+/// Removes all stateless callbacks registered for `target`.
+pub fn SignalRClient.unregister_callbacks(mut client: SignalRClient, target: str) {
+    client.callbacks.unregister(target)
+}
+
+/// Pops the next queued `HubEvent` in arrival order, if available.
+pub fn SignalRClient.take_event(mut client: SignalRClient) -> Option<HubEvent> {
+    if client.events.is_empty() {
+        return .None
+    }
+    let first = client.events[0].duplicate()
+    let rest: Vec<HubEvent> = Vec.with_capacity(client.events.len())
+    for i in 1u64..client.events.len() {
+        rest.push(client.events[i].duplicate())
+    }
+    client.events = rest
+    .Some(first)
+}
+
+priv fn emit_event(mut client: SignalRClient, ev: HubEvent) {
+    match client.event_sink {
+        .Some(sink) => {
+            let _ = sink.try_send(ev.duplicate())
+        }
+        .None => ()
+    }
+    client.events.push(ev.duplicate())
+}
+
+priv fn build_open_headers(
+    config: ConnectionConfiguration,
+    data: ConnectionData,
+) -> Vec<(str, str)>
+    needs { AccessTokenProvider }
+    fails { Error } {
+    let auth_hdr: Option<str> = match data.auth_override {
+        .Some(override_auth) => override_auth.resolve_header()?
+        .None => config.auth.resolve_header()?
+    }
+    let defaults: Vec<(str, str)> = [("User-Agent", user_agent())]
+    compose_headers(defaults.view_of(), config.headers.view_of(), auth_hdr)
+}
+
+priv fn put_back_transport(mut transport: ActiveTransport, move next: ActiveTransport)
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let prev = std.mem.replace(mut transport, move next)
+    close_active_transport(move prev)
+}
+
+priv fn send_raw_frame(
+    mut transport: ActiveTransport,
+    frame: TransportFrame,
+)
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let current = std.mem.replace(mut transport, .None)
+    match move current {
+        .None => fail Error.invalid_state("transport is not open")
+        .Service { handle, kind } => {
+            let res: Result<(), Error> = try { ClientTransport.send(handle, frame)?; .Ok(()) } catch { e => .Err(e) }
+            put_back_transport(mut transport, .Service { handle, kind })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .LiveWs { session } => {
+            let res: Result<(), Error> = try { session.send(frame)?; .Ok(()) } catch { e => .Err(e) }
+            put_back_transport(mut transport, .LiveWs { session: move session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .LiveSse { session } => {
+            let res: Result<(), Error> = try { session.send(frame)?; .Ok(()) } catch { e => .Err(e) }
+            put_back_transport(mut transport, .LiveSse { session: move session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .LiveLp { session } => {
+            let res: Result<(), Error> = try { session.send(frame)?; .Ok(()) } catch { e => .Err(e) }
+            put_back_transport(mut transport, .LiveLp { session: move session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+    }
+}
+
+priv fn recv_raw_frame(
+    mut transport: ActiveTransport,
+    timeout_ms: u64,
+) -> Option<TransportFrame>
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let current = std.mem.replace(mut transport, .None)
+    match move current {
+        .None => fail Error.invalid_state("transport is not open")
+        .Service { handle, kind } => {
+            let res: Result<Option<TransportFrame>, Error> = try { .Ok(ClientTransport.recv(handle, timeout_ms)?) } catch { e => .Err(e) }
+            put_back_transport(mut transport, .Service { handle, kind })
+            match res { .Ok(v) => v, .Err(e) => fail e }
+        }
+        .LiveWs { session } => {
+            let res: Result<Option<TransportFrame>, Error> = try { .Ok(session.recv(timeout_ms)?) } catch { e => .Err(e) }
+            put_back_transport(mut transport, .LiveWs { session: move session })
+            match res { .Ok(v) => v, .Err(e) => fail e }
+        }
+        .LiveSse { session } => {
+            let res: Result<Option<TransportFrame>, Error> = try { .Ok(session.recv(timeout_ms)?) } catch { e => .Err(e) }
+            put_back_transport(mut transport, .LiveSse { session: move session })
+            match res { .Ok(v) => v, .Err(e) => fail e }
+        }
+        .LiveLp { session } => {
+            let res: Result<Option<TransportFrame>, Error> = try { .Ok(session.recv(timeout_ms)?) } catch { e => .Err(e) }
+            put_back_transport(mut transport, .LiveLp { session: move session })
+            match res { .Ok(v) => v, .Err(e) => fail e }
+        }
+    }
+}
+
+priv fn close_active_transport(move transport: ActiveTransport)
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    match move transport {
+        .None => ()
+        .Service { handle, .. } => {
+            let _closed: bool = try { ClientTransport.close(handle)?; true } catch {
+                err => {
+                    let _ = err.message
+                    false
+                }
+            }
+        }
+        .LiveWs { session } => WsSession.close(move session)
+        .LiveSse { session } => SseSession.close(move session)
+        .LiveLp { session } => LpSession.close(mut session)
+    }
+}
+
+priv fn send_serialized(
+    mut client: SignalRClient,
+    mt: bsignalr_protocol.MessageType,
+    frame: bsignalr_protocol.SerializedFrame,
+)
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    if client.stateful_enabled {
+        if client.stateful_buffer is .Some(buf) {
+            let track_res = try {
+                buf.track(mt, frame.duplicate())?
+            } catch {
+                err => fail from_protocol_error(err)
+            }
+            if track_res is bsignalr_protocol.TrackResult.Held { .. } {
+                return
+            }
+        }
+    }
+    let tf = transport_frame_from_serialized(frame)?
+    send_raw_frame(mut client.transport, tf)?
+}
+
+priv fn perform_handshake(mut client: SignalRClient)
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let proto_name = bsignalr_protocol.protocol_name(client.config.protocol)
+    let hs_req = bsignalr_protocol.HandshakeRequest.new(proto_name)
+    let hs_frame = hs_req.to_json_frame()
+    send_raw_frame(mut client.transport, transport_frame_from_serialized(hs_frame)?)?
+    let acc = std.bytes.Bytes.new()
+    let timeout_ms = client.config.liveness.handshake_timeout_ms
+    loop {
+        let next = recv_raw_frame(mut client.transport, timeout_ms)?
+        match next {
+            .None => fail Error.timeout(.Handshake, timeout_ms)
+            .Some(.Closed { reason, .. }) => {
+                fail Error.handshake("transport closed during handshake: $reason")
+            }
+            .Some(.Text { text }) => acc.push_str(text)
+            .Some(.Binary { bytes }) => acc.push_bytes(bytes.view_of())
+        }
+        let view = acc.view_of()
+        let has_sep = for i in 0u64..view.len() {
+            if view[i] == bsignalr_protocol.RECORD_SEPARATOR_BYTE {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_sep {
+            continue
+        }
+        let parsed = try { bsignalr_protocol.parse_handshake_response_message(view)? } catch {
+            err => fail from_protocol_error(err)
+        }
+        if parsed.response.is_hub_message {
+            fail Error.handshake("peer sent a hub message instead of a handshake response")
+        }
+        if parsed.response.error is .Some(err_msg) {
+            fail Error.handshake(err_msg)
+        }
+        // Preserve unconsumed trailing bytes after `0x1E` for the hub protocol decoder!
+        if !parsed.trailing.is_empty() {
+            match client.config.protocol {
+                .Json => {
+                    let tail_text = try { std.text.from_utf8_slice(parsed.trailing.view_of())? } catch {
+                        std.Malformed { .. } => fail Error.protocol("trailing handshake bytes were not valid UTF-8")
+                    }
+                    client.pending_frames.push(.Text { text: tail_text })
+                }
+                .MessagePack => {
+                    client.pending_frames.push(.Binary { bytes: parsed.trailing })
+                }
+            }
+        }
+        break
+    }
+}
+
+priv fn finalize_open(
+    mut client: SignalRClient,
+    generation: u64,
+    data: ConnectionData,
+    kind: bsignalr_protocol.TransportKind,
+    move transport: ActiveTransport,
+)
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    put_back_transport(mut client.transport, move transport)
+    client.active_kind = .Some(kind)
+    client.text_records.clear()
+    client.binary_records.clear()
+    client.pending_frames.clear()
+    try {
+        perform_handshake(mut client)?
+    } catch {
+        err => {
+            let old = std.mem.replace(mut client.transport, .None)
+            close_active_transport(move old)
+            client.active_kind = .None
+            let _ = client.lifecycle.fail_attempt(generation)
+            fail err
+        }
+    }
+    client.connection_id = if data.connection_id.is_empty() { .None } else { .Some(data.connection_id.clone()) }
+    client.connection_token = data.connection_token.clone()
+    client.stateful_enabled = data.use_stateful_reconnect
+    if data.use_stateful_reconnect {
+        if data.stateful_config is .Some(sr_cfg) {
+            let buf = try { bsignalr_protocol.StatefulMessageBuffer.new(sr_cfg.buffer_size_bytes)? } catch {
+                err => fail from_protocol_error(err)
+            }
+            client.stateful_buffer = .Some(buf)
+        }
+    } else {
+        client.stateful_buffer = .None
+    }
+    if !client.lifecycle.complete(generation) {
+        let old = std.mem.replace(mut client.transport, .None)
+        close_active_transport(move old)
+        client.active_kind = .None
+        fail client.lifecycle.superseded_error()
+    }
+    emit_event(mut client, .Connected { connection_id: data.connection_id.clone() })
+}
+
+/// Starts the client using the `HttpTransport`, `ClientTransport`, and `AccessTokenProvider`
+/// ACL seams (deterministic offline tests and custom hosts).
+pub fn SignalRClient.start(mut client: SignalRClient)
+    needs { HttpTransport, ClientTransport, AccessTokenProvider, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let generation = client.lifecycle.start()?
+    let data = try { negotiate(client.config)? } catch {
+        err => {
+            let _ = client.lifecycle.fail_attempt(generation)
+            fail err
+        }
+    }
+    let headers = try { build_open_headers(client.config, data)? } catch {
+        err => {
+            let _ = client.lifecycle.fail_attempt(generation)
+            fail err
+        }
+    }
+    let attempts: Vec<TransportAttempt> = []
+    for i in 0u64..data.selection.skipped.len() {
+        attempts.push(data.selection.skipped[i].duplicate())
+    }
+    let cands = data.selection.candidates.view_of()
+    for i in 0u64..cands.len() {
+        let kind = cands[i]
+        let req = TransportOpenRequest {
+            kind
+            url: data.socket_url.clone()
+            http_url: data.http_url.clone()
+            protocol: client.config.protocol
+            headers: copy_headers(headers.view_of())
+            connect_timeout_ms: client.config.liveness.connect_timeout_ms
+            long_polling_timeout_ms: client.config.liveness.long_polling_timeout_ms
+            max_message_size: client.config.maximum_message_size
+            allow_insecure: client.config.security.allow_insecure
+            allow_private_ips: client.config.security.allow_private_ips
+        }
+        let open_res: Result<u64, Error> = try {
+            .Ok(ClientTransport.open(req)?)
+        } catch {
+            err => .Err(err)
+        }
+        match open_res {
+            .Ok(handle) => {
+                let candidate_data = data.duplicate()
+                if kind != .WebSockets {
+                    candidate_data.use_stateful_reconnect = false
+                    candidate_data.stateful_config = .None
+                }
+                finalize_open(mut client, generation, candidate_data, kind, .Service { handle, kind })?
+                return
+            }
+            .Err(err) => attempts.push(TransportAttempt.new(kind, err))
+        }
+    }
+    let _ = client.lifecycle.fail_attempt(generation)
+    fail Error.transport_unavailable(attempts.view_of(), "could not start any negotiated transport")
+}
+
+/// Starts the client using Blood's live native transports (`WsSession`, `SseSession`, `LpSession`)
+/// and `http.ClientFetch` for `/negotiate`.
+pub fn SignalRClient.start_live(mut client: SignalRClient)
+    needs { AccessTokenProvider, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let generation = client.lifecycle.start()?
+    let data = provide { LiveHttpTransport } {
+        try { negotiate(client.config)? } catch {
+            err => {
+                let _ = client.lifecycle.fail_attempt(generation)
+                fail err
+            }
+        }
+    }
+    let headers = try { build_open_headers(client.config, data)? } catch {
+        err => {
+            let _ = client.lifecycle.fail_attempt(generation)
+            fail err
+        }
+    }
+    let attempts: Vec<TransportAttempt> = []
+    for i in 0u64..data.selection.skipped.len() {
+        attempts.push(data.selection.skipped[i].duplicate())
+    }
+    let cands = data.selection.candidates.view_of()
+    for i in 0u64..cands.len() {
+        let kind = cands[i]
+        let req = TransportOpenRequest {
+            kind
+            url: data.socket_url.clone()
+            http_url: data.http_url.clone()
+            protocol: client.config.protocol
+            headers: copy_headers(headers.view_of())
+            connect_timeout_ms: client.config.liveness.connect_timeout_ms
+            long_polling_timeout_ms: client.config.liveness.long_polling_timeout_ms
+            max_message_size: client.config.maximum_message_size
+            allow_insecure: client.config.security.allow_insecure
+            allow_private_ips: client.config.security.allow_private_ips
+        }
+        let opened: Result<ActiveTransport, Error> = match kind {
+            .WebSockets => {
+                try { .Ok(.LiveWs { session: WsSession.open(req, client.config.liveness)? }) } catch {
+                    err => .Err(err)
+                }
+            }
+            .ServerSentEvents => {
+                try { .Ok(.LiveSse { session: SseSession.open(req)? }) } catch {
+                    err => .Err(err)
+                }
+            }
+            .LongPolling => {
+                try { .Ok(.LiveLp { session: LpSession.open(req)? }) } catch {
+                    err => .Err(err)
+                }
+            }
+        }
+        match move opened {
+            .Ok(t) => {
+                let candidate_data = data.duplicate()
+                if kind != .WebSockets {
+                    candidate_data.use_stateful_reconnect = false
+                    candidate_data.stateful_config = .None
+                }
+                provide { NoopClientTransport } {
+                    finalize_open(mut client, generation, candidate_data, kind, move t)?
+                }
+                return
+            }
+            .Err(err) => attempts.push(TransportAttempt.new(kind, err))
+        }
+    }
+    let _ = client.lifecycle.fail_attempt(generation)
+    fail Error.transport_unavailable(attempts.view_of(), "could not start any negotiated transport")
+}
+
+priv layer NoopClientTransport: ClientTransport {
+    fn open(_req: TransportOpenRequest) -> u64 fails { Error } {
+        fail Error.invalid_state("NoopClientTransport does not open sessions")
+    }
+    fn send(_handle: u64, _frame: TransportFrame) fails { Error } {
+        fail Error.invalid_state("NoopClientTransport does not send frames")
+    }
+    fn recv(_handle: u64, _timeout_ms: u64) -> Option<TransportFrame> fails { Error } {
+        fail Error.invalid_state("NoopClientTransport does not receive frames")
+    }
+    fn close(_handle: u64) fails { Error } { () }
+}
+
+priv fn process_inbound_message(
+    mut client: SignalRClient,
+    msg: bsignalr_protocol.InboundMessage,
+)
+    needs { ClientTransport, ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let mt = msg.message_type()
+    let should_process = true
+    let ack_due: Option<u64> = .None
+    if client.stateful_enabled {
+        if client.stateful_buffer is .Some(buf) {
+            match msg {
+                bsignalr_protocol.InboundMessage.Message {
+                    message: bsignalr_protocol.HubMessage.Ack { sequence_id }
+                } => {
+                    let _ = try { buf.receive_control(.Ack, sequence_id.to_u64())? } catch {
+                        err => fail from_protocol_error(err)
+                    }
+                    return
+                }
+                bsignalr_protocol.InboundMessage.Message {
+                    message: bsignalr_protocol.HubMessage.Sequence { sequence_id }
+                } => {
+                    let _ = try { buf.receive_control(.Sequence, sequence_id.to_u64())? } catch {
+                        err => fail from_protocol_error(err)
+                    }
+                    return
+                }
+                _ => {
+                    should_process = try { buf.should_process(mt)? } catch {
+                        err => fail from_protocol_error(err)
+                    }
+                    ack_due = buf.acknowledgement_due()
+                }
+            }
+        }
+    }
+    if should_process {
+        match msg {
+            bsignalr_protocol.InboundMessage.Message { message } => {
+                match message {
+                    bsignalr_protocol.HubMessage.Ping => ()
+                    bsignalr_protocol.HubMessage.Close { error, allow_reconnect } => {
+                        let close_err = Error.closed_by_server(error, allow_reconnect ?? false)
+                        client.last_disconnect_error = .Some(close_err.duplicate())
+                        client.invocations.fail_all(close_err.duplicate())
+                        let _ = client.lifecycle.connection_lost()
+                        emit_event(mut client, .Closed { error: .Some(close_err.duplicate()) })
+                        fail close_err
+                    }
+                    bsignalr_protocol.HubMessage.StreamInvocation { .. } => {
+                        fail Error.protocol("the server sent an unexpected StreamInvocation message")
+                    }
+                    bsignalr_protocol.HubMessage.CancelInvocation { .. } => {
+                        fail Error.protocol("the server sent an unexpected CancelInvocation message")
+                    }
+                    bsignalr_protocol.HubMessage.Invocation { invocation_id, target, arguments, .. } => {
+                        let ev_args: Vec<bsignalr_protocol.Payload> = Vec.with_capacity(arguments.len())
+                        for i in 0u64..arguments.len() {
+                            ev_args.push(arguments[i].duplicate())
+                        }
+                        let inv_id_copy: Option<str> = match invocation_id {
+                            .Some(s) => .Some(s.clone())
+                            .None => .None
+                        }
+                        emit_event(mut client, .Invocation {
+                            target: target.clone()
+                            invocation_id: inv_id_copy
+                            args: ev_args
+                        })
+                        let reply = dispatch_server_invocation(
+                            client.config.protocol,
+                            client.callbacks,
+                            target,
+                            invocation_id,
+                            arguments.view_of(),
+                        )?
+                        if reply is .Some(comp_frame) {
+                            send_serialized(mut client, .Completion, comp_frame)?
+                        }
+                    }
+                    bsignalr_protocol.HubMessage.StreamItem { invocation_id, item, .. } => {
+                        let _ = client.invocations.on_stream_item(invocation_id, item.duplicate())
+                        emit_event(mut client, .StreamItem {
+                            stream_id: invocation_id.clone()
+                            item: item.duplicate()
+                        })
+                    }
+                    bsignalr_protocol.HubMessage.Completion { invocation_id, outcome, .. } => {
+                        let _ = client.invocations.on_completion(invocation_id, outcome.duplicate())
+                        emit_event(mut client, .Completion {
+                            invocation_id: invocation_id.clone()
+                            outcome: outcome.duplicate()
+                        })
+                    }
+                    bsignalr_protocol.HubMessage.Ack { .. }
+                    | bsignalr_protocol.HubMessage.Sequence { .. } => ()
+                }
+            }
+            bsignalr_protocol.InboundMessage.Other { .. } => ()
+        }
+    }
+    if ack_due is .Some(seq_id) {
+        let ack_frame = encode_ack_frame(client.config.protocol, seq_id)?
+        let tf = transport_frame_from_serialized(ack_frame)?
+        let _ack_sent: bool = try { send_raw_frame(mut client.transport, tf)?; true } catch {
+            err => {
+                let _ = err.message
+                false
+            }
+        }
+    }
+}
+
+priv fn process_transport_frame(
+    mut client: SignalRClient,
+    frame: TransportFrame,
+) -> u64
+    needs { ClientTransport, ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    match frame {
+        .Closed { clean, code, reason } => {
+            let err = if clean && code == 1000u16 {
+                Error.closed_by_server(.None, false)
+            } else {
+                Error.transport_failure(client.active_kind, "transport closed ($code): $reason")
+            }
+            client.last_disconnect_error = .Some(err.duplicate())
+            client.invocations.fail_all(err.duplicate())
+            let _ = client.lifecycle.connection_lost()
+            emit_event(mut client, .Closed { error: .Some(err.duplicate()) })
+            fail err
+        }
+        .Text { text } => {
+            let records = try { client.text_records.feed(text)? } catch {
+                err => fail from_protocol_error(err)
+            }
+            for i in 0u64..records.len() {
+                let decoded = try { bsignalr_protocol.decode_json(records[i])? } catch {
+                    err => fail from_protocol_error(err)
+                }
+                process_inbound_message(mut client, decoded)?
+            }
+            records.len()
+        }
+        .Binary { bytes } => {
+            let records = try { client.binary_records.feed(bytes.view_of())? } catch {
+                err => fail from_protocol_error(err)
+            }
+            for i in 0u64..records.len() {
+                let decoded = try { bsignalr_msgpack.decode_messagepack(records[i].view_of())? } catch {
+                    err => fail from_protocol_error(err)
+                }
+                process_inbound_message(mut client, decoded)?
+            }
+            records.len()
+        }
+    }
+}
+
+/// Polls one frame from the active transport (draining any post-handshake trailing bytes first),
+/// decodes hub messages, handles Ping/Close/Ack/Sequence, and dispatches invocations to
+/// `ClientHandler` and `CallbackRegistry`.
+pub fn SignalRClient.poll_once(mut client: SignalRClient, timeout_ms: u64) -> u64
+    needs { ClientTransport, ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    if !client.pending_frames.is_empty() {
+        let first = client.pending_frames[0].duplicate()
+        let rest: Vec<TransportFrame> = Vec.with_capacity(client.pending_frames.len())
+        for i in 1u64..client.pending_frames.len() {
+            rest.push(client.pending_frames[i].duplicate())
+        }
+        client.pending_frames = rest
+        return process_transport_frame(mut client, first)?
+    }
+    let frame_opt = recv_raw_frame(mut client.transport, timeout_ms)?
+    match frame_opt {
+        .Some(frame) => process_transport_frame(mut client, frame)?
+        .None => 0u64
+    }
+}
+
+priv fn default_invocation_headers(config: ConnectionConfiguration) -> Map<str, str> {
+    let hdrs: Map<str, str> = Map.new()
+    for i in 0u64..config.invocation_headers.len() {
+        let (k, v) = config.invocation_headers[i]
+        hdrs.insert(k.clone(), v.clone())
+    }
+    hdrs
+}
+
+/// Sends a fire-and-forget hub invocation (no completion awaited).
+pub fn SignalRClient.send_raw(
+    mut client: SignalRClient,
+    target: str,
+    args: [bsignalr_protocol.Payload],
+)
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    if !(client.lifecycle.current_status() is .Connected) {
+        fail Error.invalid_state("cannot send while not connected")
+    }
+    let hdrs = default_invocation_headers(client.config)
+    let frame = encode_invocation_frame(client.config.protocol, target, .None, args, [], hdrs)?
+    send_serialized(mut client, .Invocation, frame)?
+}
+
+/// Invokes a hub method and pumps inbound frames until its `Completion` arrives (or timeout).
+pub fn SignalRClient.invoke_raw(
+    mut client: SignalRClient,
+    target: str,
+    args: [bsignalr_protocol.Payload],
+    timeout_ms: u64,
+) -> bsignalr_protocol.CompletionOutcome
+    needs { ClientTransport, ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    if !(client.lifecycle.current_status() is .Connected) {
+        fail Error.invalid_state("cannot invoke while not connected")
+    }
+    let inv_id = client.invocations.register_unary()
+    let hdrs = default_invocation_headers(client.config)
+    let frame = encode_invocation_frame(client.config.protocol, target, .Some(inv_id.clone()), args, [], hdrs)?
+    send_serialized(mut client, .Invocation, frame)?
+    let remaining_polls = 256u64
+    loop {
+        if client.invocations.take_completion(inv_id) is .Some(res) {
+            match res {
+                .Ok(outcome) => return outcome
+                .Err(err) => fail err
+            }
+        }
+        if remaining_polls == 0u64 {
+            client.invocations.cancel(inv_id)
+            fail Error.timeout(.ServerTimeout, timeout_ms)
+        }
+        remaining_polls -= 1u64
+        let _ = client.poll_once(timeout_ms)?
+    }
+}
+
+/// Invokes a hub method and decodes its JSON result into `T`.
+pub fn SignalRClient.invoke_json<T: std.Json>(
+    mut client: SignalRClient,
+    target: str,
+    args: [bsignalr_protocol.Payload],
+    timeout_ms: u64,
+) -> T
+    needs { ClientTransport, ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let outcome = client.invoke_raw(target, args, timeout_ms)?
+    decode_completion_json<T>(outcome, target)?
+}
+
+/// Starts a server->client stream (`StreamInvocation`, type `4`) and returns its pull handle.
+pub fn SignalRClient.start_server_stream(
+    mut client: SignalRClient,
+    target: str,
+    args: [bsignalr_protocol.Payload],
+) -> ServerStream
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    if !(client.lifecycle.current_status() is .Connected) {
+        fail Error.invalid_state("cannot start stream while not connected")
+    }
+    let stream_id = client.invocations.register_stream()
+    let hdrs = default_invocation_headers(client.config)
+    let frame = encode_stream_invocation_frame(
+        client.config.protocol,
+        target,
+        stream_id,
+        args,
+        hdrs,
+    )?
+    send_serialized(mut client, .StreamInvocation, frame)?
+    ServerStream.new(stream_id, client.config.protocol)
+}
+
+/// Pumps inbound frames into `stream` until at least one item arrives or the stream completes.
+pub fn SignalRClient.advance_stream(
+    mut client: SignalRClient,
+    mut stream: ServerStream,
+    timeout_ms: u64,
+)
+    needs { ClientTransport, ClientHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let _ = client.poll_once(timeout_ms)?
+    let items = client.invocations.drain_stream_items(stream.stream_id)
+    stream.push_items(items.view_of())
+    let (done, err) = client.invocations.stream_status(stream.stream_id)
+    if done {
+        stream.mark_done(err)
+    }
+}
+
+/// Sends `CancelInvocation` for an active server->client stream.
+pub fn SignalRClient.cancel_stream(mut client: SignalRClient, mut stream: ServerStream)
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let frame = stream.cancel_frame()?
+    client.invocations.cancel(stream.stream_id)
+    send_serialized(mut client, .CancelInvocation, frame)?
+}
+
+/// Starts a client->server upload stream invocation and returns its `ClientStreamWriter`.
+pub fn SignalRClient.start_upload_stream(
+    mut client: SignalRClient,
+    target: str,
+    extra_args: [bsignalr_protocol.Payload],
+) -> ClientStreamWriter
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    if !(client.lifecycle.current_status() is .Connected) {
+        fail Error.invalid_state("cannot start upload stream while not connected")
+    }
+    let stream_id = client.invocations.register_stream()
+    let hdrs = default_invocation_headers(client.config)
+    let frame = encode_invocation_frame(
+        client.config.protocol,
+        target,
+        .None,
+        extra_args,
+        [stream_id.clone()],
+        hdrs,
+    )?
+    send_serialized(mut client, .Invocation, frame)?
+    ClientStreamWriter.new(stream_id, client.config.protocol)
+}
+
+/// Sends one item on an open client->server upload stream.
+pub fn SignalRClient.send_upload_item(
+    mut client: SignalRClient,
+    mut writer: ClientStreamWriter,
+    item: bsignalr_protocol.Payload,
+)
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let frame = writer.encode_item_payload(item)?
+    send_serialized(mut client, .StreamItem, frame)?
+}
+
+/// Finishes an open client->server upload stream with a void `Completion` frame.
+pub fn SignalRClient.complete_upload_stream(
+    mut client: SignalRClient,
+    mut writer: ClientStreamWriter,
+)
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let frame = writer.encode_complete()?
+    send_serialized(mut client, .Completion, frame)?
+}
+
+/// Pauses the connection: closes the active transport and suppresses automatic reconnect.
+pub fn SignalRClient.pause(mut client: SignalRClient)
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let outcome = client.lifecycle.pause()?
+    if outcome is .Paused {
+        let old = std.mem.replace(mut client.transport, .None)
+        close_active_transport(move old)
+        client.active_kind = .None
+        client.invocations.fail_all(Error.paused())
+        emit_event(mut client, .Paused)
+    }
+}
+
+/// Resumes a paused or disconnected client by running a reconnect attempt.
+pub fn SignalRClient.resume(mut client: SignalRClient)
+    needs { HttpTransport, ClientTransport, AccessTokenProvider, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let outcome = client.lifecycle.resume()?
+    match outcome {
+        .AlreadyActive => return
+        .Started { generation } => {
+            emit_event(mut client, .Reconnecting { error: .None })
+            let data = try { negotiate(client.config)? } catch {
+                err => {
+                    let _ = client.lifecycle.fail_attempt(generation)
+                    fail err
+                }
+            }
+            let headers = try { build_open_headers(client.config, data)? } catch {
+                err => {
+                    let _ = client.lifecycle.fail_attempt(generation)
+                    fail err
+                }
+            }
+            let cands = data.selection.candidates.view_of()
+            if cands.is_empty() {
+                let _ = client.lifecycle.fail_attempt(generation)
+                fail Error.transport_unavailable([], "no compatible transport for resume")
+            }
+            let kind = cands[0]
+            let req = TransportOpenRequest {
+                kind
+                url: data.socket_url.clone()
+                http_url: data.http_url.clone()
+                protocol: client.config.protocol
+                headers
+                connect_timeout_ms: client.config.liveness.connect_timeout_ms
+                long_polling_timeout_ms: client.config.liveness.long_polling_timeout_ms
+                max_message_size: client.config.maximum_message_size
+                allow_insecure: client.config.security.allow_insecure
+                allow_private_ips: client.config.security.allow_private_ips
+            }
+            let handle = try { ClientTransport.open(req)? } catch {
+                err => {
+                    let _ = client.lifecycle.fail_attempt(generation)
+                    fail err
+                }
+            }
+            finalize_open(mut client, generation, data, kind, .Service { handle, kind })?
+            let cid = client.connection_id() ?? ""
+            emit_event(mut client, .Reconnected { connection_id: cid })
+        }
+    }
+}
+
+/// Gracefully closes the connection, sending a hub `Close` frame when connected.
+pub fn SignalRClient.disconnect(mut client: SignalRClient)
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let was_connected = client.lifecycle.current_status() is .Connected
+    let gen = client.lifecycle.begin_disconnect()
+    if was_connected {
+        let _sent_close: bool = try {
+            let cf = bsignalr_protocol.close_frame(client.config.protocol)
+            let tf = transport_frame_from_serialized(cf)?
+            send_raw_frame(mut client.transport, tf)?
+            true
+        } catch {
+            err => {
+                let _ = err.message
+                false
+            }
+        }
+    }
+    let old = std.mem.replace(mut client.transport, .None)
+    close_active_transport(move old)
+    client.active_kind = .None
+    client.connection_id = .None
+    client.stateful_enabled = false
+    client.invocations.fail_all(Error.closed_locally())
+    let _ = client.lifecycle.finish_disconnect(gen)
+    emit_event(mut client, .Closed { error: .None })
+}
+
+/// Consumes the linear `SignalRClient`, closing any active transport and releasing event sinks.
+pub fn SignalRClient.close(move client: SignalRClient)
+    needs { ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let SignalRClient {
+        config: _,
+        lifecycle: _,
+        connection_id: _,
+        connection_token: _,
+        active_kind: _,
+        transport,
+        text_records: _,
+        binary_records: _,
+        stateful_buffer: _,
+        stateful_enabled: _,
+        invocations: _,
+        callbacks: _,
+        events: _,
+        event_sink,
+        liveness: _,
+        pending_frames: _,
+        last_disconnect_error: _,
+    } = move client
+    close_active_transport(move transport)
+    match move event_sink {
+        .Some(sink) => sink.release()
+        .None => ()
+    }
+}

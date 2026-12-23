@@ -1,0 +1,185 @@
+namespace bsignalr_client
+
+// Additional unit parity tests covering `CallbackRegistry` (case-insensitive `dispatch_with`
+// via inline second-class closure), `InvocationContext`, `ArgumentBuilder`, `InvocationRegistry`,
+// `StatefulMessageBuffer` control encoders (JSON + MessagePack), `CookieJar` eviction,
+// Long Polling status/frame classification, and `Error` context/source redaction.
+
+test "CallbackRegistry matches case-insensitively and dispatches inline closure in order" {
+    provide { std.sys.Random.Live } {
+        let reg = CallbackRegistry.new() catch { e => { assert e.message == ""; return } }
+        let id1 = reg.register("ReceiveMessage")
+        let id2 = reg.register("receivemessage")
+        assert id1 != id2
+        assert reg.has_handler("RECEIVEMESSAGE")
+        assert !reg.has_handler("Other")
+        let ids = reg.ids_for("receiveMessage")
+        assert ids.len() == 2u64
+        assert ids[0] == id1 && ids[1] == id2
+
+        let args: Vec<bsignalr_protocol.Payload> = [bsignalr_protocol.Payload.from_json(7i64)]
+        let seen: Vec<u64> = []
+        let first_val = reg.dispatch_with("RECEIVEMESSAGE", args.view_of()) { id, payload =>
+            seen.push(id)
+            if id == id2 {
+                let n: Result<i64, bsignalr_protocol.ProtocolError> = try {
+                    .Ok(payload[0].decode_json<i64>()?)
+                } catch {
+                    err => .Err(err)
+                }
+                match n {
+                    .Ok(v) => .Ok(.Some(bsignalr_protocol.Payload.from_json(v * 10i64)))
+                    .Err(e) => .Err(e)
+                }
+            } else {
+                .Ok(.None)
+            }
+        } ?
+        assert seen.len() == 2u64
+        assert seen[0] == id1 && seen[1] == id2
+        match first_val {
+            .Some(p) => assert p.decode_json<i64>()? == 70i64
+            .None => assert false
+        }
+        reg.unregister("ReceiveMessage")
+        assert !reg.has_handler("receivemessage")
+    }
+}
+
+test "InvocationContext validates fire-and-forget, duplicate completion, and argument decode" {
+    let ctx = InvocationContext.new(
+        "Compute",
+        .Some("inv-9"),
+        [bsignalr_protocol.Payload.from_json(12i64)],
+    )
+    assert ctx.argument_json<i64>(0u64)? == 12i64
+    let oob: Option<Error> = try { let _ = ctx.argument_json<i64>(1u64)?; .None } catch { e => .Some(e) }
+    assert oob is .Some(Error { kind: .Serialization, .. })
+
+    ctx.complete_json<i64>(24i64)?
+    assert ctx.completed
+    let dup: Option<Error> = try { ctx.fail_call("late")?; .None } catch { e => .Some(e) }
+    assert dup is .Some(Error { kind: .InvalidState, .. })
+
+    let ff = InvocationContext.new("Notify", .None, [])
+    let ff_err: Option<Error> = try { ff.complete_json<i64>(1i64)?; .None } catch { e => .Some(e) }
+    assert ff_err is .Some(Error { kind: .InvalidState, .. })
+}
+
+test "ArgumentBuilder and InvocationRegistry handle unary, stream, and fail_all lifecycle" {
+    let ab = ArgumentBuilder.new()
+    ab.add_json<i64>(5i64)
+    ab.add_raw_json("\"ok\"")
+    ab.add_stream_id("s-1")
+    ab.with_header("x-trace", "abc")
+    let inv_frame = encode_invocation_frame(
+        .Json,
+        "Run",
+        .Some("id-1"),
+        ab.args.view_of(),
+        ab.stream_ids.view_of(),
+        ab.headers,
+    )?
+    let inv_text = inv_frame.as_text()?
+    assert inv_text.contains("\"target\":\"Run\"")
+    assert inv_text.contains("\"streamIds\":[\"s-1\"]")
+    assert inv_text.contains("\"x-trace\":\"abc\"")
+
+    provide { std.sys.Random.Live } {
+        let reg = InvocationRegistry.new()?
+        let u1 = reg.register_unary()
+        let s1 = reg.register_stream()
+        assert reg.pending_count() == 2u64
+        assert reg.on_stream_item(s1, bsignalr_protocol.Payload.from_json(1i64))
+        assert reg.on_stream_item(s1, bsignalr_protocol.Payload.from_json(2i64))
+        let drained = reg.drain_stream_items(s1)
+        assert drained.len() == 2u64
+        assert reg.on_completion(u1, .Value { value: bsignalr_protocol.Payload.from_json(99i64) })
+        assert reg.pending_count() == 1u64
+        let taken = reg.take_completion(u1)
+        match taken {
+            .Some(.Ok(out)) => assert decode_completion_json<i64>(out, u1)? == 99i64
+            _ => assert false
+        }
+        reg.fail_all(Error.transport_failure(.Some(.WebSockets), "dropped"))
+        let (done, err_opt) = reg.stream_status(s1)
+        assert done
+        assert err_opt is .Some(Error { kind: .Transport, .. })
+    }
+}
+
+test "stateful Sequence and Ack frames encode in both JSON and MessagePack" {
+    let seq_json = encode_sequence_frame(.Json, 42u64)?.as_text()?
+    assert seq_json.contains("\"type\":9")
+    assert seq_json.contains("\"sequenceId\":42")
+
+    let ack_json = encode_ack_frame(.Json, 7u64)?.as_text()?
+    assert ack_json.contains("\"type\":8")
+    assert ack_json.contains("\"sequenceId\":7")
+
+    let seq_mp = encode_sequence_frame(.MessagePack, 42u64)?
+    assert seq_mp is bsignalr_protocol.SerializedFrame.Binary { .. }
+    let ack_mp = encode_ack_frame(.MessagePack, 7u64)?
+    assert ack_mp is bsignalr_protocol.SerializedFrame.Binary { .. }
+
+    let seq_buf = std.bytes.Bytes.new()
+    seq_buf.push_bytes(seq_mp.bytes_view())
+    let msg_seq = bsignalr_msgpack.decode_frames(mut seq_buf)?
+    assert msg_seq.len() == 1u64
+    let ack_buf = std.bytes.Bytes.new()
+    ack_buf.push_bytes(ack_mp.bytes_view())
+    let msg_ack = bsignalr_msgpack.decode_frames(mut ack_buf)?
+    assert msg_ack.len() == 1u64
+}
+
+test "CookieJar evicts oldest cookies past per-domain and total capacity" {
+    let jar = CookieJar.new()
+    jar.per_domain_cap = 2u64
+    jar.total_cap = 3u64
+    assert jar.store_set_cookie("https://a.example/", "c1=1", 10i64)
+    assert jar.store_set_cookie("https://a.example/", "c2=2", 10i64)
+    assert jar.store_set_cookie("https://a.example/", "c3=3", 10i64)
+    assert jar.len() == 2u64
+    assert jar.cookie_header("https://a.example/", 10i64) == .Some("c2=2; c3=3")
+
+    assert jar.store_set_cookie("https://b.example/", "b1=1", 10i64)
+    assert jar.store_set_cookie("https://c.example/", "d1=1", 10i64)
+    assert jar.len() == 3u64
+    assert jar.cookie_header("https://a.example/", 10i64) == .Some("c3=3")
+}
+
+test "Long Polling classification, binary frame decoding, and Error context redaction" {
+    assert classify_poll_status(200u16) is .Frames
+    assert classify_poll_status(204u16) is .Ended
+    assert classify_poll_status(503u16) is .Failed { status: 503u16 }
+
+    let bin = poll_frame_from_bytes([1u8, 2u8, 3u8], true)?
+    assert bin == .Binary { bytes: [1u8, 2u8, 3u8] }
+
+    let bad_utf8: Option<Error> = try {
+        let _ = poll_frame_from_bytes([0xFFu8, 0xFEu8], false)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_utf8 is .Some(Error { kind: .Protocol, .. })
+
+    let base = Error.negotiate(.Some(401u16), "failed")
+    let ctx_err = base.with_source("Bearer secret_src").context("GET https://u:p@h/x")
+    assert !ctx_err.describe().contains("p@h")
+    assert ctx_err.source_message == .Some("Bearer [redacted]")
+}
+
+test "direct_connection enforces skip_negotiation WebSockets-only rule and preserves no stateful token" {
+    let cfg = ConnectionConfiguration.new("127.0.0.1", "hub")
+    cfg.unsecure()
+    cfg.with_port(5123u16)
+    cfg.with_transports(bsignalr_protocol.Transports.web_sockets())
+    cfg.set_skip_negotiation(true)
+    cfg.with_stateful_reconnect(StatefulReconnectConfig.default())
+    let data = direct_connection(cfg)?
+    assert data.socket_url == "ws://127.0.0.1:5123/hub"
+    assert !data.use_stateful_reconnect
+    assert data.selection.candidates.len() == 1u64
+    assert data.selection.candidates[0] is .WebSockets
+}

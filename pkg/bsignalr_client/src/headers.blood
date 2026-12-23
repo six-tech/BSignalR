@@ -1,0 +1,208 @@
+namespace bsignalr_client
+
+// HTTP header composition, validation, and authentication header encoding matching
+// upstream `dxn-signalr-client/src/communication/headers.rs`.
+
+/// Header name sent on every SignalR HTTP request.
+pub const X_REQUESTED_WITH_NAME: str = "X-Requested-With"
+/// Header value sent on every SignalR HTTP request.
+pub const X_REQUESTED_WITH_VALUE: str = "XMLHttpRequest"
+
+/// Returns the client User-Agent header value in ASP.NET Core / dXn.SignalR format.
+pub fn user_agent() -> str {
+    "BSignalR/1.2 (1.2.0; Blood; Unknown Runtime Version)"
+}
+
+priv fn hdr_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// ASCII case-insensitive equality for HTTP header names.
+pub fn header_name_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if hdr_lower_byte(a.byte(i)) != hdr_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `name` is one of the 9 transport-owned headers rejected in application config.
+pub fn is_reserved_header(name: str) -> bool {
+    header_name_eq(name, "host")
+        || header_name_eq(name, "content-length")
+        || header_name_eq(name, "connection")
+        || header_name_eq(name, "upgrade")
+        || header_name_eq(name, "transfer-encoding")
+        || header_name_eq(name, "te")
+        || header_name_eq(name, "trailer")
+        || header_name_eq(name, "keep-alive")
+        || header_name_eq(name, "proxy-connection")
+}
+
+priv fn is_tchar(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8
+        || b == 39u8 || b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8
+        || b == 94u8 || b == 95u8 || b == 96u8 || b == 124u8 || b == 126u8
+}
+
+/// Validates an application-supplied HTTP header name and value before any I/O.
+pub fn validate_header(name: str, value: str) fails { Error } {
+    if name.is_empty() {
+        fail Error.configuration("with_header", "header name must not be empty")
+    }
+    for i in 0u64..name.len() {
+        if !is_tchar(name.byte(i)) {
+            fail Error.configuration("with_header", "header name contains an invalid token byte")
+        }
+    }
+    if is_reserved_header(name) {
+        fail Error.configuration("with_header", "header '$name' is owned by the transport")
+    }
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            fail Error.configuration("with_header", "header value for '$name' contains a control byte")
+        }
+    }
+}
+
+priv fn set_header_ci(mut headers: Vec<(str, str)>, name: str, value: str) {
+    let next: Vec<(str, str)> = Vec.with_capacity(headers.len() + 1u64)
+    for i in 0u64..headers.len() {
+        let (k, v) = headers[i]
+        if !header_name_eq(k, name) {
+            next.push((k.clone(), v.clone()))
+        }
+    }
+    next.push((name.clone(), value.clone()))
+    headers = next
+}
+
+/// Composes request headers: defaults, application headers (empty `User-Agent` removes it),
+/// `X-Requested-With: XMLHttpRequest`, and finally credentials' `Authorization` header.
+pub fn compose_headers(
+    defaults: [(str, str)],
+    application: [(str, str)],
+    authorization: Option<str>,
+) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = Vec.with_capacity(defaults.len() + application.len() + 2u64)
+    for i in 0u64..defaults.len() {
+        let (k, v) = defaults[i]
+        headers.push((k.clone(), v.clone()))
+    }
+    for i in 0u64..application.len() {
+        let (k, v) = application[i]
+        set_header_ci(mut headers, k, v)
+    }
+    let filtered: Vec<(str, str)> = Vec.with_capacity(headers.len())
+    for i in 0u64..headers.len() {
+        let (k, v) = headers[i]
+        if !(header_name_eq(k, "user-agent") && v.is_empty()) {
+            filtered.push((k.clone(), v.clone()))
+        }
+    }
+    set_header_ci(mut filtered, X_REQUESTED_WITH_NAME, X_REQUESTED_WITH_VALUE)
+    match authorization {
+        .Some(auth) => set_header_ci(mut filtered, "Authorization", auth)
+        .None => ()
+    }
+    filtered
+}
+
+/// Appends cookies from `CookieJar` after any application-supplied `Cookie` header.
+pub fn with_cookie_header(headers: [(str, str)], cookies: Option<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(headers.len() + 1u64)
+    let appended = false
+    for i in 0u64..headers.len() {
+        let (k, v) = headers[i]
+        match cookies {
+            .Some(c) if header_name_eq(k, "cookie") && !c.is_empty() => {
+                if v.is_empty() {
+                    out.push((k.clone(), c.clone()))
+                } else {
+                    out.push((k.clone(), "$v; $c"))
+                }
+                appended = true
+            }
+            _ => out.push((k.clone(), v.clone()))
+        }
+    }
+    match cookies {
+        .Some(c) if !appended && !c.is_empty() => out.push(("Cookie", c.clone()))
+        _ => ()
+    }
+    out
+}
+
+/// Looks up the first header value matching `name` ASCII case-insensitively.
+pub fn find_header_ci(headers: [(str, str)], name: str) -> Option<str> {
+    for i in 0u64..headers.len() {
+        let (k, v) = headers[i]
+        if header_name_eq(k, name) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Collects all header values matching `name` ASCII case-insensitively.
+pub fn find_all_headers_ci(headers: [(str, str)], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..headers.len() {
+        let (k, v) = headers[i]
+        if header_name_eq(k, name) {
+            out.push(v.clone())
+        }
+    }
+    out
+}
+
+priv const BASE64_TABLE: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// Encodes raw bytes using standard RFC 4648 Base64 (used for HTTP Basic auth).
+pub fn base64_encode(input: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(((input.len() + 2u64) / 3u64) * 4u64)
+    loop (i: u64 = 0u64) {
+        if i >= input.len() { break }
+        let b0 = input[i].to_u64()
+        let has_b1 = i + 1u64 < input.len()
+        let has_b2 = i + 2u64 < input.len()
+        let b1 = if has_b1 { input[i + 1u64].to_u64() } else { 0u64 }
+        let b2 = if has_b2 { input[i + 2u64].to_u64() } else { 0u64 }
+        let triple = (b0 << 16u64) | (b1 << 8u64) | b2
+        out.push_byte(BASE64_TABLE.byte((triple >> 18u64) & 63u64))
+        out.push_byte(BASE64_TABLE.byte((triple >> 12u64) & 63u64))
+        if has_b1 {
+            out.push_byte(BASE64_TABLE.byte((triple >> 6u64) & 63u64))
+        } else {
+            out.push_byte(61u8)
+        }
+        if has_b2 {
+            out.push_byte(BASE64_TABLE.byte(triple & 63u64))
+        } else {
+            out.push_byte(61u8)
+        }
+        continue(i + 3u64)
+    }
+    try { out.to_str()? } catch { std.Malformed { at } => "<invalid-base64:$at>" }
+}
+
+/// Formats an HTTP `Authorization: Basic ...` header value.
+pub fn basic_auth_header(user: str, password: Option<str>) -> str {
+    let raw = match password {
+        .Some(pw) => "$user:$pw"
+        .None => "$user:"
+    }
+    let encoded = base64_encode(std.bytes.of_str(raw).view_of())
+    "Basic $encoded"
+}
+
+/// Formats an HTTP `Authorization: Bearer ...` header value.
+pub fn bearer_auth_header(token: str) -> str {
+    "Bearer $token"
+}

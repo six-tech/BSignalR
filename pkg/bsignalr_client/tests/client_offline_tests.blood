@@ -1,0 +1,305 @@
+namespace bsignalr_client
+
+// Offline deterministic tests for `SignalRClient` covering:
+// - negotiate -> transport fallback (WS fail -> LP ok)
+// - JSON + `0x1E` handshake preserving trailing bytes
+// - `service ClientHandler` + client-result `Completion` (`MISSING_RESULT_MESSAGE`)
+// - `HubEvent` + `EventStream` (`std.sync.Channel<HubEvent>`) pull API
+// - unary `invoke_json`/`send_raw`, `ServerStream` + `CancelInvocation`, `ClientStreamWriter`
+// - `pause`/`resume`/`disconnect` and stateful `Sequence`/`Ack` control handling.
+
+priv struct MockWireState {
+    priv neg_responses: Vec<HttpExchangeResponse>
+    priv neg_calls: u64
+    priv fail_ws_open: bool
+    priv opened_kinds: Vec<bsignalr_protocol.TransportKind>
+    priv sent_frames: Vec<TransportFrame>
+    priv recv_queue: Vec<TransportFrame>
+    priv closed_count: u64
+}
+
+priv service MockWireCtrl {
+    fn sent_count() -> u64
+    fn sent_frame(idx: u64) -> TransportFrame
+    fn opened_count() -> u64
+    fn opened_kind(idx: u64) -> bsignalr_protocol.TransportKind
+    fn push_recv(frame: TransportFrame)
+    fn closed_count() -> u64
+}
+
+priv fn mw_exchange(st: view std.sync.Shared<std.sync.Mutex<MockWireState>>, _req: HttpExchangeRequest) -> HttpExchangeResponse {
+    st.with_mutex { state =>
+        let idx = state.neg_calls
+        state.neg_calls += 1u64
+        let r = state.neg_responses[idx]
+        HttpExchangeResponse {
+            status: r.status
+            reason: r.reason.clone()
+            headers: copy_headers(r.headers.view_of())
+            body: copy_bytes(r.body.view_of())
+        }
+    }
+}
+
+priv fn mw_open(st: view std.sync.Shared<std.sync.Mutex<MockWireState>>, req: TransportOpenRequest) -> u64 fails { Error } {
+    st.with_mutex { state =>
+        if req.kind is .WebSockets && state.fail_ws_open {
+            fail Error.transport_failure(.Some(.WebSockets), "simulated ws failure")
+        }
+        state.opened_kinds.push(req.kind)
+        state.opened_kinds.len()
+    }
+}
+
+priv fn mw_send(st: view std.sync.Shared<std.sync.Mutex<MockWireState>>, _handle: u64, frame: TransportFrame) {
+    st.with_mutex { state =>
+        state.sent_frames.push(frame.duplicate())
+    }
+}
+
+priv fn mw_recv(st: view std.sync.Shared<std.sync.Mutex<MockWireState>>, _handle: u64) -> Option<TransportFrame> {
+    st.with_mutex { state =>
+        if state.recv_queue.is_empty() {
+            return .None
+        }
+        let first = state.recv_queue[0].duplicate()
+        let rest: Vec<TransportFrame> = Vec.with_capacity(state.recv_queue.len())
+        for i in 1u64..state.recv_queue.len() {
+            rest.push(state.recv_queue[i].duplicate())
+        }
+        state.recv_queue = rest
+        .Some(first)
+    }
+}
+
+priv fn mw_close(st: view std.sync.Shared<std.sync.Mutex<MockWireState>>) {
+    st.with_mutex { state =>
+        state.closed_count += 1u64
+    }
+}
+
+priv fn mw_sent_count(st: view std.sync.Shared<std.sync.Mutex<MockWireState>>) -> u64 {
+    st.with_mutex { state => state.sent_frames.len() }
+}
+
+priv fn mw_sent_frame(st: view std.sync.Shared<std.sync.Mutex<MockWireState>>, idx: u64) -> TransportFrame {
+    st.with_mutex { state => state.sent_frames[idx].duplicate() }
+}
+
+priv fn mw_opened_count(st: view std.sync.Shared<std.sync.Mutex<MockWireState>>) -> u64 {
+    st.with_mutex { state => state.opened_kinds.len() }
+}
+
+priv fn mw_opened_kind(st: view std.sync.Shared<std.sync.Mutex<MockWireState>>, idx: u64) -> bsignalr_protocol.TransportKind {
+    st.with_mutex { state => state.opened_kinds[idx] }
+}
+
+priv fn mw_push_recv(st: view std.sync.Shared<std.sync.Mutex<MockWireState>>, frame: TransportFrame) {
+    st.with_mutex { state => state.recv_queue.push(frame.duplicate()) }
+}
+
+priv fn mw_closed_count(st: view std.sync.Shared<std.sync.Mutex<MockWireState>>) -> u64 {
+    st.with_mutex { state => state.closed_count }
+}
+
+priv layer MockWire(st: view std.sync.Shared<std.sync.Mutex<MockWireState>>): HttpTransport, ClientTransport, MockWireCtrl {
+    fn exchange(req: HttpExchangeRequest) -> HttpExchangeResponse fails { Error } {
+        mw_exchange(st, req)
+    }
+    fn open(req: TransportOpenRequest) -> u64 fails { Error } {
+        mw_open(st, req)?
+    }
+    fn send(handle: u64, frame: TransportFrame) fails { Error } {
+        mw_send(st, handle, frame)
+    }
+    fn recv(handle: u64, _timeout_ms: u64) -> Option<TransportFrame> fails { Error } {
+        mw_recv(st, handle)
+    }
+    fn close(_handle: u64) fails { Error } {
+        mw_close(st)
+    }
+    fn sent_count() -> u64 { mw_sent_count(st) }
+    fn sent_frame(idx: u64) -> TransportFrame { mw_sent_frame(st, idx) }
+    fn opened_count() -> u64 { mw_opened_count(st) }
+    fn opened_kind(idx: u64) -> bsignalr_protocol.TransportKind { mw_opened_kind(st, idx) }
+    fn push_recv(frame: TransportFrame) { mw_push_recv(st, frame) }
+    fn closed_count() -> u64 { mw_closed_count(st) }
+}
+
+priv layer EchoClientHandler: ClientHandler {
+    fn on_invoke(target: str, args: [bsignalr_protocol.Payload]) -> Option<bsignalr_protocol.Payload> fails { bsignalr_protocol.ProtocolError } {
+        if bsignalr_protocol.eq_ignore_case(target, "Ask") && args.len() == 1u64 {
+            let n: i64 = args[0].decode_json<i64>()?
+            return .Some(bsignalr_protocol.Payload.from_json(n * 2i64))
+        }
+        .None
+    }
+}
+
+priv fn ok_neg(body: str) -> HttpExchangeResponse {
+    HttpExchangeResponse {
+        status: 200u16
+        reason: "OK"
+        headers: [("Content-Type", "application/json")]
+        body: std.bytes.of_str(body)
+    }
+}
+
+test "client preserves handshake trailing bytes, dispatches ClientHandler, and mirrors HubEvent channel" {
+    let neg_body = "{\"negotiateVersion\":1,\"connectionId\":\"c-1\",\"connectionToken\":\"tok-1\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\",\"Binary\"]}]}"
+    // Coalesce handshake response + server invocation expecting a client result in one frame!
+    let hs_and_inv = "{}\x1e{\"type\":1,\"invocationId\":\"srv-1\",\"target\":\"ask\",\"arguments\":[21]}\x1e"
+    let st = std.sync.Shared.new_mutex<MockWireState>(MockWireState {
+        neg_responses: [ok_neg(neg_body)]
+        neg_calls: 0u64
+        fail_ws_open: false
+        opened_kinds: []
+        sent_frames: []
+        recv_queue: [.Text { text: hs_and_inv }]
+        closed_count: 0u64
+    })
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    let events = EventStream.new(16u64)
+    let client = provide { std.sys.Random.Live } {
+        SignalRClient.new(cfg) catch { e => { assert e.message == ""; EventStream.close(move events); st.release_mutex(); return } }
+    }
+    client.attach_event_sink(events.sink())
+
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, MockWire(st), NoTokenProvider, EchoClientHandler } {
+        client.start() catch { e => { assert e.message == ""; SignalRClient.close(move client); EventStream.close(move events); st.release_mutex(); return } }
+        assert client.status() is .Connected
+        assert client.connection_id() == .Some("c-1")
+        assert client.active_transport() == .Some(.WebSockets)
+
+        // Trailing server invocation is processed on first poll without another transport read.
+        let count = client.poll_once(50u64) catch { e => { assert e.message == ""; 0u64 } }
+        assert count == 1u64
+
+        // First sent frame = handshake JSON; second sent frame = client-result Completion(42).
+        assert MockWireCtrl.sent_count() == 2u64
+        let hs_sent = MockWireCtrl.sent_frame(0u64)
+        assert hs_sent is .Text { text } && text.contains("\"protocol\":\"json\"")
+        let reply = MockWireCtrl.sent_frame(1u64)
+        match reply {
+            .Text { text } => {
+                assert text.contains("\"type\":3")
+                assert text.contains("\"invocationId\":\"srv-1\"")
+                assert text.contains("\"result\":42")
+            }
+            _ => assert false
+        }
+
+        // Verify EventStream received Connected + Invocation events.
+        let e1 = events.try_next()
+        assert e1 is .Some(.Connected { connection_id: "c-1" })
+        let e2 = events.try_next()
+        assert e2 is .Some(.Invocation { target: "ask", .. })
+
+        // Verify missing-result server call emits MISSING_RESULT_MESSAGE.
+        MockWireCtrl.push_recv(.Text { text: "{\"type\":1,\"invocationId\":\"srv-2\",\"target\":\"Unknown\",\"arguments\":[]}\x1e" })
+        let _ = client.poll_once(50u64) catch { e => { assert e.message == ""; 0u64 } }
+        match MockWireCtrl.sent_frame(2u64) {
+            .Text { text } => assert text.contains(MISSING_RESULT_MESSAGE)
+            _ => assert false
+        }
+
+        client.disconnect()
+        assert client.status() is .Disconnected
+        assert MockWireCtrl.closed_count() == 1u64
+        SignalRClient.close(move client)
+    }
+    EventStream.close(move events)
+    st.release_mutex()
+}
+
+test "client supports transport fallback, invoke_json, server stream cancel, and upload stream" {
+    let neg_body = "{\"negotiateVersion\":1,\"connectionId\":\"fb-1\",\"connectionToken\":\"fb-tok\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\"]},{\"transport\":\"LongPolling\",\"transferFormats\":[\"Text\",\"Binary\"]}]}"
+    let st = std.sync.Shared.new_mutex<MockWireState>(MockWireState {
+        neg_responses: [ok_neg(neg_body)]
+        neg_calls: 0u64
+        fail_ws_open: true
+        opened_kinds: []
+        sent_frames: []
+        recv_queue: [
+            .Text { text: "{}\x1e" }
+            .Text { text: "{\"type\":3,\"invocationId\":\"1\",\"result\":\"pong\"}\x1e" }
+            .Text { text: "{\"type\":2,\"invocationId\":\"2\",\"item\":10}\x1e{\"type\":2,\"invocationId\":\"2\",\"item\":20}\x1e" }
+            .Text { text: "{\"type\":3,\"invocationId\":\"2\"}\x1e" }
+        ]
+        closed_count: 0u64
+    })
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    let client = provide { std.sys.Random.Live } {
+        SignalRClient.new(cfg) catch { e => { assert e.message == ""; st.release_mutex(); return } }
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, MockWire(st), NoTokenProvider, NoopClientHandler } {
+        client.start() catch { e => { assert e.message == ""; SignalRClient.close(move client); st.release_mutex(); return } }
+        assert client.active_transport() == .Some(.LongPolling)
+
+        let res: str = client.invoke_json<str>("Ping", [bsignalr_protocol.Payload.json("\"hi\"")], 50u64) catch {
+            e => { assert e.message == ""; "" }
+        }
+        assert res == "pong"
+
+        let stream = client.start_server_stream("Counter", []) catch {
+            e => { assert e.message == ""; ServerStream.new("0", .Json) }
+        }
+        client.advance_stream(mut stream, 50u64) catch { e => { assert e.message == "" } }
+        assert (stream.next_json<i64>() catch { e => { assert e.message == ""; .None } }) == .Some(10i64)
+        assert (stream.next_json<i64>() catch { e => { assert e.message == ""; .None } }) == .Some(20i64)
+        client.advance_stream(mut stream, 50u64) catch { e => { assert e.message == "" } }
+        assert stream.is_exhausted()
+
+        let upload = client.start_upload_stream("Upload", []) catch {
+            e => { assert e.message == ""; ClientStreamWriter.new("0", .Json) }
+        }
+        client.send_upload_item(mut upload, bsignalr_protocol.Payload.from_json(99i64)) catch { e => { assert e.message == "" } }
+        client.complete_upload_stream(mut upload) catch { e => { assert e.message == "" } }
+        assert upload.is_closed()
+        assert upload.sent_count == 1u64
+
+        let stream2 = client.start_server_stream("Slow", []) catch {
+            e => { assert e.message == ""; ServerStream.new("0", .Json) }
+        }
+        client.cancel_stream(mut stream2) catch { e => { assert e.message == "" } }
+        assert stream2.cancelled
+
+        client.disconnect()
+        SignalRClient.close(move client)
+    }
+    st.release_mutex()
+}
+
+test "client pause and resume re-negotiate and advance generation" {
+    let neg_body = "{\"negotiateVersion\":1,\"connectionId\":\"pr-1\",\"connectionToken\":\"pr-tok\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\"]}]}"
+    let st = std.sync.Shared.new_mutex<MockWireState>(MockWireState {
+        neg_responses: [ok_neg(neg_body), ok_neg(neg_body)]
+        neg_calls: 0u64
+        fail_ws_open: false
+        opened_kinds: []
+        sent_frames: []
+        recv_queue: [.Text { text: "{}\x1e" }, .Text { text: "{}\x1e" }]
+        closed_count: 0u64
+    })
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.unsecure()
+    let client = provide { std.sys.Random.Live } {
+        SignalRClient.new(cfg) catch { e => { assert e.message == ""; st.release_mutex(); return } }
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, MockWire(st), NoTokenProvider, NoopClientHandler } {
+        client.start() catch { e => { assert e.message == ""; SignalRClient.close(move client); st.release_mutex(); return } }
+        let g1 = client.generation()
+        client.pause() catch { e => { assert e.message == "" } }
+        assert client.status() is .Paused
+        assert client.generation() > g1
+        client.resume() catch { e => { assert e.message == "" } }
+        assert client.status() is .Connected
+        assert client.generation() > g1
+        assert MockWireCtrl.opened_count() == 2u64
+        client.disconnect()
+        SignalRClient.close(move client)
+    }
+    st.release_mutex()
+}

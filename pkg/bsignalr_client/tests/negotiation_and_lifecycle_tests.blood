@@ -1,0 +1,280 @@
+namespace bsignalr_client
+
+// Pure deterministic tests for headers, cookies, `/negotiate`, transport selection (SSE-skip
+// for MessagePack), lifecycle closed `ConnectionStatus` + generation counter, and reconnection.
+
+priv struct NegStubState {
+    priv calls: u64
+    priv urls: Vec<str>
+    priv auths: Vec<Option<str>>
+    priv responses: Vec<HttpExchangeResponse>
+}
+
+priv service NegStubCtrl {
+    fn recorded_count() -> u64
+    fn recorded_url(idx: u64) -> str
+    fn recorded_auth(idx: u64) -> Option<str>
+}
+
+priv fn neg_stub_pop(st: view std.sync.Shared<std.sync.Mutex<NegStubState>>, req: HttpExchangeRequest) -> HttpExchangeResponse fails { Error } {
+    st.with_mutex { state =>
+        let idx = state.calls
+        state.calls += 1u64
+        state.urls.push(req.url.clone())
+        state.auths.push(find_header_ci(req.headers.view_of(), "Authorization"))
+        if idx >= state.responses.len() {
+            fail Error.negotiate(.Some(500u16), "no canned negotiate response")
+        }
+        let r = state.responses[idx]
+        HttpExchangeResponse {
+            status: r.status
+            reason: r.reason.clone()
+            headers: copy_headers(r.headers.view_of())
+            body: copy_bytes(r.body.view_of())
+        }
+    }
+}
+
+priv fn neg_stub_count(st: view std.sync.Shared<std.sync.Mutex<NegStubState>>) -> u64 {
+    st.with_mutex { state => state.calls }
+}
+
+priv fn neg_stub_url(st: view std.sync.Shared<std.sync.Mutex<NegStubState>>, idx: u64) -> str {
+    st.with_mutex { state => state.urls[idx].clone() }
+}
+
+priv fn neg_stub_auth(st: view std.sync.Shared<std.sync.Mutex<NegStubState>>, idx: u64) -> Option<str> {
+    st.with_mutex { state =>
+        match state.auths[idx] {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+    }
+}
+
+priv layer StubNegHttp(st: view std.sync.Shared<std.sync.Mutex<NegStubState>>): HttpTransport, NegStubCtrl {
+    fn exchange(req: HttpExchangeRequest) -> HttpExchangeResponse fails { Error } {
+        neg_stub_pop(st, req)?
+    }
+    fn recorded_count() -> u64 {
+        neg_stub_count(st)
+    }
+    fn recorded_url(idx: u64) -> str {
+        neg_stub_url(st, idx)
+    }
+    fn recorded_auth(idx: u64) -> Option<str> {
+        neg_stub_auth(st, idx)
+    }
+}
+
+priv fn json_ok_resp(body: str) -> HttpExchangeResponse {
+    HttpExchangeResponse {
+        status: 200u16
+        reason: "OK"
+        headers: [("Content-Type", "application/json")]
+        body: std.bytes.of_str(body)
+    }
+}
+
+test "headers compose defaults, overrides, empty user-agent, X-Requested-With, and auth" {
+    let defaults: Vec<(str, str)> = [("User-Agent", user_agent()), ("X-Default", "1")]
+    let app: Vec<(str, str)> = [("user-agent", ""), ("X-App", "yes"), ("Cookie", "a=1")]
+    let composed = compose_headers(defaults.view_of(), app.view_of(), .Some(bearer_auth_header("tok")))
+    assert find_header_ci(composed.view_of(), "User-Agent") is .None
+    assert find_header_ci(composed.view_of(), X_REQUESTED_WITH_NAME) == .Some(X_REQUESTED_WITH_VALUE)
+    assert find_header_ci(composed.view_of(), "Authorization") == .Some("Bearer tok")
+    assert find_header_ci(composed.view_of(), "X-App") == .Some("yes")
+
+    let with_c = with_cookie_header(composed.view_of(), .Some("b=2"))
+    assert find_header_ci(with_c.view_of(), "Cookie") == .Some("a=1; b=2")
+
+    assert basic_auth_header("Aladdin", .Some("open sesame")) == "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+}
+
+test "cookie jar enforces domain, path, secure, max-age expiration, and longest-path order" {
+    let jar = CookieJar.new()
+    assert jar.is_empty()
+    assert jar.store_set_cookie("https://sub.example.com/app/hub", "sid=1; Path=/app; Secure", 100i64)
+    assert jar.store_set_cookie("https://sub.example.com/app/hub", "root=2; Path=/; Domain=example.com", 100i64)
+    assert jar.store_set_cookie("https://sub.example.com/app/hub", "temp=3; Max-Age=10", 100i64)
+    assert jar.len() == 3u64
+
+    // HTTPS matching path sees all three, longer path first.
+    let hdr_https = jar.cookie_header("https://sub.example.com/app/hub/negotiate", 105i64)
+    assert hdr_https == .Some("sid=1; temp=3; root=2")
+
+    // HTTP does not receive Secure cookie.
+    let hdr_http = jar.cookie_header("http://sub.example.com/app/hub", 105i64)
+    assert hdr_http == .Some("temp=3; root=2")
+
+    // After Max-Age expires, `temp` is pruned automatically.
+    let hdr_after = jar.cookie_header("https://sub.example.com/app/hub", 115i64)
+    assert hdr_after == .Some("sid=1; root=2")
+    assert jar.len() == 2u64
+
+    // Max-Age=0 deletes existing cookie.
+    assert jar.store_set_cookie("https://sub.example.com/app/hub", "sid=gone; Path=/app; Max-Age=0", 120i64)
+    assert jar.cookie_header("https://sub.example.com/app/hub", 120i64) == .Some("root=2")
+}
+
+test "negotiate URLs, percent encoding, and SSE skip for MessagePack" {
+    assert negotiate_url("http://127.0.0.1:5000/chat", false) == "http://127.0.0.1:5000/chat/negotiate?negotiateVersion=1"
+    assert negotiate_url("http://127.0.0.1:5000/chat", true) == "http://127.0.0.1:5000/chat/negotiate?negotiateVersion=1&useStatefulReconnect=true"
+    assert encode_query_value("a+b/c=d e~_") == "a%2Bb%2Fc%3Dd%20e~_"
+    assert build_socket_url("HTTPS://hub.example/c", [("id", "x+y")]) == "wss://hub.example/c?id=x%2By"
+    assert http_transport_url("wss://hub.example/c?id=1&access_token=secret") == "https://hub.example/c?id=1"
+
+    let offered: Vec<bsignalr_protocol.TransportSpec> = [
+        bsignalr_protocol.TransportSpec { transport: "ServerSentEvents", transfer_formats: ["Text"] }
+        bsignalr_protocol.TransportSpec { transport: "LongPolling", transfer_formats: ["Text", "Binary"] }
+    ]
+    let sel_json = select_transports(offered.view_of(), bsignalr_protocol.Transports.all(), .Json)
+    assert sel_json.candidates.len() == 2u64
+    assert sel_json.candidates[0] is .ServerSentEvents
+
+    let sel_mp = select_transports(offered.view_of(), bsignalr_protocol.Transports.all(), .MessagePack)
+    assert sel_mp.candidates.len() == 1u64
+    assert sel_mp.candidates[0] is .LongPolling
+    assert sel_mp.skipped.len() == 1u64
+    assert sel_mp.skipped[0].transport is .ServerSentEvents
+}
+
+test "negotiate v1 uses connectionToken as ?id=, follows redirects, and enforces <= 100 cap" {
+    let body_v1 = "{\"negotiateVersion\":1,\"connectionId\":\"pub-id\",\"connectionToken\":\"secret+tok\",\"useStatefulReconnect\":true,\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\",\"Binary\"]}]}"
+    let redir = "{\"url\":\"https://edge.example.com/hub\",\"accessToken\":\"edge-jwt\"}"
+    let state = std.sync.Shared.new_mutex<NegStubState>(NegStubState {
+        calls: 0u64
+        urls: []
+        auths: []
+        responses: [json_ok_resp(redir), json_ok_resp(body_v1)]
+    })
+    let cfg = ConnectionConfiguration.new("origin.example.com", "chat")
+    cfg.with_stateful_reconnect(StatefulReconnectConfig.default())
+    let data = provide { StubNegHttp(state), NoTokenProvider } {
+        negotiate(cfg) catch { e => { assert e.message == ""; state.release_mutex(); return } }
+    }
+    assert data.connection_id == "pub-id"
+    assert data.connection_token == "secret+tok"
+    assert data.use_stateful_reconnect
+    assert data.socket_url == "wss://edge.example.com/hub?id=secret%2Btok"
+    let (count, second_auth) = provide { StubNegHttp(state) } {
+        (NegStubCtrl.recorded_count(), NegStubCtrl.recorded_auth(1u64))
+    }
+    assert count == 2u64
+    assert second_auth == .Some("Bearer edge-jwt")
+    state.release_mutex()
+
+    // Redirect loop exceeding cap fails cleanly with Negotiate error.
+    let loop_resps: Vec<HttpExchangeResponse> = []
+    for _i in 0u64..5u64 {
+        loop_resps.push(json_ok_resp("{\"url\":\"https://loop.example.com/hub\"}"))
+    }
+    let loop_state = std.sync.Shared.new_mutex<NegStubState>(NegStubState {
+        calls: 0u64
+        urls: []
+        auths: []
+        responses: loop_resps
+    })
+    let loop_cfg = ConnectionConfiguration.new("loop.example.com", "hub")
+    loop_cfg.max_redirects = 3u64
+    let loop_err: Option<Error> = provide { StubNegHttp(loop_state), NoTokenProvider } {
+        try {
+            let _ = negotiate(loop_cfg)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+    }
+    assert loop_err is .Some(Error { kind: .Negotiate, .. })
+    loop_state.release_mutex()
+}
+
+test "negotiate retries 401 once when using AccessTokenProvider service" {
+    let body_v0 = "{\"connectionId\":\"v0-id\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\"]}]}"
+    let state = std.sync.Shared.new_mutex<NegStubState>(NegStubState {
+        calls: 0u64
+        urls: []
+        auths: []
+        responses: [
+            HttpExchangeResponse { status: 401u16, reason: "Unauthorized", headers: [], body: [] }
+            json_ok_resp(body_v0)
+        ]
+    })
+    let cfg = ConnectionConfiguration.new("auth.example.com", "chat")
+    cfg.with_access_token_service()
+    let data = provide { StubNegHttp(state), StaticTokenProvider("fresh-tok") } {
+        negotiate(cfg) catch { e => { assert e.message == ""; state.release_mutex(); return } }
+    }
+    assert data.connection_id == "v0-id"
+    assert data.connection_token == "v0-id"
+    let count = provide { StubNegHttp(state) } { NegStubCtrl.recorded_count() }
+    assert count == 2u64
+    state.release_mutex()
+}
+
+test "lifecycle enforces closed ConnectionStatus and monotonic generations" {
+    let lc = Lifecycle.new()
+    assert lc.current_status() is .Disconnected
+    assert lc.current_generation() == 0u64
+
+    let g1 = lc.start() catch { e => { assert e.message == ""; return } }
+    assert g1 == 1u64
+    assert lc.current_status() is .Connecting
+    assert lc.owns(g1)
+
+    // Starting again while Connecting is rejected with InvalidState.
+    let dup: Option<Error> = try { let _ = lc.start()?; .None } catch { e => .Some(e) }
+    assert dup is .Some(Error { kind: .InvalidState, .. })
+
+    assert lc.complete(g1)
+    assert lc.current_status() is .Connected
+    assert !lc.complete(0u64)
+
+    let pause_out = lc.pause() catch { e => { assert e.message == ""; return } }
+    assert pause_out is .Paused
+    assert lc.current_status() is .Paused
+    let g2 = lc.current_generation()
+    assert g2 > g1
+
+    let resume_out = lc.resume() catch { e => { assert e.message == ""; return } }
+    match resume_out {
+        .Started { generation } => {
+            assert generation > g2
+            assert lc.current_status() is .Reconnecting
+            assert lc.complete(generation)
+        }
+        .AlreadyActive => assert false
+    }
+    let g3 = lc.begin_disconnect()
+    assert lc.current_status() is .Disconnecting
+    assert lc.finish_disconnect(g3)
+    assert lc.current_status() is .Disconnected
+    assert lc.current_generation() > g2
+}
+
+test "reconnection rules respect allow_reconnect and stateful resume eligibility" {
+    let proto_err = Error.protocol("bad frame")
+    assert ends_stateful_connection(proto_err)
+    assert !resumes_transparently(proto_err)
+
+    let drop_err = Error.transport_failure(.Some(.WebSockets), "reset")
+    assert !ends_stateful_connection(drop_err)
+    assert resumes_transparently(drop_err)
+    assert allows_reconnect_after(drop_err)
+
+    let srv_to = Error.timeout(.ServerTimeout, 30_000u64)
+    assert !resumes_transparently(srv_to)
+
+    let close_no = Error.closed_by_server(.Some("banned"), false)
+    assert !allows_reconnect_after(close_no)
+    assert !resumes_transparently(close_no)
+
+    let close_yes = Error.closed_by_server(.None, true)
+    assert allows_reconnect_after(close_yes)
+
+    let ctrl = ReconnectController.new(.List { delays_ms: [10u64, 25u64] })
+    assert ctrl.next_delay(.AfterPolicyDelay, drop_err.duplicate()) == .Some(10u64)
+    assert ctrl.next_delay(.AfterPolicyDelay, drop_err.duplicate()) == .Some(25u64)
+    assert ctrl.next_delay(.AfterPolicyDelay, drop_err.duplicate()) is .None
+    assert ctrl.exhausted_error().close_reason == .Some(.ReconnectExhausted)
+}

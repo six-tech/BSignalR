@@ -1,0 +1,201 @@
+namespace bsignalr_client
+
+// Anti-Corruption Layer (ACL) service seams isolating `pkg/http` and `pkg/tls` from
+// `SignalRClient` and offline tests. Zero `pkg/http` or `pkg/tls` types appear in any
+// public signature here.
+
+/// Request envelope passed to `HttpTransport.exchange`.
+pub struct HttpExchangeRequest {
+    pub method: str
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    pub timeout_ms: u64
+    pub allow_insecure: bool
+    pub allow_private_ips: bool
+}
+
+/// Response envelope returned by `HttpTransport.exchange`.
+pub struct HttpExchangeResponse {
+    pub status: u16
+    pub reason: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// Abstract HTTP exchange service used by `/negotiate` and offline tests.
+pub service HttpTransport {
+    fn exchange(req: HttpExchangeRequest) -> HttpExchangeResponse fails { Error }
+}
+
+/// One message or close event moving across `ClientTransport`.
+@derive(Eq, Show)
+pub enum TransportFrame {
+    Text { text: str }
+    Binary { bytes: Vec<u8> }
+    Closed { clean: bool, code: u16, reason: str }
+}
+
+/// Deep-copies a `TransportFrame`.
+pub fn TransportFrame.duplicate(frame: TransportFrame) -> TransportFrame {
+    match frame {
+        .Text { text } => .Text { text: text.clone() }
+        .Binary { bytes } => {
+            let copied: Vec<u8> = Vec.with_capacity(bytes.len())
+            for i in 0u64..bytes.len() {
+                copied.push(bytes[i])
+            }
+            .Binary { bytes: copied }
+        }
+        .Closed { clean, code, reason } => .Closed { clean, code, reason: reason.clone() }
+    }
+}
+
+/// Converts a `bsignalr_protocol.SerializedFrame` into a `TransportFrame`.
+pub fn transport_frame_from_serialized(
+    frame: bsignalr_protocol.SerializedFrame,
+) -> TransportFrame fails { Error } {
+    match frame {
+        .Text { bytes } => {
+            let text = try { std.text.from_utf8_slice(bytes.view_of())? } catch {
+                std.Malformed { .. } => fail Error.serialization("text frame was not valid UTF-8")
+            }
+            .Text { text }
+        }
+        .Binary { bytes } => .Binary { bytes: copy_bytes(bytes.view_of()) }
+    }
+}
+
+/// Request envelope passed to `ClientTransport.open`.
+pub struct TransportOpenRequest {
+    pub kind: bsignalr_protocol.TransportKind
+    pub url: str
+    pub http_url: str
+    pub protocol: bsignalr_protocol.HubProtocolKind
+    pub headers: Vec<(str, str)>
+    pub connect_timeout_ms: u64
+    pub long_polling_timeout_ms: u64
+    pub max_message_size: Option<u64>
+    pub allow_insecure: bool
+    pub allow_private_ips: bool
+}
+
+/// Abstract bidirectional SignalR transport session service.
+pub service ClientTransport {
+    fn open(req: TransportOpenRequest) -> u64 fails { Error }
+    fn send(handle: u64, frame: TransportFrame) fails { Error }
+    fn recv(handle: u64, timeout_ms: u64) -> Option<TransportFrame> fails { Error }
+    fn close(handle: u64) fails { Error }
+}
+
+/// Deep-copies a byte slice into an owned `Vec<u8>`.
+pub fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0u64..data.len() {
+        out.push(data[i])
+    }
+    out
+}
+
+/// Deep-copies a header list.
+pub fn copy_headers(headers: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(headers.len())
+    for i in 0u64..headers.len() {
+        let (k, v) = headers[i]
+        out.push((k.clone(), v.clone()))
+    }
+    out
+}
+
+/// Converts a `http.ClientError` into a typed `bsignalr_client.Error`.
+pub fn map_http_error(err: http.ClientError, op: TimeoutOperation) -> Error {
+    match err {
+        http.ClientError.Request { kind, .. } => {
+            match kind {
+                http.RequestError.Timeout { .. } => Error.timeout(op, 0u64)
+                http.RequestError.Cancelled => Error.canceled("HTTP request was canceled")
+                http.RequestError.Insecure => {
+                    Error.configuration("allow_insecure", "cleartext HTTP is disabled")
+                }
+                http.RequestError.Tls { detail, .. } => Error.tls(detail)
+                http.RequestError.InvalidUrl { detail } => Error.configuration("url", detail)
+                _ => Error.transport_failure(.None, err.describe())
+            }
+        }
+        http.ClientError.Response { status, .. } => {
+            if status == 401u16 || status == 403u16 {
+                Error.authentication(.Some(status), err.describe())
+            } else {
+                Error.transport_failure(.None, err.describe())
+            }
+        }
+    }
+}
+
+/// Executes a single HTTP exchange via `http.ClientFetch` (cleanly isolating `pkg/http` inside
+/// this layer helper; never leaks `pkg/tls`).
+pub fn execute_http_exchange(req: HttpExchangeRequest) -> HttpExchangeResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let method = if header_name_eq(req.method, "POST") {
+        http.Method.Post
+    } else if header_name_eq(req.method, "DELETE") {
+        http.Method.Delete
+    } else if header_name_eq(req.method, "PUT") {
+        http.Method.Put
+    } else if header_name_eq(req.method, "HEAD") {
+        http.Method.Head
+    } else {
+        http.Method.Get
+    }
+    let client_req = http.ClientRequest.new(method, req.url)
+    for i in 0u64..req.headers.len() {
+        let (k, v) = req.headers[i]
+        client_req = try { client_req.with_added_header(k, v)? } catch {
+            err => fail Error.configuration("with_header", "invalid header '$k': $err")
+        }
+    }
+    if !req.body.is_empty() {
+        client_req = client_req.with_bytes_body(copy_bytes(req.body.view_of()))
+    }
+    let timeout_ms = if req.timeout_ms == 0u64 { 30_000u64 } else { req.timeout_ms }
+    client_req = client_req.with_timeout(http.ClientTimeout {
+        connect_ms: timeout_ms
+        headers_ms: timeout_ms
+        total_ms: timeout_ms
+        idle_ms: timeout_ms
+    })
+    let fetch_cfg = http.ClientFetchConfig {
+        allow_http: req.allow_insecure
+        allow_private_ips: req.allow_private_ips
+    }
+    let resp = provide { http.ClientFetch(fetch_cfg) } {
+        try {
+            http.Client.execute(client_req)?
+        } catch {
+            err => fail map_http_error(err, .Negotiate)
+        }
+    }
+    let resp_headers: Vec<(str, str)> = []
+    let raw_entries = resp.headers.entries()
+    for i in 0u64..raw_entries.len() {
+        let val = try { std.text.from_utf8_slice(raw_entries[i].value.view_of())? } catch {
+            std.Malformed { .. } => "<invalid-utf8>"
+        }
+        resp_headers.push((raw_entries[i].name.clone(), val))
+    }
+    HttpExchangeResponse {
+        status: resp.status
+        reason: ""
+        headers: resp_headers
+        body: copy_bytes(resp.bytes())
+    }
+}
+
+/// Live `HttpTransport` layer backed by Blood's `http.ClientFetch`.
+pub layer LiveHttpTransport: HttpTransport
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    fn exchange(req: HttpExchangeRequest) -> HttpExchangeResponse fails { Error } {
+        execute_http_exchange(req)?
+    }
+}

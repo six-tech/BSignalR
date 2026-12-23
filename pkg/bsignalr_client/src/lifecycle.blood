@@ -1,0 +1,176 @@
+namespace bsignalr_client
+
+// Closed connection lifecycle state machine with monotonic generation counter.
+// Never uses coupled booleans: every start, reconnect, pause, and disconnect advances `generation`
+// so a superseded attempt can never overwrite a newer connection state.
+
+/// Closed observable lifecycle status of a SignalR client connection.
+@derive(Eq, Hash, Show, Copy)
+pub enum ConnectionStatus {
+    Disconnected
+    Connecting
+    Connected
+    Reconnecting
+    Paused
+    Disconnecting
+}
+
+/// Outcome of requesting `pause`.
+@derive(Eq, Show, Copy)
+pub enum PauseOutcome {
+    Paused
+    AlreadyPaused
+}
+
+/// Outcome of requesting `resume`.
+@derive(Eq, Show, Copy)
+pub enum ResumeOutcome {
+    Started { generation: u64 }
+    AlreadyActive
+}
+
+/// Lifecycle state machine pairing closed `ConnectionStatus` with a monotonic generation.
+@derive(Eq, Show, Copy)
+pub struct Lifecycle {
+    pub status: ConnectionStatus
+    pub generation: u64
+    priv ever_started: bool
+}
+
+/// Creates a new disconnected lifecycle at generation 0.
+pub fn Lifecycle.new() -> Lifecycle {
+    Lifecycle {
+        status: .Disconnected
+        generation: 0u64
+        ever_started: false
+    }
+}
+
+/// Creates an already-connected lifecycle (helper for deterministic tests).
+pub fn Lifecycle.connected() -> Lifecycle {
+    Lifecycle {
+        status: .Connected
+        generation: 1u64
+        ever_started: true
+    }
+}
+
+/// Returns the current closed status.
+pub fn Lifecycle.current_status(lc: Lifecycle) -> ConnectionStatus {
+    lc.status
+}
+
+/// Returns the current monotonic generation.
+pub fn Lifecycle.current_generation(lc: Lifecycle) -> u64 {
+    lc.generation
+}
+
+priv fn advance(mut lc: Lifecycle, next: ConnectionStatus) -> u64 {
+    lc.generation += 1u64
+    lc.status = next
+    lc.generation
+}
+
+/// Returns true when `generation` owns the currently running start or reconnect attempt.
+pub fn Lifecycle.owns(lc: Lifecycle, generation: u64) -> bool {
+    (lc.status is .Connecting || lc.status is .Reconnecting) && lc.generation == generation
+}
+
+/// Returns the error explaining why an older attempt was superseded.
+pub fn Lifecycle.superseded_error(lc: Lifecycle) -> Error {
+    match lc.status {
+        .Disconnecting => Error.closed_locally()
+        .Paused => Error.paused()
+        .Disconnected => Error.closed_locally()
+        _ => Error.canceled("the connection attempt was superseded")
+    }
+}
+
+/// Starts a disconnected client, advancing generation and entering `Connecting`.
+pub fn Lifecycle.start(mut lc: Lifecycle) -> u64 fails { Error } {
+    match lc.status {
+        .Disconnected => {
+            lc.ever_started = true
+            advance(mut lc, .Connecting)
+        }
+        .Connecting => fail Error.invalid_state("the connection cannot be started while it is starting")
+        .Connected => fail Error.invalid_state("the connection is already connected")
+        .Reconnecting => fail Error.invalid_state("the connection cannot be started while it is reconnecting")
+        .Paused => fail Error.invalid_state("the connection is paused; call resume() instead")
+        .Disconnecting => fail Error.invalid_state("the connection is disconnecting")
+    }
+}
+
+/// Begins a manual or automatic reconnect from `Disconnected` or `Paused`.
+pub fn Lifecycle.begin_reconnect(mut lc: Lifecycle) -> u64 fails { Error } {
+    match lc.status {
+        .Disconnected | .Paused | .Connected => {
+            lc.ever_started = true
+            advance(mut lc, .Reconnecting)
+        }
+        .Connecting => fail Error.invalid_state("the connection is currently connecting")
+        .Reconnecting => fail Error.invalid_state("a reconnect attempt is already in progress")
+        .Disconnecting => fail Error.closed_locally()
+    }
+}
+
+/// Marks `generation`'s start or reconnect attempt as connected. Returns false if superseded.
+pub fn Lifecycle.complete(mut lc: Lifecycle, generation: u64) -> bool {
+    if !lc.owns(generation) { return false }
+    lc.status = .Connected
+    true
+}
+
+/// Fails `generation`'s start or reconnect attempt and transitions back to `Disconnected`.
+pub fn Lifecycle.fail_attempt(mut lc: Lifecycle, generation: u64) -> bool {
+    if !lc.owns(generation) { return false }
+    let _ = advance(mut lc, .Disconnected)
+    true
+}
+
+/// Marks an active connection lost (transport drop or timeout) -> `Disconnected`.
+pub fn Lifecycle.connection_lost(mut lc: Lifecycle) -> u64 {
+    advance(mut lc, .Disconnected)
+}
+
+/// Begins graceful local disconnection -> `Disconnecting`.
+pub fn Lifecycle.begin_disconnect(mut lc: Lifecycle) -> u64 {
+    advance(mut lc, .Disconnecting)
+}
+
+/// Completes disconnection for `generation` -> `Disconnected`.
+pub fn Lifecycle.finish_disconnect(mut lc: Lifecycle, generation: u64) -> bool {
+    if lc.generation != generation { return false }
+    lc.status = .Disconnected
+    true
+}
+
+/// Pauses the connection (suppresses automatic reconnect until `resume`).
+pub fn Lifecycle.pause(mut lc: Lifecycle) -> PauseOutcome fails { Error } {
+    if !lc.ever_started && lc.status is .Disconnected {
+        fail Error.invalid_state("the connection has not been started")
+    }
+    match lc.status {
+        .Paused => .AlreadyPaused
+        .Disconnecting => fail Error.closed_locally()
+        _ => {
+            let _ = advance(mut lc, .Paused)
+            .Paused
+        }
+    }
+}
+
+/// Resumes a paused or disconnected client by initiating a reconnect generation.
+pub fn Lifecycle.resume(mut lc: Lifecycle) -> ResumeOutcome fails { Error } {
+    if !lc.ever_started && lc.status is .Disconnected {
+        fail Error.invalid_state("the connection has not been started")
+    }
+    match lc.status {
+        .Connecting | .Connected | .Reconnecting => .AlreadyActive
+        .Disconnecting => fail Error.closed_locally()
+        .Paused | .Disconnected => {
+            let gen = advance(mut lc, .Reconnecting)
+            .Started { generation: gen }
+        }
+    }
+}

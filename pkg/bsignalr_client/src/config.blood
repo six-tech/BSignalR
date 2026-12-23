@@ -1,0 +1,650 @@
+namespace bsignalr_client
+
+// Client configuration, authentication modes, `pkg/schedule`-backed reconnection policies,
+// and stateful reconnect settings. Strictly isolates `pkg/tls`: zero TLS types appear in any
+// public signature here.
+
+/// Dynamic access token provider seam (Bearer token refresh on negotiate and 401 retry).
+pub service AccessTokenProvider {
+    fn get_token() -> str fails { Error }
+}
+
+/// Default layer yielding no dynamic token.
+pub layer NoTokenProvider: AccessTokenProvider {
+    fn get_token() -> str fails { Error } {
+        fail Error.authentication(.None, "no access token provider is configured")
+    }
+}
+
+/// Layer returning a static Bearer token.
+pub layer StaticTokenProvider(token: str): AccessTokenProvider {
+    fn get_token() -> str fails { Error } {
+        token.clone()
+    }
+}
+
+/// Authentication configuration for negotiate and transport requests.
+/// Dynamic token refresh uses `service AccessTokenProvider` (zero stored closures).
+pub enum AuthConfig {
+    None
+    Basic { user: str, password: Option<str> }
+    Bearer { token: str }
+    ServiceProvider
+}
+
+/// Deep-copies an `AuthConfig`.
+pub fn AuthConfig.duplicate(auth: AuthConfig) -> AuthConfig {
+    match auth {
+        .None => .None
+        .Basic { user, password } => {
+            let pw: Option<str> = match password {
+                .Some(p) => .Some(p.clone())
+                .None => .None
+            }
+            .Basic { user: user.clone(), password: pw }
+        }
+        .Bearer { token } => .Bearer { token: token.clone() }
+        .ServiceProvider => .ServiceProvider
+    }
+}
+
+/// Resolves the HTTP `Authorization` header value for an `AuthConfig`.
+pub fn AuthConfig.resolve_header(auth: AuthConfig) -> Option<str> needs { AccessTokenProvider } fails { Error } {
+    match auth {
+        .None => .None
+        .Basic { user, password } => .Some(basic_auth_header(user, password))
+        .Bearer { token } => .Some(bearer_auth_header(token))
+        .ServiceProvider => .Some(bearer_auth_header(AccessTokenProvider.get_token()?))
+    }
+}
+
+/// Returns whether this auth config fetches tokens dynamically (enabling 401 retry once).
+pub fn AuthConfig.is_dynamic(auth: AuthConfig) -> bool {
+    match auth {
+        .ServiceProvider => true
+        _ => false
+    }
+}
+
+/// Opts a connection into ASP.NET Core 8+ stateful reconnect with a bounded replay buffer.
+@derive(Eq, Show, Copy)
+pub struct StatefulReconnectConfig {
+    pub buffer_size_bytes: u64 = 100_000u64
+}
+
+/// Creates a validated `StatefulReconnectConfig`, rejecting a zero byte buffer.
+pub fn StatefulReconnectConfig.new(buffer_size_bytes: u64) -> StatefulReconnectConfig fails { Error } {
+    if buffer_size_bytes == 0u64 {
+        fail Error.configuration(
+            "StatefulReconnectConfig.new",
+            "the stateful reconnect buffer size must be greater than zero",
+        )
+    }
+    StatefulReconnectConfig { buffer_size_bytes }
+}
+
+/// Default stateful reconnect config (`100_000` bytes).
+pub fn StatefulReconnectConfig.default() -> StatefulReconnectConfig {
+    StatefulReconnectConfig { buffer_size_bytes: 100_000u64 }
+}
+
+/// Context passed to a reconnection policy before scheduling the next retry attempt.
+@derive(Eq, Show)
+pub struct RetryContext {
+    pub previous_retry_count: u64
+    pub elapsed_ms: u64
+    pub retry_reason: Error
+}
+
+/// Constructs a `RetryContext`.
+pub fn RetryContext.new(previous_retry_count: u64, elapsed_ms: u64, retry_reason: Error) -> RetryContext {
+    RetryContext {
+        previous_retry_count
+        elapsed_ms
+        retry_reason: retry_reason.duplicate()
+    }
+}
+
+/// Reconnection policy backed by Blood's `pkg/schedule` where applicable.
+@derive(Eq, Show)
+pub enum ReconnectionPolicy {
+    None
+    Default
+    Constant { delay_ms: u64, max_attempts: Option<u64> }
+    Linear { step_ms: u64, max_delay_ms: Option<u64>, max_attempts: Option<u64> }
+    Exponential { base_ms: u64, max_delay_ms: u64, max_attempts: Option<u64> }
+    List { delays_ms: Vec<u64> }
+    Schedule { sched: schedule.Schedule }
+}
+
+/// Deep-copies a `ReconnectionPolicy`.
+pub fn ReconnectionPolicy.duplicate(policy: ReconnectionPolicy) -> ReconnectionPolicy {
+    match policy {
+        .None => .None
+        .Default => .Default
+        .Constant { delay_ms, max_attempts } => .Constant { delay_ms, max_attempts }
+        .Linear { step_ms, max_delay_ms, max_attempts } => {
+            .Linear { step_ms, max_delay_ms, max_attempts }
+        }
+        .Exponential { base_ms, max_delay_ms, max_attempts } => {
+            .Exponential { base_ms, max_delay_ms, max_attempts }
+        }
+        .List { delays_ms } => {
+            let copied: Vec<u64> = Vec.with_capacity(delays_ms.len())
+            for i in 0u64..delays_ms.len() {
+                copied.push(delays_ms[i])
+            }
+            .List { delays_ms: copied }
+        }
+        .Schedule { sched } => .Schedule { sched: sched.clone() }
+    }
+}
+
+/// Returns the default ASP.NET Core retry delay list: `[0, 2000, 10000, 30000]` ms.
+pub fn default_retry_delays_ms() -> Vec<u64> {
+    [0u64, 2_000u64, 10_000u64, 30_000u64]
+}
+
+priv fn apply_max_attempts(base: schedule.Schedule, max_attempts: Option<u64>) -> schedule.Schedule {
+    match max_attempts {
+        .Some(n) => {
+            try { base.with_recurs(n)? } catch { schedule.Error { .. } => base }
+        }
+        .None => base
+    }
+}
+
+/// Materializes this policy as a `schedule.Schedule` (for `Driver`-driven backoff stepping).
+pub fn ReconnectionPolicy.to_schedule(policy: ReconnectionPolicy) -> schedule.Schedule {
+    match policy {
+        .None => schedule.never()
+        .Default => schedule.exponential(schedule.ms(2_000u64)).with_recurs(4u64) catch {
+            schedule.Error { .. } => schedule.never()
+        }
+        .Constant { delay_ms, max_attempts } => {
+            apply_max_attempts(schedule.spaced(schedule.ms(delay_ms)), max_attempts)
+        }
+        .Linear { step_ms, max_delay_ms, max_attempts } => {
+            let s = schedule.linear(schedule.ms(step_ms))
+            let capped = match max_delay_ms {
+                .Some(cap) => s.capped(schedule.ms(cap)) catch { schedule.Error { .. } => s }
+                .None => s
+            }
+            apply_max_attempts(capped, max_attempts)
+        }
+        .Exponential { base_ms, max_delay_ms, max_attempts } => {
+            let s = schedule.exponential(schedule.ms(base_ms))
+            let capped = s.capped(schedule.ms(max_delay_ms)) catch { schedule.Error { .. } => s }
+            apply_max_attempts(capped, max_attempts)
+        }
+        .List { delays_ms } => {
+            if delays_ms.is_empty() {
+                schedule.never()
+            } else {
+                schedule.spaced(schedule.ms(delays_ms[0])).with_recurs(delays_ms.len()) catch {
+                    schedule.Error { .. } => schedule.never()
+                }
+            }
+        }
+        .Schedule { sched } => sched.clone()
+    }
+}
+
+/// Computes the next retry delay in milliseconds, or `None` when retries are exhausted.
+pub fn ReconnectionPolicy.next_retry_delay_ms(
+    policy: ReconnectionPolicy,
+    context: RetryContext,
+) -> Option<u64> {
+    let idx = context.previous_retry_count
+    match policy {
+        .None => .None
+        .Default => {
+            let delays = default_retry_delays_ms()
+            if idx < delays.len() { .Some(delays[idx]) } else { .None }
+        }
+        .Constant { delay_ms, max_attempts } => {
+            match max_attempts {
+                .Some(limit) if idx >= limit => .None
+                _ => .Some(delay_ms)
+            }
+        }
+        .Linear { step_ms, max_delay_ms, max_attempts } => {
+            match max_attempts {
+                .Some(limit) if idx >= limit => return .None
+                _ => ()
+            }
+            let mult = idx + 1u64
+            let raw = if step_ms == 0u64 {
+                0u64
+            } else if mult > std.u64.MAX / step_ms {
+                std.u64.MAX
+            } else {
+                step_ms * mult
+            }
+            match max_delay_ms {
+                .Some(cap) if raw > cap => .Some(cap)
+                _ => .Some(raw)
+            }
+        }
+        .Exponential { base_ms, max_delay_ms, max_attempts } => {
+            match max_attempts {
+                .Some(limit) if idx >= limit => return .None
+                _ => ()
+            }
+            let delay = base_ms
+            for _step in 0u64..idx {
+                if delay >= max_delay_ms {
+                    delay = max_delay_ms
+                    break
+                }
+                if delay > std.u64.MAX / 2u64 {
+                    delay = max_delay_ms
+                    break
+                }
+                let doubled = delay * 2u64
+                delay = if doubled > max_delay_ms { max_delay_ms } else { doubled }
+            }
+            .Some(if delay > max_delay_ms { max_delay_ms } else { delay })
+        }
+        .List { delays_ms } => {
+            if idx < delays_ms.len() { .Some(delays_ms[idx]) } else { .None }
+        }
+        .Schedule { sched } => {
+            let drv = schedule.Driver.new_at(sched.clone(), 0u64)
+            let now_ns = 0u64
+            let last_delay: Option<u64> = .None
+            for step_i in 0u64..(idx + 1u64) {
+                match drv.step(now_ns, step_i, .None) {
+                    schedule.Step.Continue { delay_ns, .. } => {
+                        last_delay = .Some(delay_ns / schedule.MS)
+                        now_ns += delay_ns
+                    }
+                    schedule.Step.Done => return .None
+                }
+            }
+            last_delay
+        }
+    }
+}
+
+/// Transport security toggles without exposing any `pkg/tls` type.
+@derive(Eq, Show, Copy)
+pub struct TransportSecurityOptions {
+    pub allow_insecure: bool = false
+    pub allow_private_ips: bool = false
+}
+
+/// Public client connection configuration (zero `pkg/tls` types in API).
+pub struct ConnectionConfiguration {
+    pub is_secure: bool
+    pub domain: str
+    pub hub: str
+    pub port: Option<u16>
+    pub auth: AuthConfig
+    pub protocol: bsignalr_protocol.HubProtocolKind
+    pub transports: bsignalr_protocol.Transports
+    pub skip_negotiation: bool
+    pub stateful_reconnect: Option<StatefulReconnectConfig>
+    pub liveness: bsignalr_protocol.LivenessConfig
+    pub headers: Vec<(str, str)>
+    pub invocation_headers: Vec<(str, str)>
+    pub maximum_message_size: Option<u64>
+    pub reconnection: ReconnectionPolicy
+    pub security: TransportSecurityOptions
+    pub cookies: CookieJar
+    pub max_redirects: u64
+    pub header_error: Option<Error>
+}
+
+/// Default client configuration targeting `https://<domain>/<hub>` with JSON and all transports.
+pub fn ConnectionConfiguration.new(domain: str, hub: str) -> ConnectionConfiguration {
+    ConnectionConfiguration {
+        is_secure: true
+        domain: domain.clone()
+        hub: hub.trim().clone()
+        port: .None
+        auth: .None
+        protocol: .Json
+        transports: bsignalr_protocol.Transports.all()
+        skip_negotiation: false
+        stateful_reconnect: .None
+        liveness: bsignalr_protocol.LivenessConfig.default()
+        headers: []
+        invocation_headers: []
+        maximum_message_size: .None
+        reconnection: .None
+        security: TransportSecurityOptions {}
+        cookies: CookieJar.new()
+        max_redirects: 100u64
+        header_error: .None
+    }
+}
+
+/// Deep-copies a `ConnectionConfiguration`.
+pub fn ConnectionConfiguration.duplicate(config: ConnectionConfiguration) -> ConnectionConfiguration {
+    let hdrs: Vec<(str, str)> = Vec.with_capacity(config.headers.len())
+    for i in 0u64..config.headers.len() {
+        let (k, v) = config.headers[i]
+        hdrs.push((k.clone(), v.clone()))
+    }
+    let inv_hdrs: Vec<(str, str)> = Vec.with_capacity(config.invocation_headers.len())
+    for i in 0u64..config.invocation_headers.len() {
+        let (k, v) = config.invocation_headers[i]
+        inv_hdrs.push((k.clone(), v.clone()))
+    }
+    let err_copy: Option<Error> = match config.header_error {
+        .Some(e) => .Some(e.duplicate())
+        .None => .None
+    }
+    ConnectionConfiguration {
+        is_secure: config.is_secure
+        domain: config.domain.clone()
+        hub: config.hub.clone()
+        port: config.port
+        auth: config.auth.duplicate()
+        protocol: config.protocol
+        transports: config.transports
+        skip_negotiation: config.skip_negotiation
+        stateful_reconnect: config.stateful_reconnect
+        liveness: config.liveness
+        headers: hdrs
+        invocation_headers: inv_hdrs
+        maximum_message_size: config.maximum_message_size
+        reconnection: config.reconnection.duplicate()
+        security: config.security
+        cookies: config.cookies.duplicate()
+        max_redirects: config.max_redirects
+        header_error: err_copy
+    }
+}
+
+/// Builds a `ConnectionConfiguration` from a full `http://`, `https://`, `ws://`, or `wss://` URL.
+pub fn ConnectionConfiguration.from_url(url: str) -> ConnectionConfiguration fails { Error } {
+    let sep = try { url.find("://")? } catch {
+        std.NotFound { .. } => fail Error.configuration("url", "URL must include a scheme (http/https/ws/wss)")
+    }
+    let scheme = bsignalr_protocol.fold_lower(url[0u64..sep].clone())
+    let is_sec = if scheme == "https" || scheme == "wss" {
+        true
+    } else if scheme == "http" || scheme == "ws" {
+        false
+    } else {
+        fail Error.configuration("url", "unsupported URL scheme '$scheme'")
+    }
+    let rest = url[(sep + 3u64)..url.len()]
+    let slash_pos = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+    let authority = rest[0u64..slash_pos]
+    let path_and_query = if slash_pos < rest.len() { rest[(slash_pos + 1u64)..rest.len()] } else { "" }
+    let q_pos = try { path_and_query.find("?")? } catch { std.NotFound { .. } => path_and_query.len() }
+    let hub_path = path_and_query[0u64..q_pos]
+    let host: str = authority.clone()
+    let parsed_port: Option<u16> = .None
+    match try { authority.find(":")? } catch { std.NotFound { .. } => authority.len() } {
+        colon if colon < authority.len() => {
+            host = authority[0u64..colon].clone()
+            let port_str = authority[(colon + 1u64)..authority.len()]
+            let p_u64 = try { std.num.parse_u64(port_str)? } catch {
+                std.Malformed { .. } => fail Error.configuration("url", "invalid port '$port_str'")
+                std.Overflow { .. } => fail Error.configuration("url", "port out of range '$port_str'")
+            }
+            if p_u64 == 0u64 || p_u64 > 65535u64 {
+                fail Error.configuration("url", "port out of range '$port_str'")
+            }
+            parsed_port = .Some(p_u64.to_u16())
+        }
+        _ => ()
+    }
+    if host.is_empty() {
+        fail Error.configuration("url", "URL host must not be empty")
+    }
+    let cfg = ConnectionConfiguration.new(host, hub_path)
+    cfg.is_secure = is_sec
+    cfg.port = parsed_port
+    if !is_sec {
+        cfg.security.allow_insecure = true
+    }
+    cfg
+}
+
+/// Switches the endpoint to `https://` / `wss://`.
+pub fn ConnectionConfiguration.secure(mut config: ConnectionConfiguration) {
+    config.is_secure = true
+}
+
+/// Switches the endpoint to cleartext `http://` / `ws://` and enables `allow_insecure`.
+pub fn ConnectionConfiguration.unsecure(mut config: ConnectionConfiguration) {
+    config.is_secure = false
+    config.security.allow_insecure = true
+}
+
+/// Sets the endpoint TCP port.
+pub fn ConnectionConfiguration.with_port(mut config: ConnectionConfiguration, port: u16) {
+    config.port = .Some(port)
+}
+
+/// Selects the hub protocol (`Json` or `MessagePack`).
+pub fn ConnectionConfiguration.with_protocol(
+    mut config: ConnectionConfiguration,
+    protocol: bsignalr_protocol.HubProtocolKind,
+) {
+    config.protocol = protocol
+}
+
+/// Sets the allowed transport bitmask.
+pub fn ConnectionConfiguration.with_transports(
+    mut config: ConnectionConfiguration,
+    transports: bsignalr_protocol.Transports,
+) {
+    config.transports = transports
+}
+
+/// Enables or disables skipping `/negotiate` (valid only when WebSockets is enabled).
+pub fn ConnectionConfiguration.set_skip_negotiation(mut config: ConnectionConfiguration, skip: bool) {
+    config.skip_negotiation = skip
+}
+
+/// Enables ASP.NET Core 8+ stateful reconnect with the specified replay buffer config.
+pub fn ConnectionConfiguration.with_stateful_reconnect(
+    mut config: ConnectionConfiguration,
+    stateful: StatefulReconnectConfig,
+) {
+    config.stateful_reconnect = .Some(stateful)
+}
+
+/// Configures Bearer token authentication.
+pub fn ConnectionConfiguration.authenticate_bearer(mut config: ConnectionConfiguration, token: str) {
+    let next_auth: AuthConfig = .Bearer { token: token.clone() }
+    config.auth = next_auth
+}
+
+/// Configures HTTP Basic authentication.
+pub fn ConnectionConfiguration.authenticate_basic(
+    mut config: ConnectionConfiguration,
+    user: str,
+    password: Option<str>,
+) {
+    let pw: Option<str> = match password {
+        .Some(p) => .Some(p.clone())
+        .None => .None
+    }
+    let next_auth: AuthConfig = .Basic { user: user.clone(), password: pw }
+    config.auth = next_auth
+}
+
+/// Configures resolution through the `AccessTokenProvider` service seam.
+pub fn ConnectionConfiguration.with_access_token_service(mut config: ConnectionConfiguration) {
+    let next_auth: AuthConfig = .ServiceProvider
+    config.auth = next_auth
+}
+
+/// Adds or validates an application HTTP header sent with negotiate and transport requests.
+pub fn ConnectionConfiguration.with_header(mut config: ConnectionConfiguration, name: str, value: str) {
+    try {
+        validate_header(name, value)?
+        config.headers.push((name.clone(), value.clone()))
+    } catch {
+        err => {
+            if config.header_error is .None {
+                config.header_error = .Some(err)
+            }
+        }
+    }
+}
+
+/// Adds a default invocation header included on outbound hub invocations.
+pub fn ConnectionConfiguration.with_invocation_header(
+    mut config: ConnectionConfiguration,
+    name: str,
+    value: str,
+) {
+    config.invocation_headers.push((name.clone(), value.clone()))
+}
+
+/// Sets the maximum inbound hub message size in bytes.
+pub fn ConnectionConfiguration.with_maximum_message_size(mut config: ConnectionConfiguration, size: u64) {
+    config.maximum_message_size = .Some(size)
+}
+
+/// Sets the server silence timeout in milliseconds.
+pub fn ConnectionConfiguration.with_server_timeout_ms(mut config: ConnectionConfiguration, ms: u64) {
+    config.liveness.server_timeout_ms = ms
+}
+
+/// Sets the client keep-alive ping interval in milliseconds.
+pub fn ConnectionConfiguration.with_keep_alive_interval_ms(mut config: ConnectionConfiguration, ms: u64) {
+    config.liveness.keep_alive_ms = ms
+}
+
+/// Sets the handshake completion timeout in milliseconds.
+pub fn ConnectionConfiguration.with_handshake_timeout_ms(mut config: ConnectionConfiguration, ms: u64) {
+    config.liveness.handshake_timeout_ms = ms
+}
+
+/// Sets the connect / negotiate timeout in milliseconds.
+pub fn ConnectionConfiguration.with_connect_timeout_ms(mut config: ConnectionConfiguration, ms: u64) {
+    config.liveness.connect_timeout_ms = ms
+}
+
+/// Sets the long-polling request timeout in milliseconds.
+pub fn ConnectionConfiguration.with_long_polling_timeout_ms(mut config: ConnectionConfiguration, ms: u64) {
+    config.liveness.long_polling_timeout_ms = ms
+}
+
+/// Sets the reconnection policy.
+pub fn ConnectionConfiguration.with_reconnection(
+    mut config: ConnectionConfiguration,
+    policy: ReconnectionPolicy,
+) {
+    config.reconnection = policy.duplicate()
+}
+
+/// Enables the default ASP.NET Core automatic reconnection delay list `[0, 2000, 10000, 30000]` ms.
+pub fn ConnectionConfiguration.with_automatic_reconnect(mut config: ConnectionConfiguration) {
+    config.reconnection = .Default
+}
+
+/// Permits cleartext `http://` / `ws://` connections.
+pub fn ConnectionConfiguration.with_allow_insecure(mut config: ConnectionConfiguration, allow: bool) {
+    config.security.allow_insecure = allow
+}
+
+/// Permits dialing loopback / private RFC 6890 addresses.
+pub fn ConnectionConfiguration.with_allow_private_ips(mut config: ConnectionConfiguration, allow: bool) {
+    config.security.allow_private_ips = allow
+}
+
+/// Returns the HTTP scheme (`"https"` or `"http"`).
+pub fn ConnectionConfiguration.http_scheme(config: ConnectionConfiguration) -> str {
+    if config.is_secure { "https" } else { "http" }
+}
+
+/// Returns the WebSocket scheme (`"wss"` or `"ws"`).
+pub fn ConnectionConfiguration.socket_scheme(config: ConnectionConfiguration) -> str {
+    if config.is_secure { "wss" } else { "ws" }
+}
+
+/// Returns `host` or `host:port`.
+pub fn ConnectionConfiguration.authority(config: ConnectionConfiguration) -> str {
+    match config.port {
+        .Some(p) => "${config.domain}:$p"
+        .None => config.domain.clone()
+    }
+}
+
+/// Returns the hub HTTP base URL (`http(s)://host[:port]/<hub>`).
+pub fn ConnectionConfiguration.web_url(config: ConnectionConfiguration) -> str {
+    let scheme = config.http_scheme()
+    let auth = config.authority()
+    let trimmed_hub = if config.hub.starts_with("/") {
+        config.hub[1u64..config.hub.len()]
+    } else {
+        config.hub
+    }
+    "$scheme://$auth/$trimmed_hub"
+}
+
+/// Returns the hub WebSocket base URL (`ws(s)://host[:port]/<hub>`).
+pub fn ConnectionConfiguration.socket_url(config: ConnectionConfiguration) -> str {
+    let scheme = config.socket_scheme()
+    let auth = config.authority()
+    let trimmed_hub = if config.hub.starts_with("/") {
+        config.hub[1u64..config.hub.len()]
+    } else {
+        config.hub
+    }
+    "$scheme://$auth/$trimmed_hub"
+}
+
+/// Returns a redacted endpoint string for diagnostics.
+pub fn ConnectionConfiguration.display_endpoint(config: ConnectionConfiguration) -> str {
+    redact(config.web_url())
+}
+
+/// Validates configuration invariants before opening any network connection.
+pub fn ConnectionConfiguration.validate(config: ConnectionConfiguration) fails { Error } {
+    match config.header_error {
+        .Some(err) => fail err.duplicate()
+        .None => ()
+    }
+    if config.domain.trim().is_empty() {
+        fail Error.configuration("domain", "endpoint domain must not be empty")
+    }
+    if config.transports.is_empty() {
+        fail Error.configuration("transports", "at least one transport must be enabled")
+    }
+    if config.skip_negotiation && !config.transports.contains(.WebSockets) {
+        fail Error.configuration(
+            "skip_negotiation",
+            "skip_negotiation() requires WebSockets to be enabled",
+        )
+    }
+    if config.skip_negotiation
+        && (config.transports.contains(.ServerSentEvents) || config.transports.contains(.LongPolling)) {
+        fail Error.configuration(
+            "skip_negotiation",
+            "skip_negotiation() is only supported when WebSockets is the sole transport",
+        )
+    }
+    if config.liveness.server_timeout_ms == 0u64 {
+        fail Error.configuration("server_timeout", "server timeout must be greater than zero")
+    }
+    if config.liveness.handshake_timeout_ms == 0u64 {
+        fail Error.configuration("handshake_timeout", "handshake timeout must be greater than zero")
+    }
+    if config.liveness.connect_timeout_ms == 0u64 {
+        fail Error.configuration("connect_timeout", "connect timeout must be greater than zero")
+    }
+    if config.max_redirects > 100u64 {
+        fail Error.configuration("max_redirects", "negotiate redirect cap must not exceed 100")
+    }
+    if config.maximum_message_size is .Some(sz) {
+        if sz == 0u64 {
+            fail Error.configuration("maximum_message_size", "maximum message size must be greater than zero")
+        }
+    }
+    if config.stateful_reconnect is .Some(sr) {
+        if sr.buffer_size_bytes == 0u64 {
+            fail Error.configuration("stateful_reconnect", "stateful reconnect buffer size must be greater than zero")
+        }
+    }
+}

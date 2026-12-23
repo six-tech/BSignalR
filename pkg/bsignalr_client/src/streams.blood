@@ -1,0 +1,169 @@
+namespace bsignalr_client
+
+// Server->client streaming (`ServerStream`) and client->server upload (`ClientStreamWriter`).
+
+/// Pull handle for a server->client SignalR stream (`StreamInvocation`, type `4`).
+pub struct ServerStream {
+    pub stream_id: str
+    pub protocol: bsignalr_protocol.HubProtocolKind
+    pub items: Vec<bsignalr_protocol.Payload>
+    pub cursor: u64
+    pub done: bool
+    pub error: Option<Error>
+    pub cancelled: bool
+}
+
+/// Creates a `ServerStream` handle for an active `stream_id`.
+pub fn ServerStream.new(stream_id: str, protocol: bsignalr_protocol.HubProtocolKind) -> ServerStream {
+    ServerStream {
+        stream_id: stream_id.clone()
+        protocol
+        items: []
+        cursor: 0u64
+        done: false
+        error: .None
+        cancelled: false
+    }
+}
+
+/// Appends newly arrived stream items in order.
+pub fn ServerStream.push_items(mut s: ServerStream, new_items: [bsignalr_protocol.Payload]) {
+    for i in 0u64..new_items.len() {
+        s.items.push(new_items[i].duplicate())
+    }
+}
+
+/// Marks the stream completed (optionally with an error).
+pub fn ServerStream.mark_done(mut s: ServerStream, err: Option<Error>) {
+    s.done = true
+    match err {
+        .Some(e) => s.error = .Some(e.duplicate())
+        .None => ()
+    }
+}
+
+/// Returns true once the stream ended and all buffered items have been consumed.
+pub fn ServerStream.is_exhausted(s: ServerStream) -> bool {
+    s.done && s.cursor >= s.items.len()
+}
+
+/// Pulls the next buffered payload, returning `None` when none is available yet (or stream ended).
+/// Raises the stream's terminal `Error` once all preceding items have been consumed.
+pub fn ServerStream.next_payload(mut s: ServerStream) -> Option<bsignalr_protocol.Payload> fails { Error } {
+    if s.cursor < s.items.len() {
+        let item = s.items[s.cursor].duplicate()
+        s.cursor += 1u64
+        return .Some(item)
+    }
+    if s.done {
+        match s.error {
+            .Some(e) => fail e.duplicate()
+            .None => return .None
+        }
+    }
+    .None
+}
+
+/// Pulls and JSON-decodes the next item.
+pub fn ServerStream.next_json<T: std.Json>(mut s: ServerStream) -> Option<T> fails { Error } {
+    let .Some(payload) = s.next_payload()? else { return .None }
+    try {
+        .Some(payload.decode_json<T>()?)
+    } catch {
+        err => fail from_protocol_error(err)
+    }
+}
+
+/// Encodes the `CancelInvocation` frame for this stream and marks it locally cancelled.
+pub fn ServerStream.cancel_frame(mut s: ServerStream) -> bsignalr_protocol.SerializedFrame fails { Error } {
+    s.cancelled = true
+    s.done = true
+    encode_cancel_frame(s.protocol, s.stream_id)?
+}
+
+/// Upload handle for a client->server SignalR stream (type `2` `StreamItem` + type `3` `Completion`).
+pub struct ClientStreamWriter {
+    pub stream_id: str
+    pub protocol: bsignalr_protocol.HubProtocolKind
+    pub closed: bool
+    pub sent_count: u64
+}
+
+/// Creates a `ClientStreamWriter` for a newly allocated `stream_id`.
+pub fn ClientStreamWriter.new(stream_id: str, protocol: bsignalr_protocol.HubProtocolKind) -> ClientStreamWriter {
+    ClientStreamWriter {
+        stream_id: stream_id.clone()
+        protocol
+        closed: false
+        sent_count: 0u64
+    }
+}
+
+/// Whether this upload stream has been completed or failed.
+pub fn ClientStreamWriter.is_closed(w: ClientStreamWriter) -> bool {
+    w.closed
+}
+
+/// Encodes one raw `StreamItem` (type `2`) frame.
+pub fn ClientStreamWriter.encode_item_payload(
+    mut w: ClientStreamWriter,
+    item: bsignalr_protocol.Payload,
+) -> bsignalr_protocol.SerializedFrame fails { Error } {
+    if w.closed {
+        fail Error.invalid_state("cannot send item on a closed upload stream")
+    }
+    w.sent_count += 1u64
+    try {
+        let empty: Map<str, str> = Map.new()
+        match w.protocol {
+            .Json => {
+                let raw = match item.as_raw_json() {
+                    .Some(r) => r
+                    .None => fail bsignalr_protocol.serialization_err("expected JSON upload stream item")
+                }
+                bsignalr_protocol.outbound_stream_item_json(w.stream_id, raw, empty)?.frame
+            }
+            .MessagePack => {
+                let raw = match item.as_raw_msgpack() {
+                    .Some(r) => r
+                    .None => fail bsignalr_protocol.serialization_err("expected MessagePack upload stream item")
+                }
+                let bytes = bsignalr_msgpack.encode_stream_item_raw_with_headers(w.stream_id, raw, empty)?
+                bsignalr_protocol.SerializedFrame.binary(bytes)
+            }
+        }
+    } catch {
+        err => fail from_protocol_error(err)
+    }
+}
+
+/// Encodes one JSON-serialized `StreamItem` frame.
+pub fn ClientStreamWriter.encode_item_json<T: std.Json>(
+    mut w: ClientStreamWriter,
+    value: T,
+) -> bsignalr_protocol.SerializedFrame fails { Error } {
+    w.encode_item_payload(bsignalr_protocol.Payload.from_json(value))?
+}
+
+/// Marks the upload stream complete and encodes the terminating void `Completion` frame.
+pub fn ClientStreamWriter.encode_complete(
+    mut w: ClientStreamWriter,
+) -> bsignalr_protocol.SerializedFrame fails { Error } {
+    if w.closed {
+        fail Error.invalid_state("upload stream is already closed")
+    }
+    w.closed = true
+    encode_completion_frame(w.protocol, w.stream_id, .Void)?
+}
+
+/// Marks the upload stream failed and encodes the terminating error `Completion` frame.
+pub fn ClientStreamWriter.encode_error(
+    mut w: ClientStreamWriter,
+    message: str,
+) -> bsignalr_protocol.SerializedFrame fails { Error } {
+    if w.closed {
+        fail Error.invalid_state("upload stream is already closed")
+    }
+    w.closed = true
+    encode_completion_frame(w.protocol, w.stream_id, .Error { message: message.clone() })?
+}

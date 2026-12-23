@@ -1,0 +1,177 @@
+namespace bsignalr_client
+
+// Ports upstream `tests/public_connection_configuration.rs` plus validation tests for
+// `ConnectionConfiguration`, `StatefulReconnectConfig`, `ReconnectionPolicy` (`pkg/schedule`),
+// header rules, and `skip_negotiation` constraints. Zero `pkg/tls` types exist in public API.
+
+priv fn configure_secure_bearer(mut config: ConnectionConfiguration) {
+    config.secure()
+    config.with_port(5220u16)
+    config.authenticate_bearer("secret-token")
+}
+
+test "public connection configuration defaults and helpers" {
+    let cfg = ConnectionConfiguration.new("hub.example.com", "chat")
+    assert cfg.is_secure
+    assert cfg.domain == "hub.example.com"
+    assert cfg.hub == "chat"
+    assert cfg.port is .None
+    assert cfg.protocol is .Json
+    assert cfg.transports == bsignalr_protocol.Transports.all()
+    assert !cfg.skip_negotiation
+    assert cfg.max_redirects == 100u64
+    assert cfg.web_url() == "https://hub.example.com/chat"
+    assert cfg.socket_url() == "wss://hub.example.com/chat"
+    configure_secure_bearer(mut cfg)
+    assert cfg.port == .Some(5220u16)
+    assert cfg.web_url() == "https://hub.example.com:5220/chat"
+    assert cfg.socket_url() == "wss://hub.example.com:5220/chat"
+    let val_res: Result<(), Error> = try { cfg.validate()?; .Ok(()) } catch { e => .Err(e) }
+    assert val_res is .Ok(())
+}
+
+test "connection configuration from_url handles http, https, ws, wss" {
+    let c1 = ConnectionConfiguration.from_url("http://127.0.0.1:5000/chat?foo=bar") catch {
+        e => { assert e.message == ""; return }
+    }
+    assert !c1.is_secure
+    assert c1.security.allow_insecure
+    assert c1.domain == "127.0.0.1"
+    assert c1.port == .Some(5000u16)
+    assert c1.hub == "chat"
+    assert c1.web_url() == "http://127.0.0.1:5000/chat"
+
+    let c2 = ConnectionConfiguration.from_url("wss://api.example.com/hubs/live") catch {
+        e => { assert e.message == ""; return }
+    }
+    assert c2.is_secure
+    assert c2.port is .None
+    assert c2.hub == "hubs/live"
+    assert c2.socket_url() == "wss://api.example.com/hubs/live"
+
+    let bad_err: Option<Error> = try {
+        let _ = ConnectionConfiguration.from_url("ftp://example.com/hub")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_err is .Some(Error { kind: .Configuration, .. })
+}
+
+test "skip_negotiation is valid only when WebSockets is the sole transport" {
+    let ok_cfg = ConnectionConfiguration.new("localhost", "hub")
+    ok_cfg.unsecure()
+    ok_cfg.with_transports(bsignalr_protocol.Transports.web_sockets())
+    ok_cfg.set_skip_negotiation(true)
+    let ok_res: Result<(), Error> = try { ok_cfg.validate()?; .Ok(()) } catch { e => .Err(e) }
+    assert ok_res is .Ok(())
+
+    let all_cfg = ConnectionConfiguration.new("localhost", "hub")
+    all_cfg.set_skip_negotiation(true)
+    let all_err: Option<Error> = try { all_cfg.validate()?; .None } catch { e => .Some(e) }
+    assert all_err is .Some(Error { kind: .Configuration, .. })
+
+    let lp_cfg = ConnectionConfiguration.new("localhost", "hub")
+    lp_cfg.with_transports(bsignalr_protocol.Transports.long_polling())
+    lp_cfg.set_skip_negotiation(true)
+    let lp_err: Option<Error> = try { lp_cfg.validate()?; .None } catch { e => .Some(e) }
+    assert lp_err is .Some(Error { kind: .Configuration, .. })
+}
+
+test "stateful reconnect config rejects zero buffer" {
+    let def = StatefulReconnectConfig.default()
+    assert def.buffer_size_bytes == 100_000u64
+
+    let custom = StatefulReconnectConfig.new(4_096u64) catch {
+        e => { assert e.message == ""; return }
+    }
+    assert custom.buffer_size_bytes == 4_096u64
+
+    let zero_err: Option<Error> = try {
+        let _ = StatefulReconnectConfig.new(0u64)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert zero_err is .Some(Error { kind: .Configuration, .. })
+}
+
+test "reserved headers and CR/LF header values are rejected before I/O" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.with_header("Host", "evil.example")
+    let res: Option<Error> = try { cfg.validate()?; .None } catch { e => .Some(e) }
+    assert res is .Some(Error { kind: .Configuration, .. })
+
+    let cfg2 = ConnectionConfiguration.new("localhost", "hub")
+    cfg2.with_header("X-Test", "bad\r\nInjected: 1")
+    let res2: Option<Error> = try { cfg2.validate()?; .None } catch { e => .Some(e) }
+    assert res2 is .Some(Error { kind: .Configuration, .. })
+
+    let cfg3 = ConnectionConfiguration.new("localhost", "hub")
+    cfg3.with_header("X-Custom", "value-123")
+    let res3: Result<(), Error> = try { cfg3.validate()?; .Ok(()) } catch { e => .Err(e) }
+    assert res3 is .Ok(())
+}
+
+test "reconnection policies step via pkg/schedule and retry delay rules" {
+    let reason = Error.transport_failure(.Some(.WebSockets), "dropped")
+
+    let none_pol: ReconnectionPolicy = .None
+    assert none_pol.next_retry_delay_ms(RetryContext.new(0u64, 0u64, reason.duplicate())) is .None
+
+    let def_pol: ReconnectionPolicy = .Default
+    assert def_pol.next_retry_delay_ms(RetryContext.new(0u64, 0u64, reason.duplicate())) == .Some(0u64)
+    assert def_pol.next_retry_delay_ms(RetryContext.new(1u64, 0u64, reason.duplicate())) == .Some(2_000u64)
+    assert def_pol.next_retry_delay_ms(RetryContext.new(2u64, 2_000u64, reason.duplicate())) == .Some(10_000u64)
+    assert def_pol.next_retry_delay_ms(RetryContext.new(3u64, 12_000u64, reason.duplicate())) == .Some(30_000u64)
+    assert def_pol.next_retry_delay_ms(RetryContext.new(4u64, 42_000u64, reason.duplicate())) is .None
+
+    let exp_pol: ReconnectionPolicy = .Exponential {
+        base_ms: 500u64
+        max_delay_ms: 1_500u64
+        max_attempts: .Some(3u64)
+    }
+    assert exp_pol.next_retry_delay_ms(RetryContext.new(0u64, 0u64, reason.duplicate())) == .Some(500u64)
+    assert exp_pol.next_retry_delay_ms(RetryContext.new(1u64, 500u64, reason.duplicate())) == .Some(1_000u64)
+    assert exp_pol.next_retry_delay_ms(RetryContext.new(2u64, 1_500u64, reason.duplicate())) == .Some(1_500u64)
+    assert exp_pol.next_retry_delay_ms(RetryContext.new(3u64, 3_000u64, reason.duplicate())) is .None
+
+    let lin_pol: ReconnectionPolicy = .Linear {
+        step_ms: 250u64
+        max_delay_ms: .Some(600u64)
+        max_attempts: .Some(4u64)
+    }
+    assert lin_pol.next_retry_delay_ms(RetryContext.new(0u64, 0u64, reason.duplicate())) == .Some(250u64)
+    assert lin_pol.next_retry_delay_ms(RetryContext.new(1u64, 250u64, reason.duplicate())) == .Some(500u64)
+    assert lin_pol.next_retry_delay_ms(RetryContext.new(2u64, 750u64, reason.duplicate())) == .Some(600u64)
+
+    let sched = schedule.spaced(schedule.ms(125u64))
+    let limited = try { sched.with_recurs(2u64)? } catch { schedule.Error { .. } => sched }
+    let sched_pol: ReconnectionPolicy = .Schedule { sched: limited }
+    assert sched_pol.next_retry_delay_ms(RetryContext.new(0u64, 0u64, reason.duplicate())) == .Some(125u64)
+    assert sched_pol.next_retry_delay_ms(RetryContext.new(1u64, 125u64, reason.duplicate())) == .Some(125u64)
+    assert sched_pol.next_retry_delay_ms(RetryContext.new(2u64, 250u64, reason.duplicate())) is .None
+}
+
+test "connection configuration validates timeouts and redirect limit" {
+    let cfg = ConnectionConfiguration.new("localhost", "hub")
+    cfg.with_server_timeout_ms(0u64)
+    let r1: Option<Error> = try { cfg.validate()?; .None } catch { e => .Some(e) }
+    assert r1 is .Some(Error { kind: .Configuration, .. })
+
+    let cfg2 = ConnectionConfiguration.new("localhost", "hub")
+    cfg2.max_redirects = 101u64
+    let r2: Option<Error> = try { cfg2.validate()?; .None } catch { e => .Some(e) }
+    assert r2 is .Some(Error { kind: .Configuration, .. })
+
+    let cfg3 = ConnectionConfiguration.new("localhost", "hub")
+    cfg3.with_maximum_message_size(0u64)
+    let r3: Option<Error> = try { cfg3.validate()?; .None } catch { e => .Some(e) }
+    assert r3 is .Some(Error { kind: .Configuration, .. })
+
+    let cfg4 = ConnectionConfiguration.new("localhost", "hub")
+    cfg4.with_protocol(.MessagePack)
+    assert !is_transport_compatible(cfg4.protocol, .ServerSentEvents)
+    assert is_transport_compatible(cfg4.protocol, .WebSockets)
+    assert is_transport_compatible(cfg4.protocol, .LongPolling)
+}

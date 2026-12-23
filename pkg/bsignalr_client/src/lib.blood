@@ -1,5 +1,30 @@
 namespace bsignalr_client
 
+// BSignalR native client (`dXn.SignalR v1.2.0` port over Blood `pkg/http` and `pkg/schedule`).
+// Zero `unsafe`, zero stored capturing closures, zero `pkg/tls` types in public signatures.
+//
+// Modules in this namespace:
+// - `error.blood`: `Error`, `ErrorKind`, `TimeoutOperation`, `CloseReason`, `TransportAttempt`, `redact`
+// - `headers.blood`: header validation/composition, Base64 Basic/Bearer auth helpers
+// - `cookies.blood`: pure RFC 6265 `CookieJar`
+// - `config.blood`: `ConnectionConfiguration`, `AuthConfig`, `AccessTokenProvider`, `ReconnectionPolicy`, `StatefulReconnectConfig`
+// - `negotiation.blood`: `/negotiate` v0/v1, redirect cap (`<= 100`), SSE-skip for MessagePack
+// - `lifecycle.blood`: closed `ConnectionStatus` + monotonic `generation` state machine
+// - `reconnection.blood`: retry scheduling, stateful resume eligibility, `Sequence`/`Ack` encoders
+// - `handler.blood`: `service ClientHandler`, `HubEvent`, `EventStream` (`Channel<HubEvent>`), `CallbackRegistry`, `InvocationContext`
+// - `invocation.blood`: `InvocationRegistry`, `ArgumentBuilder`, frame encoders & completion decoders
+// - `streams.blood`: `ServerStream`, `ClientStreamWriter`
+// - `transport.blood`: `HttpTransport`, `ClientTransport` ACL seams, `LiveHttpTransport`
+// - `transport_ws.blood`: full-duplex `WsSession` (`http.WsClient` + `std.sync.IoSlot` + `std.sync.wait_any`)
+// - `transport_sse.blood`: `SseSession` (`http.HttpStream` + `http.SseParser`)
+// - `transport_lp.blood`: `LpSession` (`GET`/`POST`/`DELETE` Long Polling)
+// - `client.blood`: `SignalRClient`
+
+/// Returns the BSignalR client crate version matching upstream `dXn.SignalR v1.2.0`.
+pub fn bsignalr_client_version() -> str {
+    "1.2.0"
+}
+
 /// Returns whether a protocol/transport pairing is valid for the native client.
 pub fn is_transport_compatible(
     protocol: bsignalr_protocol.HubProtocolKind,

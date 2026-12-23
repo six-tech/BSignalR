@@ -1,0 +1,444 @@
+namespace bsignalr_client
+
+// SignalR `/negotiate` URL construction, redirect handling (`<= 100`), v0/v1 token selection,
+// transport negotiation (auto-skipping SSE for MessagePack), and `skip_negotiation` rules.
+
+/// Maximum negotiate redirect hops permitted (matching upstream `MAX_REDIRECTS`).
+pub const MAX_NEGOTIATE_REDIRECTS: u64 = 100u64
+
+priv const NEGOTIATE_EXCERPT_BYTES: u64 = 256u64
+
+/// Selected transports in server offer order, plus offered transports skipped with reasons.
+@derive(Eq, Show)
+pub struct TransportSelection {
+    pub candidates: Vec<bsignalr_protocol.TransportKind>
+    pub skipped: Vec<TransportAttempt>
+}
+
+/// Deep-copies a `TransportSelection`.
+pub fn TransportSelection.duplicate(sel: TransportSelection) -> TransportSelection {
+    let cands: Vec<bsignalr_protocol.TransportKind> = Vec.with_capacity(sel.candidates.len())
+    for i in 0u64..sel.candidates.len() {
+        cands.push(sel.candidates[i])
+    }
+    let sk: Vec<TransportAttempt> = Vec.with_capacity(sel.skipped.len())
+    for i in 0u64..sel.skipped.len() {
+        sk.push(sel.skipped[i].duplicate())
+    }
+    TransportSelection { candidates: cands, skipped: sk }
+}
+
+/// Result of negotiating (or bypassing negotiation for direct WebSockets).
+pub struct ConnectionData {
+    pub socket_url: str
+    pub http_url: str
+    pub connection_id: str
+    pub connection_token: str
+    pub use_stateful_reconnect: bool
+    pub stateful_config: Option<StatefulReconnectConfig>
+    pub auth_override: Option<AuthConfig>
+    pub selection: TransportSelection
+}
+
+/// Deep-copies `ConnectionData`.
+pub fn ConnectionData.duplicate(data: ConnectionData) -> ConnectionData {
+    let auth_copy: Option<AuthConfig> = match data.auth_override {
+        .Some(a) => .Some(a.duplicate())
+        .None => .None
+    }
+    ConnectionData {
+        socket_url: data.socket_url.clone()
+        http_url: data.http_url.clone()
+        connection_id: data.connection_id.clone()
+        connection_token: data.connection_token.clone()
+        use_stateful_reconnect: data.use_stateful_reconnect
+        stateful_config: data.stateful_config
+        auth_override: auth_copy
+        selection: data.selection.duplicate()
+    }
+}
+
+priv fn split_query(url: str) -> (str, Option<str>) {
+    match try { url.find("?")? } catch { std.NotFound { .. } => url.len() } {
+        idx if idx < url.len() => (url[0u64..idx].clone(), .Some(url[(idx + 1u64)..url.len()].clone()))
+        _ => (url.clone(), .None)
+    }
+}
+
+priv fn with_trailing_slash(path: str) -> str {
+    if path.ends_with("/") { path.clone() } else { "$path/" }
+}
+
+/// Builds the `/negotiate` URL preserving any existing query string (Azure SignalR redirects).
+pub fn negotiate_url(base: str, stateful: bool) -> str {
+    let (path, query) = split_query(base)
+    let out = std.bytes.Bytes.new()
+    out.push_str(with_trailing_slash(path))
+    out.push_str("negotiate")
+    let has_query = false
+    match query {
+        .Some(q) if !q.is_empty() => {
+            out.push_byte(63u8)
+            out.push_str(q)
+            has_query = true
+        }
+        _ => ()
+    }
+    let current = try { out.to_str()? } catch { std.Malformed { .. } => base.clone() }
+    if !current.contains("negotiateVersion=") {
+        out.push_byte(if has_query { 38u8 } else { 63u8 })
+        out.push_str("negotiateVersion=1")
+        has_query = true
+    }
+    if stateful {
+        out.push_byte(if has_query { 38u8 } else { 63u8 })
+        out.push_str("useStatefulReconnect=true")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => base.clone() }
+}
+
+priv fn is_unreserved(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+}
+
+priv fn hex_digit_upper(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+/// Percent-encodes a query parameter value keeping only RFC 3986 unreserved bytes.
+pub fn encode_query_value(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if is_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_digit_upper((b >> 4u8) & 15u8))
+            out.push_byte(hex_digit_upper(b & 15u8))
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { at } => "<invalid-query:$at>" }
+}
+
+/// Builds a WebSocket URL (`http->ws`, `https->wss`, case-insensitive) with percent-encoded params.
+pub fn build_socket_url(base: str, params: [(str, str)]) -> str {
+    let out = std.bytes.Bytes.new()
+    match try { base.find("://")? } catch { std.NotFound { .. } => base.len() } {
+        idx if idx < base.len() => {
+            let scheme = bsignalr_protocol.fold_lower(base[0u64..idx].clone())
+            let rest = base[(idx + 3u64)..base.len()]
+            if scheme == "https" {
+                out.push_str("wss://")
+                out.push_str(rest)
+            } else if scheme == "http" {
+                out.push_str("ws://")
+                out.push_str(rest)
+            } else {
+                out.push_str(base)
+            }
+        }
+        _ => out.push_str(base)
+    }
+    let has_q = base.contains("?")
+    for i in 0u64..params.len() {
+        let (name, value) = params[i]
+        out.push_byte(if has_q { 38u8 } else { 63u8 })
+        has_q = true
+        out.push_str(name)
+        out.push_byte(61u8)
+        out.push_str(encode_query_value(value))
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => base.clone() }
+}
+
+/// Converts a `ws(s)://` URL to `http(s)://` and strips any `access_token` query parameter.
+pub fn http_transport_url(url: str) -> str {
+    let normalized = match try { url.find("://")? } catch { std.NotFound { .. } => url.len() } {
+        idx if idx < url.len() => {
+            let scheme = bsignalr_protocol.fold_lower(url[0u64..idx].clone())
+            let rest = url[(idx + 3u64)..url.len()]
+            if scheme == "wss" {
+                "https://$rest"
+            } else if scheme == "ws" {
+                "http://$rest"
+            } else {
+                url.clone()
+            }
+        }
+        _ => url.clone()
+    }
+    let (path, query) = split_query(normalized)
+    match query {
+        .None => path
+        .Some(q) => {
+            let parts = q.split("&")
+            let kept: Vec<str> = []
+            for i in 0u64..parts.len() {
+                let pair = parts[i]
+                if !pair.is_empty() && !pair.starts_with("access_token=") {
+                    kept.push(pair.clone())
+                }
+            }
+            if kept.is_empty() {
+                path
+            } else {
+                let joined = std.text.join(kept, "&")
+                "$path?$joined"
+            }
+        }
+    }
+}
+
+/// Builds the HTTP base URL (`http(s)://...`) with encoded query parameters.
+pub fn build_http_url(base: str, params: [(str, str)]) -> str {
+    let http_base = http_transport_url(base)
+    let out = std.bytes.Bytes.new()
+    out.push_str(http_base)
+    let has_q = http_base.contains("?")
+    for i in 0u64..params.len() {
+        let (name, value) = params[i]
+        out.push_byte(if has_q { 38u8 } else { 63u8 })
+        has_q = true
+        out.push_str(name)
+        out.push_byte(61u8)
+        out.push_str(encode_query_value(value))
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => http_base }
+}
+
+priv fn contains_transport(list: [bsignalr_protocol.TransportKind], kind: bsignalr_protocol.TransportKind) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == kind { return true }
+    }
+    false
+}
+
+priv fn contains_skipped(list: [TransportAttempt], kind: bsignalr_protocol.TransportKind) -> bool {
+    for i in 0u64..list.len() {
+        if list[i].transport == kind { return true }
+    }
+    false
+}
+
+priv fn spec_supports_format(spec: bsignalr_protocol.TransportSpec, format: str) -> bool {
+    for i in 0u64..spec.transfer_formats.len() {
+        if bsignalr_protocol.eq_ignore_case(spec.transfer_formats[i], format) {
+            return true
+        }
+    }
+    false
+}
+
+/// Selects candidate transports in server offer order.
+/// Automatically skips Server-Sent Events whenever the hub protocol requires non-Text format
+/// (for example `HubProtocolKind.MessagePack`).
+pub fn select_transports(
+    offered: [bsignalr_protocol.TransportSpec],
+    configured: bsignalr_protocol.Transports,
+    protocol: bsignalr_protocol.HubProtocolKind,
+) -> TransportSelection {
+    let format = bsignalr_protocol.protocol_transfer_format_name(protocol)
+    let candidates: Vec<bsignalr_protocol.TransportKind> = []
+    let skipped: Vec<TransportAttempt> = []
+    for i in 0u64..offered.len() {
+        let spec = offered[i]
+        let .Some(kind) = bsignalr_protocol.transport_from_name(spec.transport) else {
+            continue
+        }
+        if contains_transport(candidates.view_of(), kind) || contains_skipped(skipped.view_of(), kind) {
+            continue
+        }
+        let reason: Option<str> = if !configured.contains(kind) {
+            .Some("the transport is disabled by the client")
+        } else if (kind is .ServerSentEvents && !bsignalr_protocol.eq_ignore_case(format, "Text"))
+            || !spec_supports_format(spec, format) {
+            .Some("the transport does not support the $format transfer format")
+        } else {
+            .None
+        }
+        match reason {
+            .Some(why) => {
+                skipped.push(TransportAttempt.new(kind, Error.transport_failure(.Some(kind), why)))
+            }
+            .None => candidates.push(kind)
+        }
+    }
+    TransportSelection { candidates, skipped }
+}
+
+/// Builds a credential-redacted error for a non-2xx `/negotiate` response.
+pub fn negotiate_failure_error(status: u16, reason: str, body: [u8]) -> Error {
+    let limit = if body.len() > NEGOTIATE_EXCERPT_BYTES { NEGOTIATE_EXCERPT_BYTES } else { body.len() }
+    let excerpt_raw = try { std.text.from_utf8_slice(body[0u64..limit])? } catch {
+        std.Malformed { .. } => "<non-utf8>"
+    }
+    let excerpt = redact(excerpt_raw.trim())
+    let status_text = if reason.is_empty() { "$status" } else { "$status $reason" }
+    let message = if excerpt.is_empty() {
+        "the server returned $status_text"
+    } else {
+        "the server returned $status_text: $excerpt"
+    }
+    match status {
+        401u16 | 403u16 => Error.authentication(.Some(status), message)
+        _ => Error.negotiate(.Some(status), message)
+    }
+}
+
+/// Constructs direct WebSocket `ConnectionData` when `skip_negotiation` is enabled.
+pub fn direct_connection(config: ConnectionConfiguration) -> ConnectionData fails { Error } {
+    config.validate()?
+    let selection = TransportSelection {
+        candidates: [.WebSockets]
+        skipped: []
+    }
+    ConnectionData {
+        socket_url: build_socket_url(config.web_url(), [])
+        http_url: http_transport_url(config.web_url())
+        connection_id: ""
+        connection_token: ""
+        use_stateful_reconnect: false
+        stateful_config: .None
+        auth_override: .None
+        selection
+    }
+}
+
+priv fn connection_data_from_response(
+    config: ConnectionConfiguration,
+    base: str,
+    move redirect_auth: Option<AuthConfig>,
+    response: bsignalr_protocol.NegotiateResponse,
+) -> ConnectionData fails { Error } {
+    let conn_id = response.connection_id()
+    let transport_id = response.transport_id()
+    let selection = select_transports(
+        response.available_transports(),
+        config.transports,
+        config.protocol,
+    )
+    if selection.candidates.is_empty() {
+        fail Error.transport_unavailable(
+            selection.skipped.view_of(),
+            "no compatible transport is available after negotiation",
+        )
+    }
+    let params: Vec<(str, str)> = if transport_id.is_empty() {
+        []
+    } else {
+        [("id", transport_id.clone())]
+    }
+    let stateful_enabled = response.use_stateful_reconnect() && config.stateful_reconnect is .Some(_)
+    let stateful_cfg: Option<StatefulReconnectConfig> = if stateful_enabled {
+        config.stateful_reconnect
+    } else {
+        .None
+    }
+    ConnectionData {
+        socket_url: build_socket_url(base, params.view_of())
+        http_url: build_http_url(base, params.view_of())
+        connection_id: conn_id
+        connection_token: transport_id
+        use_stateful_reconnect: stateful_enabled
+        stateful_config: stateful_cfg
+        auth_override: move redirect_auth
+        selection
+    }
+}
+
+/// Performs `/negotiate` over the `HttpTransport` ACL seam (handles v0/v1, Azure redirects up to
+/// `max_redirects <= 100`, `useStatefulReconnect`, and one 401 retry for dynamic token providers).
+pub fn negotiate(config: ConnectionConfiguration) -> ConnectionData
+    needs { HttpTransport, AccessTokenProvider }
+    fails { Error } {
+    config.validate()?
+    if config.skip_negotiation {
+        return direct_connection(config)?
+    }
+    let max_hops = if config.max_redirects > MAX_NEGOTIATE_REDIRECTS {
+        MAX_NEGOTIATE_REDIRECTS
+    } else {
+        config.max_redirects
+    }
+    let stateful = config.stateful_reconnect is .Some(_)
+    let base = config.web_url()
+    let redirect_auth: Option<AuthConfig> = .None
+    let redirects: u64 = 0u64
+    let retried_401 = false
+    loop {
+        let auth_hdr: Option<str> = match redirect_auth {
+            .Some(ra) => ra.resolve_header()?
+            .None => config.auth.resolve_header()?
+        }
+        let defaults: Vec<(str, str)> = [("User-Agent", user_agent())]
+        let req_headers = compose_headers(defaults.view_of(), config.headers.view_of(), auth_hdr)
+        let url = negotiate_url(base, stateful)
+        let req = HttpExchangeRequest {
+            method: "POST"
+            url: url.clone()
+            headers: req_headers
+            body: []
+            timeout_ms: config.liveness.connect_timeout_ms
+            allow_insecure: config.security.allow_insecure
+            allow_private_ips: config.security.allow_private_ips
+        }
+        let resp = HttpTransport.exchange(req)?
+        if resp.status == 401u16 && redirect_auth is .None && config.auth.is_dynamic() && !retried_401 {
+            retried_401 = true
+            continue
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail negotiate_failure_error(resp.status, resp.reason, resp.body.view_of())
+        }
+        let body_text = try { std.text.from_utf8_slice(resp.body.view_of())? } catch {
+            std.Malformed { .. } => fail Error.negotiate(.Some(resp.status), "negotiate response was not valid UTF-8")
+        }
+        let payload = try { bsignalr_protocol.parse_negotiate_response(body_text)? } catch {
+            err => fail from_protocol_error(err)
+        }
+        match payload {
+            bsignalr_protocol.NegotiatePayload.V0 { response } => {
+                return connection_data_from_response(
+                    config,
+                    base,
+                    move redirect_auth,
+                    bsignalr_protocol.NegotiateResponse.V0 { response },
+                )?
+            }
+            bsignalr_protocol.NegotiatePayload.V1 { response } => {
+                return connection_data_from_response(
+                    config,
+                    base,
+                    move redirect_auth,
+                    bsignalr_protocol.NegotiateResponse.V1 { response },
+                )?
+            }
+            bsignalr_protocol.NegotiatePayload.Redirect { redirect } => {
+                redirects += 1u64
+                if redirects > max_hops {
+                    fail Error.negotiate(
+                        .None,
+                        "negotiation with ${config.display_endpoint()} failed: too many negotiate redirects",
+                    )
+                }
+                base = redirect.url
+                match redirect.access_token {
+                    .Some(tok) => {
+                        redirect_auth = .Some(.Bearer { token: tok })
+                    }
+                    .None => ()
+                }
+            }
+            bsignalr_protocol.NegotiatePayload.Error { error } => {
+                fail Error.negotiate(
+                    .None,
+                    "the server rejected negotiation: ${error.error}",
+                )
+            }
+        }
+    }
+}

@@ -1,0 +1,168 @@
+namespace bsignalr_client
+
+// Native Server-Sent Events (SSE) transport backed by `http.HttpStream` + `http.SseParser`
+// for the `GET` event stream and `http.ClientFetch` for outbound `POST` sends.
+// SSE is `Text`-only: `HubProtocolKind.MessagePack` is rejected immediately.
+
+/// Live Server-Sent Events session over `http.HttpStream` + `http.SseParser`.
+pub linear struct SseSession {
+    priv stream: http.HttpStream
+    priv parser: http.SseParser
+    priv http_url: str
+    priv headers: Vec<(str, str)>
+    priv timeout_ms: u64
+    priv allow_insecure: bool
+    priv allow_private_ips: bool
+    priv max_message_size: Option<u64>
+    priv closed: bool
+}
+
+/// Validates that SSE is allowed for `protocol` (rejecting binary protocols like MessagePack).
+pub fn validate_sse_protocol(protocol: bsignalr_protocol.HubProtocolKind) fails { Error } {
+    if protocol is .MessagePack {
+        fail Error.configuration(
+            "transports",
+            "Server-Sent Events transport supports Text (JSON) only; skip SSE for MessagePack",
+        )
+    }
+}
+
+/// Opens an SSE `GET` stream using `http.HttpStream.open` and verifies HTTP `200 OK`.
+pub fn SseSession.open(req: TransportOpenRequest) -> SseSession
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.HostLookup }
+    fails { Error } {
+    validate_sse_protocol(req.protocol)?
+    let client_req = http.ClientRequest.get(req.http_url)
+    for i in 0u64..req.headers.len() {
+        let (k, v) = req.headers[i]
+        client_req = try { client_req.with_added_header(k, v)? } catch {
+            err => fail Error.configuration("with_header", "invalid header '$k': $err")
+        }
+    }
+    client_req = try { client_req.with_header("Accept", "text/event-stream")? } catch {
+        err => fail Error.configuration("with_header", "invalid Accept header: $err")
+    }
+    let timeout_ms = if req.connect_timeout_ms == 0u64 { 30_000u64 } else { req.connect_timeout_ms }
+    client_req = client_req.with_timeout(http.ClientTimeout {
+        connect_ms: timeout_ms
+        headers_ms: timeout_ms
+        total_ms: 0u64
+        idle_ms: timeout_ms
+    })
+    let stream_cfg = http.StreamConfig {
+        allow_http: req.allow_insecure
+        allow_private_ips: req.allow_private_ips
+        max_body_bytes: .None
+    }
+    let stream = provide { http.TlsNone } {
+        try {
+            http.HttpStream.open(client_req, stream_cfg)?
+        } catch {
+            err => fail map_http_error(err, .Connect)
+        }
+    }
+    let status = stream.status()
+    if status != 200u16 {
+        provide { http.TlsNone } { http.HttpStream.close(move stream) }
+        if status == 401u16 || status == 403u16 {
+            fail Error.authentication(.Some(status), "SSE stream returned HTTP $status")
+        }
+        fail Error.transport_failure(.Some(.ServerSentEvents), "SSE stream returned HTTP $status")
+    }
+    SseSession {
+        stream
+        parser: http.SseParser.new()
+        http_url: req.http_url.clone()
+        headers: copy_headers(req.headers.view_of())
+        timeout_ms
+        allow_insecure: req.allow_insecure
+        allow_private_ips: req.allow_private_ips
+        max_message_size: req.max_message_size
+        closed: false
+    }
+}
+
+/// Sends one outbound text frame via HTTP `POST`.
+pub fn SseSession.send(mut s: SseSession, frame: TransportFrame)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    if s.closed {
+        fail Error.closed_locally()
+    }
+    let body_bytes: Vec<u8> = match frame {
+        .Text { text } => std.bytes.of_str(text)
+        .Binary { .. } => fail Error.configuration("protocol", "SSE cannot send binary frames")
+        .Closed { .. } => {
+            s.closed = true
+            return
+        }
+    }
+    let send_headers = copy_headers(s.headers.view_of())
+    send_headers.push(("Content-Type", "text/plain; charset=utf-8"))
+    let resp = execute_http_exchange(HttpExchangeRequest {
+        method: "POST"
+        url: s.http_url.clone()
+        headers: send_headers
+        body: body_bytes
+        timeout_ms: s.timeout_ms
+        allow_insecure: s.allow_insecure
+        allow_private_ips: s.allow_private_ips
+    })?
+    if resp.status == 401u16 || resp.status == 403u16 {
+        fail Error.authentication(.Some(resp.status), "SSE POST returned HTTP ${resp.status}")
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail Error.transport_failure(.Some(.ServerSentEvents), "SSE POST returned HTTP ${resp.status}")
+    }
+}
+
+/// Pulls the next Server-Sent Event through `http.HttpStream.next_sse` and `http.SseParser`.
+pub fn SseSession.recv(mut s: SseSession, _timeout_ms: u64) -> Option<TransportFrame>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { Error } {
+    if s.closed {
+        return .Some(.Closed { clean: true, code: 1000u16, reason: "" })
+    }
+    let ev_opt: Option<http.SseEvent> = provide { http.TlsNone } {
+        try {
+            s.stream.next_sse(mut s.parser)?
+        } catch {
+            err => {
+                s.closed = true
+                fail map_http_error(err, .ServerTimeout)
+            }
+        }
+    }
+    match ev_opt {
+        .None => {
+            s.closed = true
+            .Some(.Closed { clean: false, code: 1006u16, reason: "SSE stream ended" })
+        }
+        .Some(ev) => {
+            if s.max_message_size is .Some(limit) {
+                if ev.data.len() > limit {
+                    s.closed = true
+                    fail Error.protocol("SSE event exceeds maximum message size of $limit bytes")
+                }
+            }
+            .Some(.Text { text: ev.data })
+        }
+    }
+}
+
+/// Closes the underlying `http.HttpStream`.
+pub fn SseSession.close(move s: SseSession)
+    needs { std.sys.Net, std.sys.Poll } {
+    let SseSession {
+        stream,
+        parser: _,
+        http_url: _,
+        headers: _,
+        timeout_ms: _,
+        allow_insecure: _,
+        allow_private_ips: _,
+        max_message_size: _,
+        closed: _,
+    } = move s
+    provide { http.TlsNone } { http.HttpStream.close(move stream) }
+}

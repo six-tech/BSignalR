@@ -1,0 +1,80 @@
+namespace bsignalr_client
+
+// Ports upstream `tests/public_error_types.rs` verifying typed `Error` constructors,
+// `ErrorKind`, `CloseReason`, `TimeoutOperation`, `from_protocol_error`, and secret redaction.
+
+test "public error kinds and structured fields match contract" {
+    let cfg_err = Error.configuration("with_port", "bad port")
+    assert cfg_err.kind is .Configuration
+    assert cfg_err.setting == .Some("with_port")
+
+    let neg_err = Error.negotiate(.Some(500u16), "internal")
+    assert neg_err.kind is .Negotiate
+    assert neg_err.status == .Some(500u16)
+
+    let auth_err = Error.authentication(.Some(401u16), "denied")
+    assert auth_err.kind is .Authentication
+    assert auth_err.status == .Some(401u16)
+
+    let to_err = Error.timeout(.Handshake, 15_000u64)
+    assert to_err.kind is .Timeout
+    assert to_err.timeout_operation == .Some(.Handshake)
+    assert to_err.timeout_ms == .Some(15_000u64)
+    assert to_err.message.contains("handshake timed out")
+
+    let srv_close = Error.closed_by_server(.Some("going away"), true)
+    assert srv_close.kind is .ConnectionClosed
+    assert srv_close.close_reason == .Some(.Server)
+    assert srv_close.server_message == .Some("going away")
+    assert srv_close.server_allows_reconnect
+
+    let local_close = Error.closed_locally()
+    assert local_close.kind is .ConnectionClosed
+    assert local_close.close_reason == .Some(.Local)
+    assert !local_close.server_allows_reconnect
+
+    let exh = Error.reconnect_exhausted(.Some(Error.transport_failure(.Some(.WebSockets), "refused")))
+    assert exh.kind is .ConnectionClosed
+    assert exh.close_reason == .Some(.ReconnectExhausted)
+    assert exh.source_message is .Some(_)
+
+    let attempt = TransportAttempt.new(.ServerSentEvents, Error.transport_failure(.Some(.ServerSentEvents), "skip"))
+    let unavail = Error.transport_unavailable([attempt], "none left")
+    assert unavail.kind is .TransportUnavailable
+    assert unavail.attempts.len() == 1u64
+    assert unavail.attempts[0].transport is .ServerSentEvents
+
+    assert Error.paused().kind is .Paused
+    assert Error.canceled("stopped").kind is .Canceled
+    assert Error.invalid_state("wrong state").kind is .InvalidState
+    assert Error.hub("boom").server_message == .Some("boom")
+    assert Error.tls("cert").kind is .Tls
+    assert Error.proxy("proxy").kind is .Proxy
+}
+
+test "error redaction removes bearer, basic, access_token, authorization, and url creds" {
+    let raw = "GET https://alice:s3cret@hub.example.com/chat?access_token=abc.def.ghi&v=1 Authorization: Bearer topsecret123\r\n"
+    let cleaned = redact(raw)
+    assert !cleaned.contains("s3cret")
+    assert !cleaned.contains("alice:")
+    assert !cleaned.contains("abc.def.ghi")
+    assert !cleaned.contains("topsecret123")
+    assert cleaned.contains("[redacted]@")
+    assert cleaned.contains("access_token=[redacted]")
+    assert cleaned.contains("Authorization: [redacted]")
+
+    let basic_err = Error.negotiate(.Some(401u16), "header Basic dXNlcjpwYXNz rejected")
+    assert !basic_err.message.contains("dXNlcjpwYXNz")
+    assert basic_err.message.contains("Basic [redacted]")
+}
+
+test "from_protocol_error maps all protocol error variants" {
+    assert from_protocol_error(bsignalr_protocol.protocol_err("p")).kind is .Protocol
+    assert from_protocol_error(bsignalr_protocol.serialization_err("s")).kind is .Serialization
+    assert from_protocol_error(bsignalr_protocol.handshake_err("h")).kind is .Handshake
+    assert from_protocol_error(bsignalr_protocol.negotiate_err("n")).kind is .Negotiate
+    assert from_protocol_error(bsignalr_protocol.configuration_err("k", "m")).kind is .Configuration
+    assert from_protocol_error(bsignalr_protocol.hub_err("u")).kind is .Hub
+    assert from_protocol_error(bsignalr_protocol.canceled_err("c")).kind is .Canceled
+    assert from_protocol_error(bsignalr_protocol.stale_transport_err("t")).kind is .Transport
+}

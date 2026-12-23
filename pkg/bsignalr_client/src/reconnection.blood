@@ -1,0 +1,183 @@
+namespace bsignalr_client
+
+// Reconnection coordination helpers: policy delay resolution, stateful resume eligibility,
+// and stateful replay buffer integration (built on `bsignalr_protocol.StatefulMessageBuffer`).
+
+/// How the first attempt of a reconnect run is scheduled.
+@derive(Eq, Show, Copy)
+pub enum FirstAttempt {
+    AfterPolicyDelay
+    WithoutDelay
+    Always
+}
+
+/// Computes the delay in milliseconds before the retry described by `context`, or `None` when
+/// the reconnection policy stops retrying.
+pub fn first_attempt_delay_ms(
+    first: FirstAttempt,
+    policy: ReconnectionPolicy,
+    context: RetryContext,
+    initial_delay_ms: Option<u64>,
+) -> Option<u64> {
+    let is_first = context.previous_retry_count == 0u64
+    if is_first && first is .Always {
+        return .Some(0u64)
+    }
+    if is_first {
+        match initial_delay_ms {
+            .Some(ms) => return .Some(ms)
+            .None => ()
+        }
+    }
+    let delay = policy.next_retry_delay_ms(context)
+    match delay {
+        .Some(ms) => {
+            if is_first && first is .WithoutDelay {
+                .Some(0u64)
+            } else {
+                .Some(ms)
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Whether a transport failure permanently ends a stateful logical connection (requiring a fresh
+/// `/negotiate` rather than replaying unacknowledged frames). Protocol violations never resume.
+pub fn ends_stateful_connection(reason: Error) -> bool {
+    reason.kind is .Protocol
+}
+
+/// Whether a stateful connection whose transport dropped may attempt one transparent resume
+/// without consulting the reconnection policy (matching ASP.NET Core / dXn.SignalR).
+pub fn resumes_transparently(reason: Error) -> bool {
+    if ends_stateful_connection(reason) { return false }
+    if reason.kind is .ConnectionClosed { return false }
+    match reason.timeout_operation {
+        .Some(.ServerTimeout) => false
+        _ => true
+    }
+}
+
+/// Whether a server close permits reconnection (`allow_reconnect == true` or non-server error).
+pub fn allows_reconnect_after(reason: Error) -> bool {
+    match reason.kind {
+        .ConnectionClosed => {
+            match reason.close_reason {
+                .Some(.Server) => reason.server_allows_reconnect
+                _ => false
+            }
+        }
+        .Paused => false
+        _ => true
+    }
+}
+
+/// Drives stateful reconnect accounting and retry counting around a `Lifecycle` and policy.
+pub struct ReconnectController {
+    pub lifecycle: Lifecycle
+    pub policy: ReconnectionPolicy
+    pub attempt_count: u64
+    pub elapsed_ms: u64
+    pub last_error: Option<Error>
+}
+
+/// Creates a `ReconnectController` initialized with `policy`.
+pub fn ReconnectController.new(policy: ReconnectionPolicy) -> ReconnectController {
+    ReconnectController {
+        lifecycle: Lifecycle.new()
+        policy: policy.duplicate()
+        attempt_count: 0u64
+        elapsed_ms: 0u64
+        last_error: .None
+    }
+}
+
+/// Resets retry counters after a connection succeeds.
+pub fn ReconnectController.on_connected(mut ctrl: ReconnectController) {
+    ctrl.attempt_count = 0u64
+    ctrl.elapsed_ms = 0u64
+    ctrl.last_error = .None
+}
+
+/// Requests the delay before the next automatic reconnect attempt, or fails `ReconnectExhausted`.
+pub fn ReconnectController.next_delay(
+    mut ctrl: ReconnectController,
+    first: FirstAttempt,
+    reason: Error,
+) -> Option<u64> {
+    if !allows_reconnect_after(reason) {
+        return .None
+    }
+    let ctx = RetryContext.new(ctrl.attempt_count, ctrl.elapsed_ms, reason.duplicate())
+    let delay = first_attempt_delay_ms(first, ctrl.policy, ctx, .None)
+    match delay {
+        .Some(ms) => {
+            ctrl.attempt_count += 1u64
+            ctrl.elapsed_ms += ms
+            ctrl.last_error = .Some(reason.duplicate())
+            .Some(ms)
+        }
+        .None => {
+            ctrl.last_error = .Some(reason.duplicate())
+            .None
+        }
+    }
+}
+
+/// Returns the terminal `ReconnectExhausted` error carrying the last failed attempt.
+pub fn ReconnectController.exhausted_error(ctrl: ReconnectController) -> Error {
+    let last: Option<Error> = match ctrl.last_error {
+        .Some(e) => .Some(e.duplicate())
+        .None => .None
+    }
+    Error.reconnect_exhausted(last)
+}
+
+/// Encodes the stateful reconnect `Sequence` frame for the current hub protocol.
+pub fn encode_sequence_frame(
+    protocol: bsignalr_protocol.HubProtocolKind,
+    sequence_id: u64,
+) -> bsignalr_protocol.SerializedFrame fails { Error } {
+    try {
+        match protocol {
+            .Json => {
+                let out = bsignalr_protocol.outbound_sequence_json(sequence_id)?
+                out.frame
+            }
+            .MessagePack => {
+                let raw = bsignalr_msgpack.encode_msgpack_control(
+                    .Sequence,
+                    sequence_id,
+                )?
+                bsignalr_protocol.SerializedFrame.binary(raw)
+            }
+        }
+    } catch {
+        err => fail from_protocol_error(err)
+    }
+}
+
+/// Encodes the stateful reconnect `Ack` frame for the current hub protocol.
+pub fn encode_ack_frame(
+    protocol: bsignalr_protocol.HubProtocolKind,
+    sequence_id: u64,
+) -> bsignalr_protocol.SerializedFrame fails { Error } {
+    try {
+        match protocol {
+            .Json => {
+                let out = bsignalr_protocol.outbound_ack_json(sequence_id)?
+                out.frame
+            }
+            .MessagePack => {
+                let raw = bsignalr_msgpack.encode_msgpack_control(
+                    .Ack,
+                    sequence_id,
+                )?
+                bsignalr_protocol.SerializedFrame.binary(raw)
+            }
+        }
+    } catch {
+        err => fail from_protocol_error(err)
+    }
+}

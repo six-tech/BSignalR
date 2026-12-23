@@ -1,0 +1,314 @@
+namespace bsignalr_client
+
+// In-process loopback transport tests bound on IPv4 `127.0.0.1:0` with
+// `ListenOptions { reuse_port: false }` (Windows Blood 0.0.19 requirement).
+// Verifies real live:
+// - `WsSession` (`http.WsClient` + `std.sync.IoSlot` + `std.sync.wait_any`)
+// - `SseSession` (`http.HttpStream` + `http.SseParser`, plus MessagePack rejection)
+// - `LpSession` (`GET` initial `200`, `POST` send, `GET` `204` end, `DELETE` on stop).
+
+priv fn lp_read_http_req(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    for _i in 0u64..16u64 {
+        let n = std.sys.Net.recv(fd, mut buf)?
+        if n == 0u64 { break }
+        let view = buf.view_of()
+        if view.len() >= 4u64 {
+            let txt = std.text.from_utf8_slice(view)?
+            if txt.contains("\r\n\r\n") {
+                return txt
+            }
+        }
+    }
+    std.text.from_utf8_slice(buf.view_of())?
+}
+
+priv fn ws_extract_key(req_text: str) -> str {
+    let lines = req_text.split("\r\n")
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let lower = bsignalr_protocol.fold_lower(line)
+        if lower.starts_with("sec-websocket-key:") {
+            return line[18u64..line.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+test "loopback WsSession completes RFC 6455 upgrade and round-trips SignalR text frame via IoSlot/wait_any" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4i32, reuse_port: false },
+        ) catch { e => { assert "$e" == ""; return } }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) catch { e => { assert "$e" == ""; return } }
+
+        let (srv_err, cli_err): (str, str) = scope {
+            let srv = fork {
+                try {
+                    let conn = std.sys.Net.accept(listener)?
+                    let out_err = try {
+                        let req = lp_read_http_req(conn)?
+                        let key = ws_extract_key(req)
+                        let accept = http.websocket_accept_key(key)
+                        let upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+                        std.sys.Net.send(conn, std.bytes.of_str(upgrade).view_of())?
+
+                        let rx = std.bytes.Bytes.new()
+                        let _ = std.sys.Net.recv(conn, mut rx)?
+                        let frame_res = http.ws_decode_frame(rx.view_of(), 65_536u64)
+                        if !(frame_res is http.WsDecoded.Frame { .. }) {
+                            "bad client frame"
+                        } else {
+                            let out = std.bytes.Bytes.new()
+                            http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_TEXT, "{}\x1e", .None)
+                            std.sys.Net.send(conn, out.view_of())?
+                            ""
+                        }
+                    } catch {
+                        std.sys.IoError { .. } => "srv inner: io error"
+                        std.Malformed { .. } => "srv inner: malformed"
+                    }
+                    std.sys.Net.close_quiet(move conn)
+                    out_err
+                } catch {
+                    std.sys.IoError { .. } => "srv accept: io error"
+                }
+            }
+            let req = TransportOpenRequest {
+                kind: .WebSockets
+                url: "ws://127.0.0.1:$port/chat"
+                http_url: "http://127.0.0.1:$port/chat"
+                protocol: .Json
+                headers: []
+                connect_timeout_ms: 2_000u64
+                long_polling_timeout_ms: 2_000u64
+                max_message_size: .None
+                allow_insecure: true
+                allow_private_ips: true
+            }
+            let cli = try {
+                let session = WsSession.open(req, bsignalr_protocol.LivenessConfig.default())?
+                let send_res: Result<(), Error> = try {
+                    session.send(.Text { text: "{\"protocol\":\"json\",\"version\":1}\x1e" })?
+                    .Ok(())
+                } catch {
+                    err => .Err(err)
+                }
+                let reply_res: Result<Option<TransportFrame>, Error> = try {
+                    .Ok(session.recv(2_000u64)?)
+                } catch {
+                    err => .Err(err)
+                }
+                WsSession.close(move session)
+                match (send_res, reply_res) {
+                    (.Ok(()), .Ok(reply)) => {
+                        if reply == .Some(.Text { text: "{}\x1e" }) { "" } else { "unexpected reply" }
+                    }
+                    (.Err(e), _) => "send err: ${e.message}"
+                    (_, .Err(e)) => "recv err: ${e.message}"
+                }
+            } catch {
+                err => "open err: ${err.message}"
+            }
+            (srv.join_ok(), cli)
+        }
+        assert srv_err == ""
+        assert cli_err == ""
+    }
+}
+
+test "loopback SseSession parses SSE events via HttpStream/SseParser, sends POST, and rejects MessagePack" {
+    let mp_err: Option<Error> = try {
+        validate_sse_protocol(.MessagePack)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert mp_err is .Some(Error { kind: .Configuration, .. })
+
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4i32, reuse_port: false },
+        ) catch { e => { assert "$e" == ""; return } }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) catch { e => { assert "$e" == ""; return } }
+
+        let (saw_post, cli_ok): (bool, bool) = scope {
+            let srv = fork {
+                try {
+                    // Request 1: SSE GET stream.
+                    let c1 = std.sys.Net.accept(listener)?
+                    let _r1 = try {
+                        let req1 = lp_read_http_req(c1)?
+                        let sse_resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n: keepalive\r\n\r\ndata: {}\x1e\r\n\r\n"
+                        std.sys.Net.send(c1, std.bytes.of_str(sse_resp).view_of())?
+                        req1
+                    } catch {
+                        err => { std.sys.Net.close_quiet(move c1); fail err }
+                    }
+                    std.sys.Net.close_quiet(move c1)
+
+                    // Request 2: POST send.
+                    let c2 = std.sys.Net.accept(listener)?
+                    let is_post = try {
+                        let req2 = lp_read_http_req(c2)?
+                        std.sys.Net.send(c2, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").view_of())?
+                        req2.starts_with("POST ")
+                    } catch {
+                        err => { std.sys.Net.close_quiet(move c2); fail err }
+                    }
+                    std.sys.Net.close_quiet(move c2)
+                    is_post
+                } catch {
+                    std.sys.IoError { .. } => false
+                    std.Malformed { .. } => false
+                }
+            }
+            let req = TransportOpenRequest {
+                kind: .ServerSentEvents
+                url: "ws://127.0.0.1:$port/chat?id=sse1"
+                http_url: "http://127.0.0.1:$port/chat?id=sse1"
+                protocol: .Json
+                headers: []
+                connect_timeout_ms: 5_000u64
+                long_polling_timeout_ms: 5_000u64
+                max_message_size: .None
+                allow_insecure: true
+                allow_private_ips: true
+            }
+            let ok = try {
+                let session = SseSession.open(req)?
+                let ev_res: Result<Option<TransportFrame>, Error> = try {
+                    .Ok(session.recv(5_000u64)?)
+                } catch {
+                    err => .Err(err)
+                }
+                let send_res: Result<(), Error> = try {
+                    session.send(.Text { text: "{\"type\":6}\x1e" })?
+                    .Ok(())
+                } catch {
+                    err => .Err(err)
+                }
+                SseSession.close(move session)
+                match (ev_res, send_res) {
+                    (.Ok(ev), .Ok(())) => ev == .Some(.Text { text: "{}\x1e" })
+                    _ => false
+                }
+            } catch {
+                err => {
+                    let _ = err.message
+                    false
+                }
+            }
+            (srv.join_ok(), ok)
+        }
+        assert saw_post
+        assert cli_ok
+    }
+}
+
+test "loopback LpSession performs GET 200, POST, GET 204, and DELETE on stop" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 8i32, reuse_port: false },
+        ) catch { e => { assert "$e" == ""; return } }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) catch { e => { assert "$e" == ""; return } }
+
+        let (saw_delete, cli_ok): (bool, bool) = scope {
+            let srv = fork {
+                try {
+                    // 1: initial GET -> 200 empty
+                    let c1 = std.sys.Net.accept(listener)?
+                    let ok1 = try {
+                        let r1 = lp_read_http_req(c1)?
+                        std.sys.Net.send(c1, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").view_of())?
+                        r1.starts_with("GET ")
+                    } catch {
+                        err => { std.sys.Net.close_quiet(move c1); fail err }
+                    }
+                    std.sys.Net.close_quiet(move c1)
+
+                    // 2: POST -> 200 OK
+                    let c2 = std.sys.Net.accept(listener)?
+                    let ok2 = try {
+                        let r2 = lp_read_http_req(c2)?
+                        std.sys.Net.send(c2, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").view_of())?
+                        r2.starts_with("POST ")
+                    } catch {
+                        err => { std.sys.Net.close_quiet(move c2); fail err }
+                    }
+                    std.sys.Net.close_quiet(move c2)
+
+                    // 3: GET poll -> 200 payload
+                    let c3 = std.sys.Net.accept(listener)?
+                    try {
+                        let _ = lp_read_http_req(c3)?
+                        let body = "{}\x1e"
+                        std.sys.Net.send(c3, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body").view_of())?
+                    } catch {
+                        err => { std.sys.Net.close_quiet(move c3); fail err }
+                    }
+                    std.sys.Net.close_quiet(move c3)
+
+                    // 4: GET poll -> 204 ended
+                    let c4 = std.sys.Net.accept(listener)?
+                    try {
+                        let _ = lp_read_http_req(c4)?
+                        std.sys.Net.send(c4, std.bytes.of_str("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").view_of())?
+                    } catch {
+                        err => { std.sys.Net.close_quiet(move c4); fail err }
+                    }
+                    std.sys.Net.close_quiet(move c4)
+
+                    // 5: DELETE on stop
+                    let c5 = std.sys.Net.accept(listener)?
+                    let is_del = try {
+                        let r5 = lp_read_http_req(c5)?
+                        std.sys.Net.send(c5, std.bytes.of_str("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").view_of())?
+                        r5.starts_with("DELETE ")
+                    } catch {
+                        err => { std.sys.Net.close_quiet(move c5); fail err }
+                    }
+                    std.sys.Net.close_quiet(move c5)
+                    ok1 && ok2 && is_del
+                } catch {
+                    std.sys.IoError { .. } => false
+                    std.Malformed { .. } => false
+                }
+            }
+            let req = TransportOpenRequest {
+                kind: .LongPolling
+                url: "ws://127.0.0.1:$port/chat?id=lp1"
+                http_url: "http://127.0.0.1:$port/chat?id=lp1"
+                protocol: .Json
+                headers: []
+                connect_timeout_ms: 5_000u64
+                long_polling_timeout_ms: 5_000u64
+                max_message_size: .None
+                allow_insecure: true
+                allow_private_ips: true
+            }
+            let ok = try {
+                let session = LpSession.open(req)?
+                session.send(.Text { text: "{\"protocol\":\"json\",\"version\":1}\x1e" })?
+                let f1 = session.recv(5_000u64)?
+                let f2 = session.recv(5_000u64)?
+                session.close()
+                f1 == .Some(.Text { text: "{}\x1e" }) && f2 is .Some(.Closed { clean: true, .. })
+            } catch {
+                err => {
+                    let _ = err.message
+                    false
+                }
+            }
+            (srv.join_ok(), ok)
+        }
+        assert saw_delete
+        assert cli_ok
+    }
+}

@@ -1,0 +1,400 @@
+namespace bsignalr_client
+
+// Pending invocation tracking, completion decoding, and outbound invocation argument builder.
+// Uses `std.SecureMap<str, u64>` + `Vec<PendingEntry>` for HashDoS-safe lookup on invocation IDs.
+
+/// Kind of pending client->server call.
+@derive(Eq, Show, Copy)
+pub enum PendingKind {
+    Unary
+    Stream
+}
+
+/// Bookkeeping entry for one in-flight client->server invocation or server->client stream.
+pub struct PendingEntry {
+    pub invocation_id: str
+    pub kind: PendingKind
+    pub completed: bool
+    pub outcome: Option<bsignalr_protocol.CompletionOutcome>
+    pub error: Option<Error>
+    pub stream_items: Vec<bsignalr_protocol.Payload>
+    pub active: bool
+}
+
+priv fn empty_pending_entry(id: str, kind: PendingKind) -> PendingEntry {
+    PendingEntry {
+        invocation_id: id.clone()
+        kind
+        completed: false
+        outcome: .None
+        error: .None
+        stream_items: []
+        active: true
+    }
+}
+
+/// Tracks all in-flight unary invocations and server->client streams.
+pub struct InvocationRegistry {
+    priv index: std.SecureMap<str, u64>
+    priv entries: Vec<PendingEntry>
+    priv next_id: u64
+}
+
+/// Creates an empty `InvocationRegistry` seeded from `std.sys.Random`.
+pub fn InvocationRegistry.new() -> InvocationRegistry needs { std.sys.Random } fails { Error } {
+    let map: std.SecureMap<str, u64> = try { std.SecureMap.new<str, u64>()? } catch {
+        err => fail Error.configuration("rng", "failed to seed InvocationRegistry: $err")
+    }
+    InvocationRegistry {
+        index: map
+        entries: []
+        next_id: 1u64
+    }
+}
+
+/// Creates a deterministic `InvocationRegistry` seeded with an explicit SipHash key (for pure tests).
+pub fn InvocationRegistry.with_key(key: std.crypto.SipKey) -> InvocationRegistry {
+    InvocationRegistry {
+        index: std.SecureMap.with_key<str, u64>(key)
+        entries: []
+        next_id: 1u64
+    }
+}
+
+priv fn register_kind(mut reg: InvocationRegistry, kind: PendingKind) -> str {
+    let id = "${reg.next_id}"
+    reg.next_id += 1u64
+    let slot = reg.entries.len()
+    reg.entries.push(empty_pending_entry(id, kind))
+    reg.index.insert(id.clone(), slot)
+    id
+}
+
+/// Allocates and registers a pending unary invocation ID.
+pub fn InvocationRegistry.register_unary(mut reg: InvocationRegistry) -> str {
+    register_kind(mut reg, .Unary)
+}
+
+/// Allocates and registers a pending server->client stream ID.
+pub fn InvocationRegistry.register_stream(mut reg: InvocationRegistry) -> str {
+    register_kind(mut reg, .Stream)
+}
+
+/// Number of currently active (uncompleted) entries.
+pub fn InvocationRegistry.pending_count(reg: InvocationRegistry) -> u64 {
+    let count = 0u64
+    for i in 0u64..reg.entries.len() {
+        if reg.entries[i].active && !reg.entries[i].completed {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn duplicate_pending(e: PendingEntry) -> PendingEntry {
+    let copied_items: Vec<bsignalr_protocol.Payload> = Vec.with_capacity(e.stream_items.len())
+    for i in 0u64..e.stream_items.len() {
+        copied_items.push(e.stream_items[i].duplicate())
+    }
+    let out_copy: Option<bsignalr_protocol.CompletionOutcome> = match e.outcome {
+        .Some(o) => .Some(o.duplicate())
+        .None => .None
+    }
+    let err_copy: Option<Error> = match e.error {
+        .Some(er) => .Some(er.duplicate())
+        .None => .None
+    }
+    PendingEntry {
+        invocation_id: e.invocation_id.clone()
+        kind: e.kind
+        completed: e.completed
+        outcome: out_copy
+        error: err_copy
+        stream_items: copied_items
+        active: e.active
+    }
+}
+
+priv fn replace_entry(mut entries: Vec<PendingEntry>, slot: u64, move entry: PendingEntry) {
+    let _ = try { entries.replace(slot, move entry)?; true } catch { std.NotFound { .. } => false }
+}
+
+/// Records an inbound `Completion` message. Returns `true` if the ID matched an active entry.
+pub fn InvocationRegistry.on_completion(
+    mut reg: InvocationRegistry,
+    invocation_id: str,
+    outcome: bsignalr_protocol.CompletionOutcome,
+) -> bool {
+    let .Some(slot) = reg.index.get_cloned_str(invocation_id) else { return false }
+    let entry = duplicate_pending(reg.entries[slot])
+    if !entry.active || entry.completed {
+        return false
+    }
+    entry.completed = true
+    entry.outcome = .Some(outcome.duplicate())
+    replace_entry(mut reg.entries, slot, move entry)
+    true
+}
+
+/// Records an inbound `StreamItem` message. Returns `true` if the ID matched an active stream.
+pub fn InvocationRegistry.on_stream_item(
+    mut reg: InvocationRegistry,
+    invocation_id: str,
+    item: bsignalr_protocol.Payload,
+) -> bool {
+    let .Some(slot) = reg.index.get_cloned_str(invocation_id) else { return false }
+    let entry = duplicate_pending(reg.entries[slot])
+    if !entry.active || entry.completed {
+        return false
+    }
+    entry.stream_items.push(item.duplicate())
+    replace_entry(mut reg.entries, slot, move entry)
+    true
+}
+
+/// Fails all active pending invocations and streams with `err` (on transport drop or close).
+pub fn InvocationRegistry.fail_all(mut reg: InvocationRegistry, err: Error) {
+    for i in 0u64..reg.entries.len() {
+        let entry = duplicate_pending(reg.entries[i])
+        if entry.active && !entry.completed {
+            entry.completed = true
+            entry.error = .Some(err.duplicate())
+            replace_entry(mut reg.entries, i, move entry)
+        }
+    }
+}
+
+/// Cancels and deactivates a pending invocation or stream.
+pub fn InvocationRegistry.cancel(mut reg: InvocationRegistry, invocation_id: str) {
+    let .Some(slot) = reg.index.get_cloned_str(invocation_id) else { return }
+    let entry = duplicate_pending(reg.entries[slot])
+    entry.active = false
+    entry.completed = true
+    replace_entry(mut reg.entries, slot, move entry)
+}
+
+/// Returns and retires a completed unary invocation's outcome or transport error, if ready.
+pub fn InvocationRegistry.take_completion(
+    mut reg: InvocationRegistry,
+    invocation_id: str,
+) -> Option<Result<bsignalr_protocol.CompletionOutcome, Error>> {
+    let .Some(slot) = reg.index.get_cloned_str(invocation_id) else { return .None }
+    let entry = duplicate_pending(reg.entries[slot])
+    if !entry.active || !entry.completed {
+        return .None
+    }
+    let result: Result<bsignalr_protocol.CompletionOutcome, Error> = match entry.error {
+        .Some(e) => .Err(e.duplicate())
+        .None => match entry.outcome {
+            .Some(o) => .Ok(o.duplicate())
+            .None => .Ok(.Void)
+        }
+    }
+    entry.active = false
+    replace_entry(mut reg.entries, slot, move entry)
+    .Some(result)
+}
+
+/// Drains buffered items for `stream_id` in arrival order.
+pub fn InvocationRegistry.drain_stream_items(
+    mut reg: InvocationRegistry,
+    stream_id: str,
+) -> Vec<bsignalr_protocol.Payload> {
+    let .Some(slot) = reg.index.get_cloned_str(stream_id) else { return [] }
+    let entry = duplicate_pending(reg.entries[slot])
+    let items = entry.stream_items
+    entry.stream_items = []
+    replace_entry(mut reg.entries, slot, move entry)
+    items
+}
+
+/// Checks whether a stream has finished and returns its terminal error (if any).
+pub fn InvocationRegistry.stream_status(
+    reg: InvocationRegistry,
+    stream_id: str,
+) -> (bool, Option<Error>) {
+    let .Some(slot) = reg.index.get_cloned_str(stream_id) else { return (true, .None) }
+    let entry = reg.entries[slot]
+    let err_copy: Option<Error> = match entry.error {
+        .Some(e) => .Some(e.duplicate())
+        .None => match entry.outcome {
+            .Some(.Error { message }) => .Some(Error.hub(message))
+            _ => .None
+        }
+    }
+    (entry.completed, err_copy)
+}
+
+/// Decodes a `CompletionOutcome` as a JSON value of type `T`.
+pub fn decode_completion_json<T: std.Json>(
+    outcome: bsignalr_protocol.CompletionOutcome,
+    invocation_id: str,
+) -> T fails { Error } {
+    match outcome {
+        .Error { message } => fail Error.hub(message)
+        .Void => fail Error.serialization(
+            "invocation $invocation_id completed without a result",
+        )
+        .Value { value } => {
+            try {
+                value.decode_json<T>()?
+            } catch {
+                err => fail from_protocol_error(err).context("the result of invocation $invocation_id")
+            }
+        }
+    }
+}
+
+/// Validates a void completion (accepts `Void` or `Value`, fails `Hub` on `Error`).
+pub fn decode_completion_void(
+    outcome: bsignalr_protocol.CompletionOutcome,
+    _invocation_id: str,
+) fails { Error } {
+    match outcome {
+        .Error { message } => fail Error.hub(message)
+        .Void | .Value { .. } => ()
+    }
+}
+
+/// Fluent builder for outbound invocation arguments (matching upstream `ArgumentConfiguration`).
+pub struct ArgumentBuilder {
+    pub args: Vec<bsignalr_protocol.Payload>
+    pub stream_ids: Vec<str>
+    pub headers: Map<str, str>
+}
+
+/// Creates an empty `ArgumentBuilder`.
+pub fn ArgumentBuilder.new() -> ArgumentBuilder {
+    ArgumentBuilder {
+        args: []
+        stream_ids: []
+        headers: Map.new()
+    }
+}
+
+/// Appends a JSON-serialized argument.
+pub fn ArgumentBuilder.add_json<T: std.Json>(mut b: ArgumentBuilder, value: T) {
+    b.args.push(bsignalr_protocol.Payload.from_json(value))
+}
+
+/// Appends a pre-encoded raw JSON argument.
+pub fn ArgumentBuilder.add_raw_json(mut b: ArgumentBuilder, raw: str) {
+    b.args.push(bsignalr_protocol.Payload.json(raw))
+}
+
+/// Appends a pre-encoded MessagePack argument.
+pub fn ArgumentBuilder.add_raw_msgpack(mut b: ArgumentBuilder, bytes: [u8]) {
+    let copied: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        copied.push(bytes[i])
+    }
+    b.args.push(bsignalr_protocol.Payload.msgpack(copied))
+}
+
+/// Attaches a client->server upload stream ID.
+pub fn ArgumentBuilder.add_stream_id(mut b: ArgumentBuilder, stream_id: str) {
+    b.stream_ids.push(stream_id.clone())
+}
+
+/// Adds an invocation header.
+pub fn ArgumentBuilder.with_header(mut b: ArgumentBuilder, name: str, value: str) {
+    b.headers.insert(name.clone(), value.clone())
+}
+
+/// Encodes an outbound `Invocation` (type `1`) frame for the specified hub protocol.
+pub fn encode_invocation_frame(
+    protocol: bsignalr_protocol.HubProtocolKind,
+    target: str,
+    invocation_id: Option<str>,
+    args: [bsignalr_protocol.Payload],
+    stream_ids: [str],
+    headers: Map<str, str>,
+) -> bsignalr_protocol.SerializedFrame fails { Error } {
+    try {
+        let inv = match invocation_id {
+            .Some(id) => {
+                let i = bsignalr_protocol.Invocation.create_single(target, protocol)
+                i.with_invocation_id(id)
+                i
+            }
+            .None => bsignalr_protocol.Invocation.create_multiple(target, protocol)
+        }
+        inv.with_headers(headers)
+        if !stream_ids.is_empty() {
+            let owned_streams: Vec<str> = Vec.with_capacity(stream_ids.len())
+            for k in 0u64..stream_ids.len() {
+                owned_streams.push(stream_ids[k].clone())
+            }
+            inv.with_streams(owned_streams)
+        }
+        for k in 0u64..args.len() {
+            match args[k] {
+                .Json { raw } => inv.with_raw_json_argument(raw)?
+                .MessagePack { bytes } => inv.with_raw_msgpack_argument(bytes.view_of())?
+            }
+        }
+        match protocol {
+            .Json => bsignalr_protocol.outbound_invocation_json(inv)?.frame
+            .MessagePack => {
+                let raw = bsignalr_msgpack.encode_invocation_frame(inv)?
+                bsignalr_protocol.SerializedFrame.binary(raw)
+            }
+        }
+    } catch {
+        err => fail from_protocol_error(err)
+    }
+}
+
+/// Encodes an outbound `StreamInvocation` (type `4`) frame for server->client streaming.
+pub fn encode_stream_invocation_frame(
+    protocol: bsignalr_protocol.HubProtocolKind,
+    target: str,
+    stream_id: str,
+    args: [bsignalr_protocol.Payload],
+    headers: Map<str, str>,
+) -> bsignalr_protocol.SerializedFrame fails { Error } {
+    try {
+        let copied_args: Vec<bsignalr_protocol.Payload> = Vec.with_capacity(args.len())
+        for k in 0u64..args.len() {
+            copied_args.push(args[k].duplicate())
+        }
+        let msg = bsignalr_protocol.HubMessage.StreamInvocation {
+            headers: headers.clone()
+            invocation_id: stream_id.clone()
+            target: target.clone()
+            arguments: copied_args
+            stream_ids: []
+        }
+        match protocol {
+            .Json => {
+                let bytes = bsignalr_protocol.encode_json_hub_message(msg)?
+                bsignalr_protocol.SerializedFrame.json(bytes)
+            }
+            .MessagePack => {
+                let bytes = bsignalr_msgpack.encode_hub_message(msg)?
+                bsignalr_protocol.SerializedFrame.binary(bytes)
+            }
+        }
+    } catch {
+        err => fail from_protocol_error(err)
+    }
+}
+
+/// Encodes an outbound `CancelInvocation` (type `5`) frame.
+pub fn encode_cancel_frame(
+    protocol: bsignalr_protocol.HubProtocolKind,
+    invocation_id: str,
+) -> bsignalr_protocol.SerializedFrame fails { Error } {
+    try {
+        let empty: Map<str, str> = Map.new()
+        match protocol {
+            .Json => bsignalr_protocol.outbound_cancel_json(invocation_id, empty)?.frame
+            .MessagePack => {
+                let bytes = bsignalr_msgpack.encode_cancel_invocation_with_headers(invocation_id, empty)?
+                bsignalr_protocol.SerializedFrame.binary(bytes)
+            }
+        }
+    } catch {
+        err => fail from_protocol_error(err)
+    }
+}

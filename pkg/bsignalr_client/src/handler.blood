@@ -1,0 +1,414 @@
+namespace bsignalr_client
+
+// Idiomatic Blood callback API:
+// 1. `service ClientHandler` — exact contract targeted by `bsignalr_gen`'s `<Client>Dispatcher`.
+// 2. `HubEvent` + `EventStream` (`std.sync.Channel<HubEvent>`) pull API.
+// 3. `CallbackRegistry` — non-capturing `fn` stateless callback table backed by `SecureMap<str, u64>`.
+// Zero stored capturing closures anywhere.
+
+/// Error message sent in Completion when a result-expecting server call received no result.
+pub const MISSING_RESULT_MESSAGE: str = "Client didn't provide a result."
+/// Error message sent in Completion when arguments failed to bind.
+pub const BINDING_FAILURE_MESSAGE: str = "Client failed to parse argument(s)."
+
+/// Strongly-typed server->client callback seam targeted by `bsignalr_gen` (`<Client>Dispatcher`).
+pub service ClientHandler {
+    fn on_invoke(target: str, args: [bsignalr_protocol.Payload]) -> Option<bsignalr_protocol.Payload> fails { bsignalr_protocol.ProtocolError }
+}
+
+/// Default no-op `ClientHandler` returning `None` for every target.
+pub layer NoopClientHandler: ClientHandler {
+    fn on_invoke(_target: str, _args: [bsignalr_protocol.Payload]) -> Option<bsignalr_protocol.Payload> fails { bsignalr_protocol.ProtocolError } {
+        .None
+    }
+}
+
+/// Pull-model event emitted by `SignalRClient` for lifecycle and hub activity.
+@derive(Eq, Show)
+pub enum HubEvent {
+    Connected { connection_id: str }
+    Reconnecting { error: Option<Error> }
+    Reconnected { connection_id: str }
+    Paused
+    Closed { error: Option<Error> }
+    Invocation {
+        target: str
+        invocation_id: Option<str>
+        args: Vec<bsignalr_protocol.Payload>
+    }
+    StreamItem {
+        stream_id: str
+        item: bsignalr_protocol.Payload
+    }
+    Completion {
+        invocation_id: str
+        outcome: bsignalr_protocol.CompletionOutcome
+    }
+}
+
+/// Deep-copies a `HubEvent`.
+pub fn HubEvent.duplicate(ev: HubEvent) -> HubEvent {
+    match ev {
+        .Connected { connection_id } => .Connected { connection_id: connection_id.clone() }
+        .Reconnecting { error } => {
+            let e: Option<Error> = match error {
+                .Some(err) => .Some(err.duplicate())
+                .None => .None
+            }
+            .Reconnecting { error: e }
+        }
+        .Reconnected { connection_id } => .Reconnected { connection_id: connection_id.clone() }
+        .Paused => .Paused
+        .Closed { error } => {
+            let e: Option<Error> = match error {
+                .Some(err) => .Some(err.duplicate())
+                .None => .None
+            }
+            .Closed { error: e }
+        }
+        .Invocation { target, invocation_id, args } => {
+            let inv_id: Option<str> = match invocation_id {
+                .Some(s) => .Some(s.clone())
+                .None => .None
+            }
+            let copied_args: Vec<bsignalr_protocol.Payload> = Vec.with_capacity(args.len())
+            for i in 0u64..args.len() {
+                copied_args.push(args[i].duplicate())
+            }
+            .Invocation { target: target.clone(), invocation_id: inv_id, args: copied_args }
+        }
+        .StreamItem { stream_id, item } => {
+            .StreamItem { stream_id: stream_id.clone(), item: item.duplicate() }
+        }
+        .Completion { invocation_id, outcome } => {
+            .Completion { invocation_id: invocation_id.clone(), outcome: outcome.duplicate() }
+        }
+    }
+}
+
+/// Bounded pull handle over `std.sync.Channel<HubEvent>` for consumer-driven event loops.
+pub linear struct EventStream {
+    priv channel: std.sync.Channel<HubEvent>
+}
+
+/// Creates a bounded `EventStream` with capacity `cap` (minimum 1).
+pub fn EventStream.new(cap: u64) -> EventStream {
+    let real_cap = if cap == 0u64 { 1u64 } else { cap }
+    EventStream { channel: std.sync.Channel.new<HubEvent>(real_cap) }
+}
+
+/// Clones a producer `Sink<HubEvent>` handle feeding this stream.
+pub fn EventStream.sink(s: EventStream) -> std.sync.Sink<HubEvent> {
+    s.channel.sink()
+}
+
+/// Attempts to receive one event without blocking.
+pub fn EventStream.try_next(s: EventStream) -> Option<HubEvent> {
+    match s.channel.try_recv() {
+        .Ok(ev) => .Some(ev)
+        .Err(_) => .None
+    }
+}
+
+/// Waits up to `timeout_ms` for the next event.
+pub fn EventStream.next_timeout(s: EventStream, timeout_ms: u64) -> Option<HubEvent> {
+    let ns = if timeout_ms > std.u64.MAX / 1_000_000u64 {
+        std.u64.MAX
+    } else {
+        timeout_ms * 1_000_000u64
+    }
+    match s.channel.recv_timeout(ns) {
+        .Ok(ev) => .Some(ev)
+        .Err(_) => .None
+    }
+}
+
+/// Blocks until the next event arrives or the channel closes.
+pub fn EventStream.next(s: EventStream) -> HubEvent fails { Error } {
+    try {
+        s.channel.recv()?
+    } catch {
+        std.sync.ChannelClosed { .. } => fail Error.closed_locally()
+    }
+}
+
+/// Closes and releases the underlying channel.
+pub fn EventStream.close(move s: EventStream) {
+    let EventStream { channel } = move s
+    channel.close()
+    channel.release()
+}
+
+/// Registered target entry inside `CallbackRegistry` (zero stored closures or `!Portable` fn pointers).
+@derive(Eq, Show, Copy)
+pub struct CallbackEntry {
+    pub id: u64
+}
+
+/// Case-insensitive registry of client callback target registrations.
+/// Uses `std.SecureMap<str, u64>` + `Vec<Vec<CallbackEntry>>` to protect untrusted server target
+/// keys against HashDoS without storing capturing closures or `!Portable` fn pointers.
+/// Dispatch runs inline second-class closures via `CallbackRegistry.dispatch_with`, or through
+/// `service ClientHandler` (the contract targeted by `bsignalr_gen`).
+pub struct CallbackRegistry {
+    priv index: std.SecureMap<str, u64>
+    priv buckets: Vec<Vec<CallbackEntry>>
+    priv next_id: u64
+}
+
+/// Creates an empty `CallbackRegistry` seeded from `std.sys.Random`.
+pub fn CallbackRegistry.new() -> CallbackRegistry needs { std.sys.Random } fails { Error } {
+    let map: std.SecureMap<str, u64> = try { std.SecureMap.new<str, u64>()? } catch {
+        err => fail Error.configuration("rng", "failed to seed CallbackRegistry: $err")
+    }
+    CallbackRegistry {
+        index: map
+        buckets: []
+        next_id: 1u64
+    }
+}
+
+/// Creates a deterministic `CallbackRegistry` seeded with an explicit SipHash key (for pure tests).
+pub fn CallbackRegistry.with_key(key: std.crypto.SipKey) -> CallbackRegistry {
+    CallbackRegistry {
+        index: std.SecureMap.with_key<str, u64>(key)
+        buckets: []
+        next_id: 1u64
+    }
+}
+
+/// Registers a callback slot for `target` (matched ASCII/Unicode case-insensitively) and returns
+/// its unique registration ID.
+pub fn CallbackRegistry.register(mut reg: CallbackRegistry, target: str) -> u64 {
+    let id = reg.next_id
+    reg.next_id += 1u64
+    let key = bsignalr_protocol.fold_lower(target)
+    let entry = CallbackEntry { id }
+    match reg.index.get_cloned_str(key) {
+        .Some(slot) => {
+            let existing = reg.buckets[slot]
+            let bucket: Vec<CallbackEntry> = Vec.with_capacity(existing.len() + 1u64)
+            for i in 0u64..existing.len() {
+                bucket.push(existing[i])
+            }
+            bucket.push(entry)
+            let _ = reg.buckets.replace(slot, move bucket) catch { std.NotFound { .. } => [] }
+        }
+        .None => {
+            let slot = reg.buckets.len()
+            let bucket: Vec<CallbackEntry> = [entry]
+            reg.buckets.push(move bucket)
+            reg.index.insert(key, slot)
+        }
+    }
+    id
+}
+
+/// Removes all handlers registered for `target`.
+pub fn CallbackRegistry.unregister(mut reg: CallbackRegistry, target: str) {
+    let key = bsignalr_protocol.fold_lower(target)
+    match reg.index.get_cloned_str(key) {
+        .Some(slot) => {
+            let empty: Vec<CallbackEntry> = []
+            let _ = reg.buckets.replace(slot, move empty) catch { std.NotFound { .. } => [] }
+        }
+        .None => ()
+    }
+}
+
+/// Returns whether any handler is registered for `target`.
+pub fn CallbackRegistry.has_handler(reg: CallbackRegistry, target: str) -> bool {
+    let key = bsignalr_protocol.fold_lower(target)
+    match reg.index.get_cloned_str(key) {
+        .Some(slot) => !reg.buckets[slot].is_empty()
+        .None => false
+    }
+}
+
+/// Returns all registered callback IDs for `target` in registration order.
+pub fn CallbackRegistry.ids_for(reg: CallbackRegistry, target: str) -> Vec<u64> {
+    let key = bsignalr_protocol.fold_lower(target)
+    let .Some(slot) = reg.index.get_cloned_str(key) else { return [] }
+    let out: Vec<u64> = Vec.with_capacity(reg.buckets[slot].len())
+    for i in 0u64..reg.buckets[slot].len() {
+        out.push(reg.buckets[slot][i].id)
+    }
+    out
+}
+
+/// Invokes an inline second-class handler closure for every registered ID matching `target`,
+/// returning the first non-`None` client-result payload (or `None`).
+pub fn CallbackRegistry.dispatch_with(
+    reg: CallbackRegistry,
+    target: str,
+    args: [bsignalr_protocol.Payload],
+    on_match: (u64, [bsignalr_protocol.Payload]) -> Result<Option<bsignalr_protocol.Payload>, bsignalr_protocol.ProtocolError>,
+) -> Option<bsignalr_protocol.Payload> fails { bsignalr_protocol.ProtocolError } {
+    let ids = reg.ids_for(target)
+    let result: Option<bsignalr_protocol.Payload> = .None
+    for i in 0u64..ids.len() {
+        match on_match(ids[i], args) {
+            .Ok(opt) => {
+                if result is .None && opt is .Some(_) {
+                    result = opt
+                }
+            }
+            .Err(err) => fail err
+        }
+    }
+    result
+}
+
+/// Context passed to client-result handlers describing a single server invocation.
+pub struct InvocationContext {
+    pub target: str
+    pub invocation_id: Option<str>
+    pub args: Vec<bsignalr_protocol.Payload>
+    pub completed: bool
+    pub outcome: Option<bsignalr_protocol.CompletionOutcome>
+}
+
+/// Builds an `InvocationContext` for an inbound invocation.
+pub fn InvocationContext.new(
+    target: str,
+    invocation_id: Option<str>,
+    move args: Vec<bsignalr_protocol.Payload>,
+) -> InvocationContext {
+    let id_copy: Option<str> = match invocation_id {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    InvocationContext {
+        target: target.clone()
+        invocation_id: id_copy
+        args
+        completed: false
+        outcome: .None
+    }
+}
+
+/// Decodes argument `index` as JSON `T`.
+pub fn InvocationContext.argument_json<T: std.Json>(
+    ctx: InvocationContext,
+    index: u64,
+) -> T fails { Error } {
+    if index >= ctx.args.len() {
+        fail Error.serialization("argument index $index out of range (have ${ctx.args.len()})")
+    }
+    try {
+        ctx.args[index].decode_json<T>()?
+    } catch {
+        err => fail from_protocol_error(err)
+    }
+}
+
+/// Completes a result-expecting server call with a JSON-serializable value.
+pub fn InvocationContext.complete_json<T: std.Json>(
+    mut ctx: InvocationContext,
+    value: T,
+) fails { Error } {
+    if ctx.invocation_id is .None {
+        fail Error.invalid_state("cannot complete a fire-and-forget server invocation")
+    }
+    if ctx.completed {
+        fail Error.invalid_state("server invocation was already completed")
+    }
+    ctx.completed = true
+    ctx.outcome = .Some(.Value { value: bsignalr_protocol.Payload.from_json(value) })
+}
+
+/// Completes a result-expecting server call with an error message.
+pub fn InvocationContext.fail_call(mut ctx: InvocationContext, message: str) fails { Error } {
+    if ctx.invocation_id is .None {
+        fail Error.invalid_state("cannot fail a fire-and-forget server invocation")
+    }
+    if ctx.completed {
+        fail Error.invalid_state("server invocation was already completed")
+    }
+    ctx.completed = true
+    ctx.outcome = .Some(.Error { message: message.clone() })
+}
+
+/// Encodes a client-result `Completion` frame for an inbound server invocation.
+pub fn encode_completion_frame(
+    protocol: bsignalr_protocol.HubProtocolKind,
+    invocation_id: str,
+    outcome: bsignalr_protocol.CompletionOutcome,
+) -> bsignalr_protocol.SerializedFrame fails { Error } {
+    try {
+        match protocol {
+            .Json => {
+                let empty_hdrs: Map<str, str> = Map.new()
+                let out = match outcome {
+                    .Void => bsignalr_protocol.outbound_completion_void_json(invocation_id, empty_hdrs)?
+                    .Value { value } => {
+                        let raw = match value.as_raw_json() {
+                            .Some(r) => r
+                            .None => fail bsignalr_protocol.serialization_err("expected JSON completion payload")
+                        }
+                        bsignalr_protocol.outbound_completion_json(invocation_id, raw, empty_hdrs)?
+                    }
+                    .Error { message } => {
+                        bsignalr_protocol.outbound_completion_error_json(invocation_id, message, empty_hdrs)?
+                    }
+                }
+                out.frame
+            }
+            .MessagePack => {
+                let empty_hdrs: Map<str, str> = Map.new()
+                let bytes = match outcome {
+                    .Void => bsignalr_msgpack.encode_completion_void_with_headers(invocation_id, empty_hdrs)?
+                    .Value { value } => {
+                        let raw = match value.as_raw_msgpack() {
+                            .Some(r) => copy_bytes(r)
+                            .None => fail bsignalr_protocol.serialization_err("expected MessagePack completion payload")
+                        }
+                        bsignalr_msgpack.encode_completion_raw_with_headers(invocation_id, raw.view_of(), empty_hdrs)?
+                    }
+                    .Error { message } => {
+                        bsignalr_msgpack.encode_completion_error_with_headers(invocation_id, message, empty_hdrs)?
+                    }
+                }
+                bsignalr_protocol.SerializedFrame.binary(bytes)
+            }
+        }
+    } catch {
+        err => fail from_protocol_error(err)
+    }
+}
+
+/// Dispatches an inbound server invocation to `service ClientHandler`. When `invocation_id` is
+/// `Some`, always returns the outbound `Completion` frame (`MISSING_RESULT_MESSAGE` if no handler
+/// produced a value).
+pub fn dispatch_server_invocation(
+    protocol: bsignalr_protocol.HubProtocolKind,
+    _registry: CallbackRegistry,
+    target: str,
+    invocation_id: Option<str>,
+    args: [bsignalr_protocol.Payload],
+) -> Option<bsignalr_protocol.SerializedFrame>
+    needs { ClientHandler }
+    fails { Error } {
+    let outcome_opt: Option<bsignalr_protocol.CompletionOutcome> = try {
+        let primary = ClientHandler.on_invoke(target, args)?
+        match primary {
+            .Some(val) => .Some(.Value { value: val })
+            .None => .None
+        }
+    } catch {
+        bsignalr_protocol.ProtocolError.Serialization { message } => {
+            .Some(.Error { message: "$BINDING_FAILURE_MESSAGE ($message)" })
+        }
+        err => .Some(.Error { message: bsignalr_protocol.protocol_error_message(err) })
+    }
+    match invocation_id {
+        .None => .None
+        .Some(inv_id) => {
+            let final_outcome = match outcome_opt {
+                .Some(o) => o
+                .None => bsignalr_protocol.CompletionOutcome.Error { message: MISSING_RESULT_MESSAGE }
+            }
+            .Some(encode_completion_frame(protocol, inv_id, final_outcome)?)
+        }
+    }
+}
