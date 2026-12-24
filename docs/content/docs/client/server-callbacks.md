@@ -21,7 +21,7 @@ BSignalR provides three idiomatic replacements:
 
 The exact `ClientHandler` contract implemented by both hand-written layers and `bsignalr_gen`-emitted `pub layer <Client>Dispatcher: bsignalr_client.ClientHandler needs { <Client> }` layers is:
 
-```blood
+```rust
 pub service ClientHandler {
     fn on_invoke(target: str, args: [bsignalr_protocol.Payload]) -> Option<bsignalr_protocol.Payload> fails { bsignalr_protocol.ProtocolError }
 }

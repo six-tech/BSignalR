@@ -98,7 +98,7 @@ aspire run
 
 ## Install Example
 
-```blood
+```rust
 Dep {
     name: "bsignalr_client"
     source: .Git { url: "https://github.com/six-tech/BSignalR", tag: "v1.2.4", path: "pkg/bsignalr_client" }

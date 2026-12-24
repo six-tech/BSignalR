@@ -17,7 +17,7 @@ blood pkg add github:six-tech/BSignalR@v1.2.0 --path pkg/bsignalr_client
 
 Or add the dependency in `package.blood`:
 
-```blood
+```rust
 Dep {
     name: "bsignalr_client"
     source: .Git { url: "https://github.com/six-tech/BSignalR", tag: "v1.2.0", path: "pkg/bsignalr_client" }
@@ -54,7 +54,7 @@ You can also generate strongly-typed callback dispatchers from `/// @hub_client`
 
 Before opening a live socket, you can verify the exact wire codec purely with `bsignalr_protocol`:
 
-```blood
+```rust
 namespace demo
 
 pub fn round_trip_ping() -> bool fails { bsignalr_protocol.ProtocolError } {

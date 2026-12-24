@@ -37,7 +37,7 @@ The SignalR handshake is **always** JSON terminated by `0x1E`, even when negotia
 
 `Completion.outcome` uses a closed sum type so simultaneous `result` and `error` cannot be represented in memory:
 
-```blood
+```rust
 pub enum CompletionOutcome {
     Void
     Value { value: Payload }
@@ -56,7 +56,7 @@ Key protocol rules enforced by both codecs:
 
 Both layers implement the same `service HubProtocol` interface:
 
-```blood
+```rust
 namespace demo
 
 pub fn encode_both() -> (Vec<u8>, Vec<u8>) fails { bsignalr_protocol.ProtocolError } {

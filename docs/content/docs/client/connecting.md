@@ -25,7 +25,7 @@ By default, the client runs SignalR negotiation before opening a transport:
 4. **Error:** Surfaces the server's error message. Legacy ASP.NET SignalR responses carrying `ProtocolVersion` are rejected explicitly because BSignalR targets ASP.NET Core SignalR only.
 5. **Direct:** Negotiate v1 always uses `?id=<connectionToken>` (never `connectionId`). The client intersects the server's `availableTransports` with its configured `Transports` bitmask and the protocol's `TransferFormat`.
 
-```blood
+```rust
 let parsed: bsignalr_protocol.NegotiateResponse =
     bsignalr_protocol.parse_negotiate_response(body)?
 match bsignalr_protocol.negotiate_outcome_of(parsed) {

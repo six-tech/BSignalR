@@ -16,7 +16,7 @@ Instead of Rust procedural macros (`#[hub]`, `#[hub_method]`, `#[authorize]`, `#
    - `build_hub_descriptor(...)` wiring typed argument decoding, auth metadata, upload streams, and return/stream encoding into `bsignalr_server`'s `HubBuilder`.
    - Strongly-typed server-to-client `<Client>Proxy` structs (`from_client_proxy`, `from_single_client_proxy`, fire-and-forget `send_core`, and client-result `start_invoke`).
    - Strongly-typed client-side callback dispatchers:
-     ```blood
+     ```rust
      pub layer <Client>Dispatcher: bsignalr_client.ClientHandler needs { <Client> } {
          fn on_invoke(target: str, args: [bsignalr_protocol.Payload]) -> Option<bsignalr_protocol.Payload> fails { bsignalr_protocol.ProtocolError }
      }
@@ -35,7 +35,7 @@ Instead of Rust procedural macros (`#[hub]`, `#[hub_method]`, `#[authorize]`, `#
 
 Example annotated hub and client contract:
 
-```blood
+```rust
 /// @hub_client
 pub service ChatClient {
     /// @hub_method("ReceiveMessage")

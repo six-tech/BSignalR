@@ -47,7 +47,7 @@ In Blood `0.0.19`, `blood pkg` rejects `--db` because it does not open a store. 
 
 For tests reading the manifest or fixtures from disk, configure `test_caps: [.Fs, .Env, .Stdio]` in `package.blood` and provide host services explicitly:
 
-```blood
+```rust
 provide { std.sys.SystemFs, std.sys.SystemStdio } {
     // read tests/parity/test-parity-manifest.json
 }

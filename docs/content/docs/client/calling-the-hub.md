@@ -17,7 +17,7 @@ SignalR defines three invocation patterns from client to server, each mapped cle
 
 At the protocol layer, `Invocation` encodes arguments once in the active protocol's format and shares immutable bytes with stateful replay buffers:
 
-```blood
+```rust
 let inv: bsignalr_protocol.Invocation =
     bsignalr_protocol.Invocation.create_single("Add")
         .with_invocation_id("1")

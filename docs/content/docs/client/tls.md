@@ -16,7 +16,7 @@ Rather than compiling `pkg/tls` types into core protocol or public client config
 1. `bsignalr_protocol`, `bsignalr_msgpack`, and `bsignalr_server` remain strictly `caps: []` with zero dependency on `pkg/http` or `pkg/tls`.
 2. `bsignalr_client` hides `pkg/http` and `pkg/tls` completely behind its `service ClientTransport` ACL seam. No `pkg/tls` type appears in `bsignalr_client`'s public API signatures.
 3. `workspace.blood` grants transitive TLS capabilities strictly to `http`:
-   ```blood
+   ```rust
    grants: [
        Grant { via: ["http", "tls"], caps: [.Fs] }
        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }

@@ -66,7 +66,7 @@ next:
 
 `bsignalr_protocol` defines the closed 9-variant `HubMessage` enum (`1..=9`), `CompletionOutcome`, `Handshake`, `NegotiateOutcome`, and `service HubProtocol`. Both `layer JsonHubProtocol` (`0x1E` record separator) and `bsignalr_msgpack.MessagePackHubProtocol` (unsigned 32-bit LEB128 varint prefix, max 5 bytes) satisfy the same `service` contract with `caps: []`.
 
-```blood
+```rust
 let buf: std.bytes.Bytes = std.bytes.Bytes.new()
 buf.push_str("{\"type\":6}\x1e")
 

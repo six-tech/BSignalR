@@ -33,7 +33,7 @@ Without stateful reconnect, every reconnect creates a **new logical connection**
 
 ASP.NET Core 8+ stateful reconnect buffers unacknowledged trackable frames (`1..=5`: `Invocation`, `StreamItem`, `Completion`, `StreamInvocation`, `CancelInvocation`) on both client and server using `bsignalr_protocol.StatefulMessageBuffer` (default `100_000` bytes).
 
-```blood
+```rust
 // StatefulMessageBuffer assigns monotonic sequence IDs starting at 1
 // for trackable message types (1..=5) only.
 let buf: bsignalr_protocol.StatefulMessageBuffer =

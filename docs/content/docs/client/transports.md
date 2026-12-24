@@ -17,7 +17,7 @@ order: 70
 
 Combine transport flags with `.union(...)` or `.with(...)` (Blood structs do not overload `|`):
 
-```blood
+```rust
 let allowed: bsignalr_protocol.Transports =
     bsignalr_protocol.Transports.web_sockets()
         .with(.LongPolling)

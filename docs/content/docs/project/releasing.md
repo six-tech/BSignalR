@@ -27,7 +27,7 @@ blood pkg add github:six-tech/BSignalR@v1.2.0 --path pkg/bsignalr_gen
 
 Or declare the dependency explicitly in `package.blood`:
 
-```blood
+```rust
 Dep {
     name: "bsignalr_client"
     source: .Git { url: "https://github.com/six-tech/BSignalR", tag: "v1.2.0", path: "pkg/bsignalr_client" }

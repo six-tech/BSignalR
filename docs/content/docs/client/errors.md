@@ -25,7 +25,7 @@ Every fallible function in `bsignalr_protocol` and `bsignalr_msgpack` declares `
 
 In Blood `0.0.19` `catch` blocks, qualify error variants explicitly (for example, `ProtocolError.Incomplete`):
 
-```blood
+```rust
 try {
     bsignalr_protocol.parse_handshake_request(buf)?
 } catch {
