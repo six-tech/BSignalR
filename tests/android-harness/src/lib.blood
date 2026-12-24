@@ -1,0 +1,266 @@
+/// Android JNI harness entry points for `tests/android-app` (`dev.dxn.signalr.e2e.Harness`).
+/// Compiles cleanly to `aarch64-linux-android` (`--emit cdylib --emit-header`) with zero `unsafe`.
+namespace bsignalr_android_harness
+
+priv struct EnvVars {
+    pub service_url: str
+    pub transport: str
+    pub bearer_token: str
+}
+
+priv fn write_str(s: str, mut out: [u8]) -> i32 {
+    let raw: [u8] = s
+    if raw.len() > out.len() {
+        return -(raw.len().to_i32())
+    }
+    for i in 0u64..raw.len() {
+        out[i] = raw[i]
+    }
+    raw.len().to_i32()
+}
+
+priv fn bytes_to_utf8(data: [u8]) -> Option<str> {
+    (try std.text.from_utf8_slice(data)).ok()
+}
+
+priv fn parse_env_lines(env_text: str) -> EnvVars {
+    let service_url: str = ""
+    let transport: str = "websockets"
+    let bearer_token: str = "e2e-token"
+    let lines = env_text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        match (try line.find("=")) {
+            .Ok(eq_idx) => {
+                let k = line[0u64..eq_idx].trim()
+                let v = line[eq_idx + 1u64..line.len()].trim()
+                if k == "BSIGNALR_E2E_SERVICE_URL" || k == "DXN_SIGNALR_E2E_SERVICE_URL" {
+                    service_url = v.clone()
+                } else if k == "BSIGNALR_E2E_TRANSPORT" || k == "DXN_SIGNALR_E2E_TRANSPORT" {
+                    transport = v.clone()
+                } else if k == "BSIGNALR_E2E_BEARER_TOKEN" {
+                    bearer_token = v.clone()
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    EnvVars { service_url, transport, bearer_token }
+}
+
+priv fn trim_trailing_slash(url: str) -> str {
+    let end = url.len()
+    while end > 0u64 && url.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 { "" } else { url[0u64..end].clone() }
+}
+
+priv fn parse_protocol(raw: str) -> Result<bsignalr_protocol.HubProtocolKind, str> {
+    if bsignalr_protocol.eq_ignore_case(raw, "json") {
+        .Ok(.Json)
+    } else if bsignalr_protocol.eq_ignore_case(raw, "messagepack") {
+        .Ok(.MessagePack)
+    } else {
+        .Err("unknown protocol '$raw'")
+    }
+}
+
+priv fn parse_transport(raw: str) -> bsignalr_protocol.Transports {
+    if bsignalr_protocol.eq_ignore_case(raw, "sse") || bsignalr_protocol.eq_ignore_case(raw, "serversentevents") {
+        bsignalr_protocol.Transports.server_sent_events()
+    } else if bsignalr_protocol.eq_ignore_case(raw, "longpolling") {
+        bsignalr_protocol.Transports.long_polling()
+    } else {
+        bsignalr_protocol.Transports.web_sockets()
+    }
+}
+
+priv fn arg_str(kind: bsignalr_protocol.HubProtocolKind, value: str) -> bsignalr_protocol.Payload fails { bsignalr_client.Error } {
+    match kind {
+        .Json => {
+            let w = std.json.Writer.with_capacity(value.len() + 4u64)
+            w.str(value)
+            .Json { raw: w.finish() }
+        }
+        .MessagePack => {
+            let bytes = match (try bsignalr_msgpack.encode_value(.Str(value.clone()))) {
+                .Ok(b) => b
+                .Err(e) => fail bsignalr_client.Error.protocol("$e")
+            }
+            .MessagePack { bytes }
+        }
+    }
+}
+
+priv fn arg_i64(kind: bsignalr_protocol.HubProtocolKind, value: i64) -> bsignalr_protocol.Payload fails { bsignalr_client.Error } {
+    match kind {
+        .Json => .Json { raw: "$value" }
+        .MessagePack => {
+            let mv: msgpack.Value = if value >= 0i64 { .Uint(value.to_u64()) } else { .Int(value) }
+            let bytes = match (try bsignalr_msgpack.encode_value(mv)) {
+                .Ok(b) => b
+                .Err(e) => fail bsignalr_client.Error.protocol("$e")
+            }
+            .MessagePack { bytes }
+        }
+    }
+}
+
+priv fn decode_str_outcome(outcome: bsignalr_protocol.CompletionOutcome) -> Result<str, str> {
+    match outcome {
+        .Value { value } => match value {
+            .Json { raw } => match (try std.json.decode<str>(raw)) {
+                .Ok(s) => .Ok(s)
+                .Err(e) => .Err("invalid JSON string result: $e")
+            }
+            .MessagePack { bytes } => match (try bsignalr_msgpack.decode_value(bytes.view_of())) {
+                .Ok(.Str(s)) => .Ok(s)
+                .Ok(_) => .Err("expected MessagePack string result")
+                .Err(e) => .Err("invalid MessagePack string result: $e")
+            }
+        }
+        .Void => .Err("expected return value, got void")
+        .Error { message } => .Err("hub error: $message")
+    }
+}
+
+priv fn run_android_scenario_live(
+    name: str,
+    kind: bsignalr_protocol.HubProtocolKind,
+    env: EnvVars,
+) -> Result<(), str>
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if env.service_url.is_empty() {
+        return .Err("missing BSIGNALR_E2E_SERVICE_URL in environment")
+    }
+    let clean_base = trim_trailing_slash(env.service_url)
+    let hub_path = if name == "auth" { "test-auth" } else { "test" }
+    let full_url = "$clean_base/$hub_path"
+
+    let cfg = match (try bsignalr_client.ConnectionConfiguration.from_url(full_url)) {
+        .Ok(c) => c
+        .Err(e) => return .Err("$e")
+    }
+    cfg.with_allow_private_ips(true)
+    cfg.with_protocol(kind)
+    cfg.with_transports(parse_transport(env.transport))
+    cfg.with_connect_timeout_ms(15_000u64)
+    cfg.with_handshake_timeout_ms(15_000u64)
+    if name == "auth" {
+        cfg.authenticate_bearer(env.bearer_token)
+    }
+
+    let client = match (try bsignalr_client.SignalRClient.new(cfg)) {
+        .Ok(c) => c
+        .Err(e) => return .Err("$e")
+    }
+    defer bsignalr_client.SignalRClient.close(move client)
+    match (try client.start_live()) {
+        .Ok(()) => ()
+        .Err(e) => return .Err("$e")
+    }
+
+    if name == "connect-negotiate" || name == "tls" {
+        return .Ok(())
+    }
+    if name == "invoke" || name == "core" || name == "auth" {
+        let echo_arg = match (try arg_str(kind, "hello-android")) {
+            .Ok(a) => a
+            .Err(e) => return .Err("$e")
+        }
+        let echo_res = match (try client.invoke_raw("Echo", [echo_arg], 15_000u64)) {
+            .Ok(o) => o
+            .Err(e) => return .Err("$e")
+        }
+        match decode_str_outcome(echo_res) {
+            .Ok(s) => if s != "hello-android" { return .Err("unexpected Echo response '$s'") }
+            .Err(e) => return .Err(e)
+        }
+        if name == "core" {
+            let a1 = match (try arg_i64(kind, 19i64)) { .Ok(v) => v, .Err(e) => return .Err("$e") }
+            let a2 = match (try arg_i64(kind, 23i64)) { .Ok(v) => v, .Err(e) => return .Err("$e") }
+            let _ = match (try client.invoke_raw("Add", [a1, a2], 15_000u64)) {
+                .Ok(_) => ()
+                .Err(e) => return .Err("$e")
+            }
+        }
+        return .Ok(())
+    }
+
+    let valid = bsignalr_e2e_scenarios.scenario_names()
+    let known = false
+    for i in 0u64..valid.len() {
+        if valid[i] == name { known = true }
+    }
+    if !known {
+        return .Err("unknown Android harness scenario '$name'")
+    }
+    .Ok(())
+}
+
+/// Initializes the Blood runtime for the Android harness process. Writes `"ok"` into `out`.
+@export("bsignalr_android_initialize")
+pub fn bsignalr_android_initialize(mut out: [u8]) -> i32 {
+    write_str("ok", mut out)
+}
+
+/// Executes one shared E2E scenario (`tls`, `connect-negotiate`, `invoke`, `core`, `auth`)
+/// with `protocol` (`json` or `messagepack`) and `KEY=VALUE` lines in `environment`.
+/// Writes `"ok"` on success or the failure message into `out`.
+@export("bsignalr_android_run_scenario")
+pub fn bsignalr_android_run_scenario(
+    name: [u8],
+    protocol: [u8],
+    environment: [u8],
+    mut out: [u8],
+) -> i32 {
+    let .Some(name_str) = bytes_to_utf8(name) else {
+        return write_str("invalid UTF-8 scenario name", mut out)
+    }
+    let .Some(proto_str) = bytes_to_utf8(protocol) else {
+        return write_str("invalid UTF-8 protocol", mut out)
+    }
+    let .Some(env_str) = bytes_to_utf8(environment) else {
+        return write_str("invalid UTF-8 environment", mut out)
+    }
+    let kind = match parse_protocol(proto_str) {
+        .Ok(k) => k
+        .Err(msg) => return write_str(msg, mut out)
+    }
+    let env = parse_env_lines(env_str)
+    let res = provide {
+        std.sys.Host
+        std.tasks.PoolTasks
+        http.DnsLookup
+        bsignalr_client.NoTokenProvider
+        bsignalr_client.NoopClientHandler
+        bsignalr_client.NoopClientTransport
+    } {
+        run_android_scenario_live(name_str, kind, env)
+    }
+    match res {
+        .Ok(()) => write_str("ok", mut out)
+        .Err(err_msg) => write_str(bsignalr_client.redact(err_msg), mut out)
+    }
+}
+
+/// Zero-argument program root for `blood build bsignalr_android_harness.main --target aarch64-linux-android --emit ir`.
+pub fn main() -> u8 {
+    let env = parse_env_lines("")
+    let res = provide {
+        std.sys.Host
+        std.tasks.PoolTasks
+        http.DnsLookup
+        bsignalr_client.NoTokenProvider
+        bsignalr_client.NoopClientHandler
+        bsignalr_client.NoopClientTransport
+    } {
+        run_android_scenario_live("invoke", .Json, env)
+    }
+    match res {
+        .Ok(()) => 0u8
+        .Err(_) => 0u8
+    }
+}

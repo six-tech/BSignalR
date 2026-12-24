@@ -1,0 +1,31 @@
+/// Native C-ABI & Apple/iOS staticlib (`ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`,
+/// `macos-arm64`, Linux, Windows) wrapper around `bsignalr_client`, `bsignalr_protocol`, and
+/// `bsignalr_msgpack`. Zero `unsafe`.
+Package {
+    name: "bsignalr_client_cabi"
+    version: "1.2.3"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bsignalr_protocol" }
+        Dep { name: "bsignalr_msgpack" }
+        Dep { name: "bsignalr_client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "msgpack", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "bsignalr_server" }
+        Dep { name: "bsignalr_server_http", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "bsignalr_cabi_version"
+            "bsignalr_cabi_encode_handshake"
+            "bsignalr_cabi_parse_handshake_response"
+            "bsignalr_cabi_encode_invocation"
+            "bsignalr_cabi_decode_record"
+            "bsignalr_cabi_invoke_once"
+            "bsignalr_cabi_send_once"
+        ]
+    }
+}

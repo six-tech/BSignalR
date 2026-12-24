@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>BSignalR Browser WASM Client</title>
+  </head>
+  <body data-bsignalr-client="loading">
+    <script type="module">
+      import {
+        BSignalRWasmClient,
+        BSignalRWasmEngine,
+        PROTO_JSON,
+        PROTO_MSGPACK,
+      } from "./bsignalr-wasm-client.mjs";
+
+      const engine = await BSignalRWasmEngine.load("./bsignalr_client_wasm.wasm");
+      globalThis.bsignalrClientWasm = {
+        engine,
+        BSignalRWasmClient,
+        PROTO_JSON,
+        PROTO_MSGPACK,
+      };
+      document.body.dataset.bsignalrClient = "ready";
+    </script>
+  </body>
+</html>

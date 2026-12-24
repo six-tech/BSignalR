@@ -1,0 +1,55 @@
+namespace bsignalr_android_harness
+
+priv fn str_bytes(s: str) -> [u8] {
+    let b: [u8] = s
+    b
+}
+
+priv fn zero_buf(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        v.push(0u8)
+    }
+    v
+}
+
+test "android harness initialize returns ok" {
+    let out = zero_buf(64u64)
+    let n = bsignalr_android_initialize(mut out.items.slice_mut(0u64, 64u64))
+    assert(n == 2i32)
+    let s = match (try std.text.from_utf8_slice(out.view_of()[0u64..2u64])) {
+        .Ok(t) => t
+        .Err(_) => ""
+    }
+    assert(s == "ok")
+}
+
+test "android harness rejects unknown protocol and missing url" {
+    let out1 = zero_buf(256u64)
+    let n1 = bsignalr_android_run_scenario(
+        str_bytes("invoke"),
+        str_bytes("xml"),
+        str_bytes("BSIGNALR_E2E_SERVICE_URL=http://127.0.0.1:9999"),
+        mut out1.items.slice_mut(0u64, 256u64),
+    )
+    assert(n1 > 0i32)
+    let s1 = match (try std.text.from_utf8_slice(out1.view_of()[0u64..n1.to_u64()])) {
+        .Ok(t) => t
+        .Err(_) => ""
+    }
+    assert(s1.contains("unknown protocol"))
+
+    let out2 = zero_buf(256u64)
+    let n2 = bsignalr_android_run_scenario(
+        str_bytes("invoke"),
+        str_bytes("json"),
+        str_bytes(""),
+        mut out2.items.slice_mut(0u64, 256u64),
+    )
+    assert(n2 > 0i32)
+    let s2 = match (try std.text.from_utf8_slice(out2.view_of()[0u64..n2.to_u64()])) {
+        .Ok(t) => t
+        .Err(_) => ""
+    }
+    assert(s2.contains("missing BSIGNALR_E2E_SERVICE_URL"))
+}

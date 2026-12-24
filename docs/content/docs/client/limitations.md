@@ -1,11 +1,15 @@
 ---
 title: Limitations
-description: Honest inventory of Blood 0.0.19 caveats (unaudited pkg/tls, IPv4-only pkg/http dialers, Windows reuse_port, single-owner WebSockets) and excluded upstream dXn.SignalR crates and platforms.
+description: Honest inventory of Blood 0.0.19 caveats (unaudited pkg/tls, IPv4-only pkg/http dialers, Windows reuse_port, single-owner WebSockets), platform support, and remaining excluded unsafe/HTTP3 features.
 group: Client
 order: 120
 ---
 
-This page documents known Blood `0.0.19` platform caveats, intentional differences from `dXn.SignalR v1.2.0`, and upstream crates/features that are **not** ported to BSignalR.
+This page documents known Blood `0.0.19` platform caveats, supported cross-platform targets, and the remaining `dXn.SignalR v1.2.0` components that are **not** ported to BSignalR because they depend on `unsafe` platform bindings or HTTP/3.
+
+## Supported platforms
+
+BSignalR supports **Native (Windows, macOS, Linux)**, **Web / Browser WASM** (`pkg/bsignalr_client_wasm`), **iOS / Apple** (`pkg/bsignalr_client_cabi` staticlib + SwiftPM wrapper), **Android** (`tests/android-harness` JNI + `tests/android-app`), and **Cloudflare Workers & SQLite Durable Objects** (`pkg/bsignalr_cloudflare`). See [Platforms (Native, Web/WASM, iOS, Android, Cloudflare)](./platforms.md) for build and integration instructions.
 
 ## Blood `0.0.19` runtime and library caveats
 
@@ -19,24 +23,21 @@ This page documents known Blood `0.0.19` platform caveats, intentional differenc
 - **HTTP/1.1-only `pkg/http` server:** `pkg/http` in Blood `0.0.19` does not implement HTTP/2 Extended `CONNECT` (RFC 8441) WebSockets or HTTP/3.
 - **Pure `SecureMap` seeding:** `std.SecureMap.new()` requires `Random`; pure `caps: []` packages (`bsignalr_server`) use `std.SecureMap.with_key(SipKey)` seeded by the host layer (e.g., `std.crypto.SipKey.random()` in `bsignalr_server_http`).
 - **Deep MessagePack skipping:** `pkg/msgpack`'s `Reader.skip_value()` is depth-limited, so `bsignalr_msgpack` implements an iterative constant-stack marker skipper to pass the 100,000-level nesting parity test.
+- **Mobile & WASM build toolchains:** Linking `ios-arm64`/`ios-sim-arm64` staticlibs requires macOS + Xcode SDKs (`BLOOD_IOS_SDK` / `BLOOD_IOS_SIMULATOR_SDK`); linking Android `.so` libraries requires Android NDK r26+ (`ANDROID_NDK_HOME`); linking `wasm32-unknown-unknown` on Ubuntu 24.04 requires `clang-19` / `lld-19` (`wasm-ld-19`).
 
-## Excluded upstream crates and platforms
+## Excluded upstream components
 
-To keep BSignalR strictly zero-`unsafe`, idiomatic Blood, and focused on the native stack, these `dXn.SignalR v1.2.0` components are intentionally excluded:
+To keep BSignalR strictly zero-`unsafe` and HTTP/1.1-native in Blood `0.0.19`, only these three `dXn.SignalR v1.2.0` components are excluded:
 
 | Upstream component | Why excluded |
 | --- | --- |
-| **Browser WASM transport** (`web-sys`, `gloo-net`, `dxn-signalr-client` `wasm32`) | Browser WebAssembly JS interop is outside Blood `0.0.19`'s native target scope. |
-| **Cloudflare Workers / Durable Objects** (`dxn-signalr-cloudflare`) | Depends on `worker`/`wasm-bindgen`/DO SQLite JS bindings. |
-| **Android JNI harness & test app** | Requires Android NDK, Gradle, and JVM `rustls-platform-verifier` integration. |
 | **Windows SSPI / NTLM integrated auth** (`sspi.rs`, `ntlm.rs`) | Upstream `sspi.rs` contains `17` `unsafe` blocks; BSignalR enforces zero `unsafe`. |
 | **OS proxy discovery & PAC JS engine** (`os_proxy.rs`, `pac.rs`, `boa_engine`) | Upstream `os_proxy.rs` contains `26` `unsafe` blocks and embeds the Boa JavaScript engine. |
 | **Experimental HTTP/3 (`quinn`/`h3`) & HTTP/2 RFC 8441** | Blood `0.0.19` `pkg/http` implements HTTP/1.1 only; no QUIC/h3 or h2 Extended `CONNECT` stack is shipped. |
 
 ## Testing and API notes
 
-- BSignalR is verified against local loopback IPv4 sockets and deterministic `Tasks.Deterministic` + `SimClock` tests rather than .NET Aspire or external cloud services.
-- Physical mobile devices, Kerberos domains, proxy auto-config scripts, and browser engines are outside the scope of this workspace.
-- Install packages from Git tags via `blood pkg add github:six-tech/BSignalR@v1.2.0 --path pkg/<name>`.
+- BSignalR is verified across pure Blood unit/parity tests, loopback IPv4 tests, deterministic `Tasks.Deterministic` + `SimClock` tests, Aspire `17.0.1` + `.NET 10` bidirectional E2E & performance benchmarks (`dotnet/BSignalR.E2E.Tests`), Cloudflare `workerd` Durable Objects tests (`tools-node`), and live Playwright Chromium WASM client tests.
+- Install packages from Git tags via `blood pkg add github:six-tech/BSignalR@v1.2.3 --path pkg/<name>`.
 
 Next: switch to the [Server guide](../server/getting-started.md) to build and host hubs in Blood.

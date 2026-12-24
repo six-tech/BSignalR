@@ -97,8 +97,10 @@ jobs:
           set -euo pipefail
           (cd tests/wasm-fixture && blood build bsignalr_wasm_fixture --target wasm32-unknown-unknown --emit cdylib -o bsignalr_wasm_fixture.wasm && ls -lh bsignalr_wasm_fixture.wasm)
           pnpm --dir tools-node install --frozen-lockfile
+          node pkg/bsignalr_client_wasm/build.mjs
           node tests/cloudflare-fixture/build.mjs
           pnpm --dir tools-node test:workerd
+          pnpm --dir tools-node exec playwright install --with-deps chromium
 
       - name: Run official @microsoft/signalr JS client interop vs blood-test-server & workerd
         run: |
@@ -117,6 +119,10 @@ jobs:
           set +e
           BSIGNALR_E2E_SERVICE_URL="$BURL" BSIGNALR_E2E_SERVER="blood" pnpm --dir tools-node test:interop
           BRC=$?
+          if [ "$BRC" -eq 0 ]; then
+            BSIGNALR_E2E_SERVICE_URL="$BURL" pnpm --dir tools-node test:wasm-smoke
+            BRC=$?
+          fi
           set -e
           kill "$BPID" 2>/dev/null || true
           wait "$BPID" 2>/dev/null || true

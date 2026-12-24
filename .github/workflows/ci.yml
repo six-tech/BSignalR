@@ -30,13 +30,24 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Ensure Clang 16+ (Linux)
+      - name: Ensure Clang 19+ & LLD 19+ (Linux)
         if: runner.os == 'Linux'
         run: |
-          if ! command -v clang >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y clang
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19
+          sudo ln -sf /usr/bin/clang-19 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-19 /usr/local/bin/clang++
+          if [ -x /usr/bin/wasm-ld-19 ]; then
+            sudo ln -sf /usr/bin/wasm-ld-19 /usr/local/bin/wasm-ld
           fi
+          if [ -x /usr/bin/ld.lld-19 ]; then
+            sudo ln -sf /usr/bin/ld.lld-19 /usr/local/bin/ld.lld
+          fi
+          echo "CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
+          echo "CXX=/usr/bin/clang++-19" >> "$GITHUB_ENV"
           clang --version
+          wasm-ld --version || true
 
       - name: Cache Blood toolchain
         id: blood-cache
@@ -66,3 +77,22 @@ jobs:
           blood lint
           blood test --all-reaching
           blood test --release --all-reaching
+
+      - name: Cross-target build verification (WASM & Android IR on Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          mkdir -p pkg/bsignalr_client_wasm/dist artifacts-temp/ci
+          blood build bsignalr_client_wasm --target wasm32-unknown-unknown --emit cdylib -o pkg/bsignalr_client_wasm/dist/bsignalr_client_wasm.wasm
+          ls -lh pkg/bsignalr_client_wasm/dist/bsignalr_client_wasm.wasm
+          blood build bsignalr_android_harness.main --target aarch64-linux-android --emit ir -o artifacts-temp/ci/android_harness.ll
+          ls -lh artifacts-temp/ci/android_harness.ll
+
+      - name: Cross-target build verification (iOS Simulator staticlib & header on macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts-temp/ci
+          export BLOOD_IOS_SIMULATOR_SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          blood build bsignalr_client_cabi --target ios-sim-arm64 --emit staticlib --emit-header artifacts-temp/ci/bsignalr_cabi.h -o artifacts-temp/ci/libbsignalr_client_cabi.a
+          ls -lh artifacts-temp/ci/libbsignalr_client_cabi.a artifacts-temp/ci/bsignalr_cabi.h

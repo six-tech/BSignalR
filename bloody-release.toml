@@ -1,5 +1,5 @@
 # BloodyRelease configuration for BSignalR.
-# Keeps all 33 workspace members aligned on a single vX.Y.Z tag;
+# Keeps all 36 workspace members aligned on a single vX.Y.Z tag;
 # existing `.github/workflows/release.yml` publishes GitHub Releases.
 
 [workspace]
@@ -46,6 +46,14 @@ name = "bsignalr_cloudflare"
 version_group = "bsignalr"
 
 [[package]]
+name = "bsignalr_client_wasm"
+version_group = "bsignalr"
+
+[[package]]
+name = "bsignalr_client_cabi"
+version_group = "bsignalr"
+
+[[package]]
 name = "blood_test_server"
 version_group = "bsignalr"
 changelog_update = false
@@ -62,6 +70,11 @@ changelog_update = false
 
 [[package]]
 name = "bsignalr_e2e_scenarios"
+version_group = "bsignalr"
+changelog_update = false
+
+[[package]]
+name = "bsignalr_android_harness"
 version_group = "bsignalr"
 changelog_update = false
 

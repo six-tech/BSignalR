@@ -1,0 +1,542 @@
+/// C-ABI & iOS/Apple staticlib (`--emit staticlib --emit-header`) exports for BSignalR.
+/// Zero `unsafe`: exposes both full native `SignalRClient` one-shot invocations and pure
+/// protocol framing helpers for custom Apple `URLSessionWebSocketTask` bridges.
+namespace bsignalr_client_cabi
+
+priv const PROTO_JSON: u32 = 0u32
+priv const PROTO_MSGPACK: u32 = 1u32
+
+priv const TRANSPORT_AUTO: u32 = 0u32
+priv const TRANSPORT_WEBSOCKETS: u32 = 1u32
+priv const TRANSPORT_SSE: u32 = 2u32
+priv const TRANSPORT_LONG_POLLING: u32 = 3u32
+
+priv fn proto_from_code(code: u32) -> bsignalr_protocol.HubProtocolKind {
+    if code == PROTO_MSGPACK { .MessagePack } else { .Json }
+}
+
+priv fn transports_from_code(code: u32) -> bsignalr_protocol.Transports {
+    if code == TRANSPORT_WEBSOCKETS {
+        bsignalr_protocol.Transports.web_sockets()
+    } else if code == TRANSPORT_SSE {
+        bsignalr_protocol.Transports.server_sent_events()
+    } else if code == TRANSPORT_LONG_POLLING {
+        bsignalr_protocol.Transports.long_polling()
+    } else {
+        bsignalr_protocol.Transports.all()
+    }
+}
+
+priv fn write_slice(src: [u8], mut out: [u8]) -> i32 {
+    if src.len() > out.len() {
+        return -(src.len().to_i32())
+    }
+    for i in 0u64..src.len() {
+        out[i] = src[i]
+    }
+    src.len().to_i32()
+}
+
+priv fn write_str(s: str, mut out: [u8]) -> i32 {
+    let raw: [u8] = s
+    write_slice(raw, mut out)
+}
+
+priv fn bytes_to_utf8(data: [u8]) -> Option<str> {
+    (try std.text.from_utf8_slice(data)).ok()
+}
+
+priv fn json_cursor_to_msgpack_value(c: std.json.Cursor) -> msgpack.Value fails { std.json.Bad } {
+    match c.kind()? {
+        .Null => .Nil
+        .Bool => .Bool(c.as_bool()?)
+        .Number => {
+            let raw_b = c.raw()?
+            let is_float = std.bytes.find_byte(raw_b, 0u64, raw_b.len(), 0x2Eu8) < raw_b.len()
+                || std.bytes.find_byte(raw_b, 0u64, raw_b.len(), 0x65u8) < raw_b.len()
+                || std.bytes.find_byte(raw_b, 0u64, raw_b.len(), 0x45u8) < raw_b.len()
+            if is_float {
+                .F64(c.as_f64()?)
+            } else if raw_b.len() > 0u64 && raw_b[0] == 0x2Du8 {
+                .Int(c.as_i64()?)
+            } else {
+                .Uint(c.as_u64()?)
+            }
+        }
+        .Str => .Str(c.as_str()?)
+        .Array => {
+            let items: Vec<msgpack.Value> = []
+            let cur = c
+            loop {
+                let .Some(el) = cur.next_elem()? else { break }
+                items.push(json_cursor_to_msgpack_value(el)?)
+            }
+            .Array(move items)
+        }
+        .Object => {
+            let entries: Vec<msgpack.Entry> = []
+            let cur = c
+            loop {
+                let .Some(f) = cur.next_field()? else { break }
+                let k = std.json.key_str(f.key_raw)?
+                let v = json_cursor_to_msgpack_value(f.value)?
+                entries.push(msgpack.Entry { key: .Str(k), value: move v })
+            }
+            .Map(move entries)
+        }
+    }
+}
+
+priv fn write_msgpack_value_as_json(mut w: std.json.Writer, val: msgpack.Value) {
+    match val {
+        .Nil => w.null()
+        .Bool(b) => w.bool(b)
+        .Int(n) => w.i64(n)
+        .Uint(u) => w.u64(u)
+        .F32(f) => w.f64(f.to_f64())
+        .F64(f) => w.f64(f)
+        .Str(s) => w.str(s)
+        .Bin(bytes) => {
+            let b64 = std.enc.base64_str(bytes.view_of(), .Standard)
+            w.str(b64)
+        }
+        .Array(items) => {
+            w.begin_array()
+            for i in 0u64..items.len() {
+                write_msgpack_value_as_json(mut w, items[i])
+            }
+            w.end_array()
+        }
+        .Map(entries) => {
+            w.begin_object()
+            for i in 0u64..entries.len() {
+                let k_str: str = match entries[i].key {
+                    .Str(s) => s.clone()
+                    .Int(n) => "$n"
+                    .Uint(u) => "$u"
+                    _ => ""
+                }
+                w.key(k_str)
+                write_msgpack_value_as_json(mut w, entries[i].value)
+            }
+            w.end_object()
+        }
+        .Ext(ext) => {
+            let b64 = std.enc.base64_str(ext.data.view_of(), .Standard)
+            w.str(b64)
+        }
+        .Timestamp(ts) => {
+            w.i64(ts.seconds)
+        }
+    }
+}
+
+priv fn write_payload_as_json(mut w: std.json.Writer, p: bsignalr_protocol.Payload) {
+    match p {
+        .Json { raw } => {
+            let _ok: bool = try { w.raw(raw)?; true } catch { std.json.Bad { .. } => { w.null(); false } }
+        }
+        .MessagePack { bytes } => {
+            match (try bsignalr_msgpack.decode_value(bytes.view_of())) {
+                .Ok(v) => write_msgpack_value_as_json(mut w, v)
+                .Err(_) => w.null()
+            }
+        }
+    }
+}
+
+priv fn parse_args_for_protocol(
+    kind: bsignalr_protocol.HubProtocolKind,
+    args_json: [u8],
+) -> Option<Vec<bsignalr_protocol.Payload>> {
+    if args_json.is_empty() {
+        return .Some([])
+    }
+    let out: Vec<bsignalr_protocol.Payload> = []
+    let ok: bool = try {
+        let outer = std.json.Cursor.new(args_json)
+        let .Some(doc) = outer.next_doc()? else { return .Some([]) }
+        if doc.kind()? != .Array {
+            return .None
+        }
+        let cur = doc
+        loop {
+            let .Some(el) = cur.next_elem()? else { break }
+            match kind {
+                .Json => {
+                    let rb = el.raw()?
+                    let s = match (try std.text.from_utf8_slice(rb)) {
+                        .Ok(t) => t
+                        .Err(_) => return .None
+                    }
+                    out.push(.Json { raw: s })
+                }
+                .MessagePack => {
+                    let mv = json_cursor_to_msgpack_value(el)?
+                    let encoded = match (try bsignalr_msgpack.encode_value(mv)) {
+                        .Ok(b) => b
+                        .Err(_) => return .None
+                    }
+                    out.push(.MessagePack { bytes: encoded })
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if ok { .Some(move out) } else { .None }
+}
+
+priv fn run_invoke_once(
+    url: str,
+    transport_code: u32,
+    kind: bsignalr_protocol.HubProtocolKind,
+    target: str,
+    args: Vec<bsignalr_protocol.Payload>,
+    bearer_token: str,
+    timeout_ms: u64,
+) -> Result<bsignalr_protocol.CompletionOutcome, str>
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientHandler, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let eff_timeout = if timeout_ms == 0u64 { 15_000u64 } else { timeout_ms }
+    let cfg = match (try bsignalr_client.ConnectionConfiguration.from_url(url)) {
+        .Ok(c) => c
+        .Err(e) => return .Err("$e")
+    }
+    cfg.with_allow_private_ips(true)
+    cfg.with_protocol(kind)
+    cfg.with_transports(transports_from_code(transport_code))
+    cfg.with_connect_timeout_ms(eff_timeout)
+    cfg.with_handshake_timeout_ms(eff_timeout)
+    if !bearer_token.is_empty() {
+        cfg.authenticate_bearer(bearer_token)
+    }
+    let client = match (try bsignalr_client.SignalRClient.new(cfg)) {
+        .Ok(c) => c
+        .Err(e) => return .Err("$e")
+    }
+    defer bsignalr_client.SignalRClient.close(move client)
+    match (try client.start_live()) {
+        .Ok(()) => ()
+        .Err(e) => return .Err("$e")
+    }
+    match (try client.invoke_raw(target, args.view_of(), eff_timeout)) {
+        .Ok(outcome) => .Ok(outcome)
+        .Err(e) => .Err("$e")
+    }
+}
+
+priv fn run_send_once(
+    url: str,
+    transport_code: u32,
+    kind: bsignalr_protocol.HubProtocolKind,
+    target: str,
+    args: Vec<bsignalr_protocol.Payload>,
+    bearer_token: str,
+    timeout_ms: u64,
+) -> Result<(), str>
+    needs { bsignalr_client.AccessTokenProvider, bsignalr_client.ClientTransport, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let eff_timeout = if timeout_ms == 0u64 { 15_000u64 } else { timeout_ms }
+    let cfg = match (try bsignalr_client.ConnectionConfiguration.from_url(url)) {
+        .Ok(c) => c
+        .Err(e) => return .Err("$e")
+    }
+    cfg.with_allow_private_ips(true)
+    cfg.with_protocol(kind)
+    cfg.with_transports(transports_from_code(transport_code))
+    cfg.with_connect_timeout_ms(eff_timeout)
+    cfg.with_handshake_timeout_ms(eff_timeout)
+    if !bearer_token.is_empty() {
+        cfg.authenticate_bearer(bearer_token)
+    }
+    let client = match (try bsignalr_client.SignalRClient.new(cfg)) {
+        .Ok(c) => c
+        .Err(e) => return .Err("$e")
+    }
+    defer bsignalr_client.SignalRClient.close(move client)
+    match (try client.start_live()) {
+        .Ok(()) => ()
+        .Err(e) => return .Err("$e")
+    }
+    match (try client.send_raw(target, args.view_of())) {
+        .Ok(()) => .Ok(())
+        .Err(e) => .Err("$e")
+    }
+}
+
+/// Returns the BSignalR C-ABI version (`1`).
+@export("bsignalr_cabi_version")
+pub fn bsignalr_cabi_version() -> u32 {
+    1u32
+}
+
+/// Encodes a SignalR `HandshakeRequest` (`{"protocol":"json"|"messagepack","version":v}\x1e`).
+@export("bsignalr_cabi_encode_handshake")
+pub fn bsignalr_cabi_encode_handshake(proto_code: u32, version: u32, mut out: [u8]) -> i32 {
+    let name = bsignalr_protocol.protocol_name(proto_from_code(proto_code))
+    let ver = if version == 0u32 { 1u32 } else { version }
+    let frame = bsignalr_protocol.HandshakeRequest.with_version(name, ver).to_json_frame()
+    write_slice(frame.bytes_view(), mut out)
+}
+
+/// Parses a SignalR `HandshakeResponse`. Returns consumed bytes (`> 0`), `0` if incomplete,
+/// or `-1` on error (writing UTF-8 details into `err_out`).
+@export("bsignalr_cabi_parse_handshake_response")
+pub fn bsignalr_cabi_parse_handshake_response(data: [u8], mut err_out: [u8]) -> i32 {
+    let sep = std.bytes.find_byte(data, 0u64, data.len(), bsignalr_protocol.RECORD_SEPARATOR_BYTE)
+    if sep >= data.len() {
+        return 0i32
+    }
+    match (try bsignalr_protocol.parse_handshake_response_message(data)) {
+        .Ok(parsed) => match parsed.response.error {
+            .Some(msg) => {
+                let _ = write_str(msg, mut err_out)
+                -1i32
+            }
+            .None => (sep + 1u64).to_i32()
+        }
+        .Err(err) => {
+            let _ = write_str("$err", mut err_out)
+            -1i32
+        }
+    }
+}
+
+/// Encodes a framed SignalR `Invocation` (`0x1E` JSON or varint MessagePack).
+@export("bsignalr_cabi_encode_invocation")
+pub fn bsignalr_cabi_encode_invocation(
+    proto_code: u32,
+    inv_id: [u8],
+    target: [u8],
+    args_json: [u8],
+    mut out: [u8],
+) -> i32 {
+    let kind = proto_from_code(proto_code)
+    let .Some(tgt_str) = bytes_to_utf8(target) else { return -1i32 }
+    let inv_opt: Option<str> = if inv_id.is_empty() {
+        .None
+    } else {
+        match bytes_to_utf8(inv_id) {
+            .Some(s) => .Some(s)
+            .None => return -1i32
+        }
+    }
+    let .Some(args) = parse_args_for_protocol(kind, args_json) else { return -1i32 }
+    let msg: bsignalr_protocol.HubMessage = .Invocation {
+        headers: Map.new()
+        invocation_id: inv_opt
+        target: tgt_str
+        arguments: move args
+        stream_ids: []
+    }
+    let res = match kind {
+        .Json => try bsignalr_protocol.encode_json_hub_message(msg)
+        .MessagePack => try bsignalr_msgpack.encode_hub_message(msg)
+    }
+    match res {
+        .Ok(bytes) => write_slice(bytes.view_of(), mut out)
+        .Err(_) => -1i32
+    }
+}
+
+/// Decodes one complete framed SignalR record into a canonical JSON envelope in `out_json`.
+@export("bsignalr_cabi_decode_record")
+pub fn bsignalr_cabi_decode_record(proto_code: u32, framed: [u8], mut out_json: [u8]) -> i32 {
+    let kind = proto_from_code(proto_code)
+    let decoded_res: Result<bsignalr_protocol.InboundMessage, bsignalr_protocol.ProtocolError> = match kind {
+        .Json => {
+            let end = if !framed.is_empty() && framed[framed.len() - 1u64] == bsignalr_protocol.RECORD_SEPARATOR_BYTE {
+                framed.len() - 1u64
+            } else {
+                framed.len()
+            }
+            let .Some(text) = bytes_to_utf8(framed[0u64..end]) else { return -1i32 }
+            try bsignalr_protocol.decode_json(text)
+        }
+        .MessagePack => {
+            let .Ok(.Some(v)) = (try bsignalr_protocol.try_parse_varint_at(framed, 0u64)) else {
+                return -1i32
+            }
+            if v.consumed + v.length > framed.len() {
+                return -1i32
+            }
+            try bsignalr_msgpack.decode_messagepack(framed[v.consumed..v.consumed + v.length])
+        }
+    }
+    let decoded = match decoded_res {
+        .Ok(d) => d
+        .Err(_) => return -1i32
+    }
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    match decoded {
+        .Other { code } => w.field_u64("type", code.to_u64())
+        .Message { message } => match message {
+            .Invocation { invocation_id, target, arguments, .. } => {
+                w.field_u64("type", 1u64)
+                if invocation_id is .Some(id) { w.field_str("invocationId", id) }
+                w.field_str("target", target)
+                w.key("arguments")
+                w.begin_array()
+                for i in 0u64..arguments.len() {
+                    write_payload_as_json(mut w, arguments[i])
+                }
+                w.end_array()
+            }
+            .StreamItem { invocation_id, item, .. } => {
+                w.field_u64("type", 2u64)
+                w.field_str("invocationId", invocation_id)
+                w.key("item")
+                write_payload_as_json(mut w, item)
+            }
+            .Completion { invocation_id, outcome, .. } => {
+                w.field_u64("type", 3u64)
+                w.field_str("invocationId", invocation_id)
+                match outcome {
+                    .Void => ()
+                    .Value { value } => {
+                        w.field_bool("hasResult", true)
+                        w.key("result")
+                        write_payload_as_json(mut w, value)
+                    }
+                    .Error { message: err_msg } => w.field_str("error", err_msg)
+                }
+            }
+            .Ping => w.field_u64("type", 6u64)
+            .Close { error, allow_reconnect } => {
+                w.field_u64("type", 7u64)
+                if error is .Some(err_msg) { w.field_str("error", err_msg) }
+                if allow_reconnect is .Some(ar) { w.field_bool("allowReconnect", ar) }
+            }
+            .Ack { sequence_id } => {
+                w.field_u64("type", 8u64)
+                w.field_i64("sequenceId", sequence_id)
+            }
+            .Sequence { sequence_id } => {
+                w.field_u64("type", 9u64)
+                w.field_i64("sequenceId", sequence_id)
+            }
+            .StreamInvocation { invocation_id, target, .. } => {
+                w.field_u64("type", 4u64)
+                w.field_str("invocationId", invocation_id)
+                w.field_str("target", target)
+            }
+            .CancelInvocation { invocation_id, .. } => {
+                w.field_u64("type", 5u64)
+                w.field_str("invocationId", invocation_id)
+            }
+        }
+    }
+    w.end_object()
+    let out_bytes = w.finish_bytes()
+    write_slice(out_bytes.view_of(), mut out_json)
+}
+
+/// Connects to `url` using the full native Blood `SignalRClient`, invokes `target` with JSON
+/// array `args_json`, and writes `{"ok":true,"hasResult":...,"result":...}` or
+/// `{"ok":false,"error":"..."}` into `out_json`.
+/// Returns written bytes (`>= 0`), or `-needed` if `out_json` is too small.
+@export("bsignalr_cabi_invoke_once")
+pub fn bsignalr_cabi_invoke_once(
+    url: [u8],
+    transport_code: u32,
+    proto_code: u32,
+    target: [u8],
+    args_json: [u8],
+    bearer_token: [u8],
+    timeout_ms: u64,
+    mut out_json: [u8],
+) -> i32 {
+    let kind = proto_from_code(proto_code)
+    let .Some(url_str) = bytes_to_utf8(url) else { return -1i32 }
+    let .Some(tgt_str) = bytes_to_utf8(target) else { return -1i32 }
+    let .Some(tok_str) = bytes_to_utf8(bearer_token) else { return -1i32 }
+    let .Some(args) = parse_args_for_protocol(kind, args_json) else { return -1i32 }
+
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    let invoke_res = provide {
+        std.sys.Host
+        std.tasks.PoolTasks
+        http.DnsLookup
+        bsignalr_client.NoTokenProvider
+        bsignalr_client.NoopClientHandler
+        bsignalr_client.NoopClientTransport
+    } {
+        run_invoke_once(url_str, transport_code, kind, tgt_str, args, tok_str, timeout_ms)
+    }
+    match invoke_res {
+        .Ok(outcome) => match outcome {
+            .Void => {
+                w.field_bool("ok", true)
+                w.field_bool("hasResult", false)
+            }
+            .Value { value } => {
+                w.field_bool("ok", true)
+                w.field_bool("hasResult", true)
+                w.key("result")
+                write_payload_as_json(mut w, value)
+            }
+            .Error { message } => {
+                w.field_bool("ok", false)
+                w.field_str("error", message)
+            }
+        }
+        .Err(err_msg) => {
+            w.field_bool("ok", false)
+            w.field_str("error", bsignalr_client.redact(err_msg))
+        }
+    }
+    w.end_object()
+    let out_bytes = w.finish_bytes()
+    write_slice(out_bytes.view_of(), mut out_json)
+}
+
+/// Connects to `url` using the full native Blood `SignalRClient` and sends a fire-and-forget
+/// invocation to `target`. Returns `0` on success or `-1` on error (writing UTF-8 error details
+/// to `err_out`).
+@export("bsignalr_cabi_send_once")
+pub fn bsignalr_cabi_send_once(
+    url: [u8],
+    transport_code: u32,
+    proto_code: u32,
+    target: [u8],
+    args_json: [u8],
+    bearer_token: [u8],
+    timeout_ms: u64,
+    mut err_out: [u8],
+) -> i32 {
+    let kind = proto_from_code(proto_code)
+    let .Some(url_str) = bytes_to_utf8(url) else {
+        let _ = write_str("invalid UTF-8 url", mut err_out)
+        return -1i32
+    }
+    let .Some(tgt_str) = bytes_to_utf8(target) else {
+        let _ = write_str("invalid UTF-8 target", mut err_out)
+        return -1i32
+    }
+    let .Some(tok_str) = bytes_to_utf8(bearer_token) else {
+        let _ = write_str("invalid UTF-8 bearer token", mut err_out)
+        return -1i32
+    }
+    let .Some(args) = parse_args_for_protocol(kind, args_json) else {
+        let _ = write_str("invalid JSON args", mut err_out)
+        return -1i32
+    }
+    let send_res = provide {
+        std.sys.Host
+        std.tasks.PoolTasks
+        http.DnsLookup
+        bsignalr_client.NoTokenProvider
+        bsignalr_client.NoopClientTransport
+    } {
+        run_send_once(url_str, transport_code, kind, tgt_str, args, tok_str, timeout_ms)
+    }
+    match send_res {
+        .Ok(()) => 0i32
+        .Err(err_msg) => {
+            let _ = write_str(bsignalr_client.redact(err_msg), mut err_out)
+            -1i32
+        }
+    }
+}

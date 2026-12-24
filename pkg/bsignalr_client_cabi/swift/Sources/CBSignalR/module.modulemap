@@ -1,0 +1,4 @@
+module CBSignalR {
+    header "include/bsignalr_cabi.h"
+    export *
+}

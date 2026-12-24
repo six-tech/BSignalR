@@ -1,0 +1,27 @@
+/// Zero-`unsafe` SignalR Hub Protocol & Browser WASM client engine compiled to `wasm32-unknown-unknown` (`--emit cdylib`).
+Package {
+    name: "bsignalr_client_wasm"
+    version: "1.2.3"
+    caps: []
+    deps: [
+        Dep { name: "bsignalr_protocol" }
+        Dep { name: "bsignalr_msgpack" }
+        Dep { name: "msgpack", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "bsignalr_wasm_version"
+            "bsignalr_wasm_encode_handshake"
+            "bsignalr_wasm_parse_handshake_response"
+            "bsignalr_wasm_parse_negotiate"
+            "bsignalr_wasm_split_record"
+            "bsignalr_wasm_encode_invocation"
+            "bsignalr_wasm_encode_stream_invocation"
+            "bsignalr_wasm_encode_cancel"
+            "bsignalr_wasm_encode_ping"
+            "bsignalr_wasm_encode_close"
+            "bsignalr_wasm_encode_ack"
+            "bsignalr_wasm_decode_record"
+        ]
+    }
+}

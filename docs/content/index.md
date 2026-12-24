@@ -4,15 +4,17 @@ description: Native ASP.NET Core SignalR stack for Blood with zero unsafe code, 
 eyebrow: Full-stack SignalR for Blood
 headline: SignalR protocol, server, client, and codegen in Blood.
 lede: >-
-  BSignalR ports the native stack of dXn.SignalR v1.2.0 (e466ef53) to Blood 0.0.19 as a
-  six-package capability-isolated workspace. Keep wire codecs and the Sans-I/O server state machine
-  pure at caps: [], isolate live HTTP/WebSocket networking behind service seams, and generate
-  deterministic hub descriptors and typed proxies with bsignalr_gen.
+  BSignalR ports dXn.SignalR v1.2.0 (e466ef53) to Blood 0.0.19 as a capability-isolated workspace
+  targeting Native (Windows, macOS, Linux), Web/Browser WASM, iOS (Swift/XCFramework), Android
+  (JNI), and Cloudflare Workers & SQLite Durable Objects. Keep wire codecs and the Sans-I/O server
+  state machine pure at caps: [], isolate live HTTP/WebSocket networking behind service seams, and
+  generate deterministic hub descriptors and typed proxies with bsignalr_gen.
 install: |-
-  blood pkg add github:six-tech/BSignalR@v1.2.0 --path pkg/bsignalr_client
+  blood pkg add github:six-tech/BSignalR@v1.2.3 --path pkg/bsignalr_client
 facts:
-  - { label: Blood, value: "0.0.19 (6-package workspace)" }
-  - { label: Capabilities, value: "caps: [] on protocol, msgpack, server" }
+  - { label: Blood, value: "0.0.19 (9 library packages)" }
+  - { label: Targets, value: "Native, Web/WASM, iOS, Android, Cloudflare" }
+  - { label: Capabilities, value: "caps: [] on protocol, msgpack, server, wasm, cf" }
   - { label: Protocols, value: "JSON (0x1E) and MessagePack (LEB128)" }
   - { label: Transports, value: "WebSockets, SSE, Long Polling" }
   - { label: Unsafe code, value: "none" }
@@ -50,14 +52,14 @@ features:
   - title: Native HTTP/1.1 host
     text: "bsignalr_server_http runs WsServer over pkg/http Outcome.Upgrade Duplex streams plus SSE, Long Polling, /negotiate, and /refresh, using ListenOptions.reuse_port: false for Windows reliability."
     link: ./docs/server/transports-and-http-host.md
-  - title: Honest security and platform notes
-    text: Blood pkg/tls and std.crypto are pre-alpha and unaudited, and pkg/http client dialers are IPv4-only in 0.0.19. Both caveats and excluded upstream targets are documented plainly.
-    link: ./docs/client/limitations.md
+  - title: Multi-platform targets (WASM, iOS, Android, Cloudflare)
+    text: Compile the same zero-unsafe Blood core to Browser WASM (bsignalr_client_wasm), iOS staticlibs & SwiftPM (bsignalr_client_cabi), Android JNI (tests/android-harness), and Cloudflare Workers & SQLite Durable Objects (bsignalr_cloudflare).
+    link: ./docs/client/platforms.md
 next:
   - { title: Client guide, text: "Install bsignalr_client, connect, invoke hubs, and receive callbacks.", link: ./docs/client/getting-started.md }
+  - { title: Multi-platform guide, text: "Build and run BSignalR on Native, Web/WASM, iOS, Android, and Cloudflare Workers.", link: ./docs/client/platforms.md }
   - { title: Server guide, text: "Build hubs by hand or with bsignalr_gen and host them over HTTP/1.1.", link: ./docs/server/getting-started.md }
-  - { title: Architecture, text: "Explore the 6-package dependency DAG, capabilities, and service seams.", link: ./docs/project/architecture.md }
-  - { title: Limitations, text: "Unaudited TLS, IPv4 dialers, Windows options, and excluded upstream crates.", link: ./docs/client/limitations.md }
+  - { title: Architecture, text: "Explore the workspace dependency DAG, capabilities, and service seams.", link: ./docs/project/architecture.md }
 ---
 
 ## One protocol contract, two wire formats

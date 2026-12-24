@@ -1,0 +1,68 @@
+namespace bsignalr_client_wasm
+
+test "wasm_handshake_encode_and_parse_roundtrip" {
+    assert bsignalr_wasm_version() == 1u32
+    let buf: [u8; 64] = [0u8; 64]
+    let n = bsignalr_wasm_encode_handshake(0u32, 1u32, mut buf)
+    assert n > 0i32
+    let hs_str = std.text.from_utf8_slice(buf[0u64..n.to_u64()])?
+    assert hs_str == "{\"protocol\":\"json\",\"version\":1}\x1e"
+
+    let mp_n = bsignalr_wasm_encode_handshake(1u32, 1u32, mut buf)
+    let mp_str = std.text.from_utf8_slice(buf[0u64..mp_n.to_u64()])?
+    assert mp_str == "{\"protocol\":\"messagepack\",\"version\":1}\x1e"
+
+    let err_buf: [u8; 128] = [0u8; 128]
+    let ok_resp: [u8] = "{}\x1e{\"type\":6}\x1e"
+    assert bsignalr_wasm_parse_handshake_response(ok_resp, mut err_buf) == 3i32
+
+    let bad_resp: [u8] = "{\"error\":\"denied\"}\x1e"
+    assert bsignalr_wasm_parse_handshake_response(bad_resp, mut err_buf) == -1i32
+}
+
+test "wasm_json_and_msgpack_invocation_encode_and_decode" {
+    let out: [u8; 256] = [0u8; 256]
+    let dec: [u8; 512] = [0u8; 512]
+    let id: [u8] = "1"
+    let tgt: [u8] = "Add"
+    let args: [u8] = "[19,23]"
+
+    // JSON round-trip
+    let jn = bsignalr_wasm_encode_invocation(0u32, id, tgt, args, mut out)
+    assert jn > 0i32
+    assert bsignalr_wasm_split_record(0u32, out[0u64..jn.to_u64()]) == jn
+    let dn = bsignalr_wasm_decode_record(0u32, out[0u64..jn.to_u64()], mut dec)
+    assert dn > 0i32
+    let dj = std.text.from_utf8_slice(dec[0u64..dn.to_u64()])?
+    assert dj.contains("\"type\":1")
+    assert dj.contains("\"target\":\"Add\"")
+    assert dj.contains("[19,23]")
+
+    // MessagePack round-trip
+    let mn = bsignalr_wasm_encode_invocation(1u32, id, tgt, args, mut out)
+    assert mn > 0i32
+    assert bsignalr_wasm_split_record(1u32, out[0u64..mn.to_u64()]) == mn
+    let mdn = bsignalr_wasm_decode_record(1u32, out[0u64..mn.to_u64()], mut dec)
+    assert mdn > 0i32
+    let mdj = std.text.from_utf8_slice(dec[0u64..mdn.to_u64()])?
+    assert mdj.contains("\"type\":1")
+    assert mdj.contains("\"target\":\"Add\"")
+    assert mdj.contains("[19,23]")
+}
+
+test "wasm_parse_negotiate_v1_and_redirect" {
+    let out: [u8; 512] = [0u8; 512]
+    let v1: [u8] = "{\"negotiateVersion\":1,\"connectionId\":\"cid-1\",\"connectionToken\":\"tok-1\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\",\"Binary\"]}]}"
+    let n = bsignalr_wasm_parse_negotiate(v1, mut out)
+    assert n > 0i32
+    let s = std.text.from_utf8_slice(out[0u64..n.to_u64()])?
+    assert s.contains("\"kind\":\"v1\"")
+    assert s.contains("\"connectionToken\":\"tok-1\"")
+
+    let redir: [u8] = "{\"url\":\"http://127.0.0.1:5000/test\",\"accessToken\":\"abc\"}"
+    let rn = bsignalr_wasm_parse_negotiate(redir, mut out)
+    assert rn > 0i32
+    let rs = std.text.from_utf8_slice(out[0u64..rn.to_u64()])?
+    assert rs.contains("\"kind\":\"redirect\"")
+    assert rs.contains("\"accessToken\":\"abc\"")
+}

@@ -12,3 +12,10 @@ obj/
 .vs/
 .idea/
 .wrangler/
+pkg/bsignalr_client_wasm/dist/
+pkg/bsignalr_client_cabi/dist/
+tests/android-harness/dist/
+tests/android-app/.gradle/
+tests/android-app/app/build/
+tests/android-app/build/
+tests/android-app/local.properties

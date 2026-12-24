@@ -1,0 +1,80 @@
+namespace bsignalr_client_cabi
+
+priv fn str_bytes(s: str) -> [u8] {
+    let b: [u8] = s
+    b
+}
+
+priv fn zero_buf(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        v.push(0u8)
+    }
+    v
+}
+
+test "cabi version and handshake" {
+    assert(bsignalr_cabi_version() == 1u32)
+    let out = zero_buf(128u64)
+    let n = bsignalr_cabi_encode_handshake(0u32, 1u32, mut out.items.slice_mut(0u64, 128u64))
+    assert(n > 0i32)
+    let text = match (try std.text.from_utf8_slice(out.view_of()[0u64..n.to_u64()])) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    assert(text == "{\"protocol\":\"json\",\"version\":1}\u{001e}")
+
+    let err_buf = zero_buf(128u64)
+    let consumed = bsignalr_cabi_parse_handshake_response(str_bytes("{}\u{001e}"), mut err_buf.items.slice_mut(0u64, 128u64))
+    assert(consumed == 3i32)
+}
+
+test "cabi encode decode json and msgpack" {
+    let enc_json = zero_buf(512u64)
+    let n_json = bsignalr_cabi_encode_invocation(
+        0u32,
+        str_bytes("1"),
+        str_bytes("Echo"),
+        str_bytes("[\"ios-ok\"]"),
+        mut enc_json.items.slice_mut(0u64, 512u64),
+    )
+    assert(n_json > 0i32)
+
+    let dec_json = zero_buf(512u64)
+    let dn_json = bsignalr_cabi_decode_record(
+        0u32,
+        enc_json.view_of()[0u64..n_json.to_u64()],
+        mut dec_json.items.slice_mut(0u64, 512u64),
+    )
+    assert(dn_json > 0i32)
+    let s_json = match (try std.text.from_utf8_slice(dec_json.view_of()[0u64..dn_json.to_u64()])) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    assert(s_json.contains("\"target\":\"Echo\""))
+    assert(s_json.contains("\"ios-ok\""))
+
+    let enc_mp = zero_buf(512u64)
+    let n_mp = bsignalr_cabi_encode_invocation(
+        1u32,
+        str_bytes("2"),
+        str_bytes("Add"),
+        str_bytes("[19,23]"),
+        mut enc_mp.items.slice_mut(0u64, 512u64),
+    )
+    assert(n_mp > 0i32)
+
+    let dec_mp = zero_buf(512u64)
+    let dn_mp = bsignalr_cabi_decode_record(
+        1u32,
+        enc_mp.view_of()[0u64..n_mp.to_u64()],
+        mut dec_mp.items.slice_mut(0u64, 512u64),
+    )
+    assert(dn_mp > 0i32)
+    let s_mp = match (try std.text.from_utf8_slice(dec_mp.view_of()[0u64..dn_mp.to_u64()])) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    assert(s_mp.contains("\"target\":\"Add\""))
+    assert(s_mp.contains("[19,23]"))
+}
