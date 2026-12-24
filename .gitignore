@@ -19,3 +19,4 @@ tests/android-app/.gradle/
 tests/android-app/app/build/
 tests/android-app/build/
 tests/android-app/local.properties
+todo/
