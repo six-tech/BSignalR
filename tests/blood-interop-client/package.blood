@@ -2,7 +2,7 @@
 /// against `BSignalR.TestService` or `blood-test-server`.
 Package {
     name: "blood_interop_client"
-    version: "1.2.3"
+    version: "1.2.4"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "bsignalr_protocol" }

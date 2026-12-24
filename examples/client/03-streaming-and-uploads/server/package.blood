@@ -1,7 +1,7 @@
 /// BSignalR client example 03 server: streaming ticks, batch uploads, and client-result approvals.
 Package {
     name: "ex_client_03_server"
-    version: "1.2.3"
+    version: "1.2.4"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "bsignalr_protocol" }

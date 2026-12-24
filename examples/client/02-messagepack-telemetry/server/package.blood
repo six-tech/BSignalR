@@ -1,7 +1,7 @@
 /// BSignalR client example 02 server: binary MessagePack IoT telemetry hub.
 Package {
     name: "ex_client_02_server"
-    version: "1.2.3"
+    version: "1.2.4"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "bsignalr_protocol" }

@@ -3,7 +3,7 @@
 /// `dev.dxn.signalr.e2e.Harness` calls into these `@export` C-ABI entry points.
 Package {
     name: "bsignalr_android_harness"
-    version: "1.2.3"
+    version: "1.2.4"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

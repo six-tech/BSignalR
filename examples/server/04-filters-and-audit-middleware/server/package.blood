@@ -1,7 +1,7 @@
 /// BSignalR example server 04: composed 3-stage HubFilter middleware chain.
 Package {
     name: "ex_server_04_server"
-    version: "1.2.3"
+    version: "1.2.4"
     entry: "ex_server_04_server.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

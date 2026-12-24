@@ -2,6 +2,15 @@
 
 All notable changes to `BSignalR` are documented in this file.
 
+## [1.2.4](https://github.com/six-tech/BSignalR/compare/v1.2.3...v1.2.4) - 2026-12-24
+
+### Features
+
+- **Web / Browser WASM client (`pkg/bsignalr_client_wasm`):** pure `caps: []`, zero-`unsafe` `wasm32-unknown-unknown` `--emit cdylib` SignalR client engine + JS transport bridge (`bsignalr-wasm-client.mjs`) supporting WebSockets (JSON & MessagePack, negotiated + `skipNegotiation`), Server-Sent Events (JSON), Long Polling (JSON), streaming, groups, and Bearer auth; verified live in Node Vitest and Playwright Chromium.
+- **iOS / Apple C-ABI staticlib & SwiftPM wrapper (`pkg/bsignalr_client_cabi`):** zero-`unsafe` C-ABI library targeting `ios-arm64`, `ios-sim-arm64`, and `maccatalyst-arm64` (`--emit staticlib --emit-header`) with generated `bsignalr_cabi.h`, SwiftPM `BSignalRClient`, XCFramework script, and macOS CI verification.
+- **Android JNI harness & test app (`tests/android-harness`, `tests/android-app`):** zero-`unsafe` Blood harness targeting `aarch64-linux-android` (`--emit cdylib`), thin NDK C JNI bridge, build script, and Gradle instrumentation app.
+- **Documentation & README:** added [Platforms guide](docs/content/docs/client/platforms.md), updated [Limitations](docs/content/docs/client/limitations.md) and [Architecture](docs/content/docs/project/architecture.md), and added `.NET 10` vs `BSignalR` performance comparison tables in `README.md`.
+
 ## [1.2.3](https://github.com/six-tech/BSignalR/compare/v1.2.2...v1.2.3) - 2026-12-23
 
 ### Other

@@ -1,7 +1,7 @@
 /// BSignalR MessagePack Hub Protocol and 5-byte max LEB128 varint framing.
 Package {
     name: "bsignalr_msgpack"
-    version: "1.2.3"
+    version: "1.2.4"
     caps: []
     test_caps: [.Fs, .Env, .Stdio]
     deps: [

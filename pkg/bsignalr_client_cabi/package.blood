@@ -3,7 +3,7 @@
 /// `bsignalr_msgpack`. Zero `unsafe`.
 Package {
     name: "bsignalr_client_cabi"
-    version: "1.2.3"
+    version: "1.2.4"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

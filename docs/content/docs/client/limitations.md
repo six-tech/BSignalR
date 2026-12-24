@@ -38,6 +38,6 @@ To keep BSignalR strictly zero-`unsafe` and HTTP/1.1-native in Blood `0.0.19`, o
 ## Testing and API notes
 
 - BSignalR is verified across pure Blood unit/parity tests, loopback IPv4 tests, deterministic `Tasks.Deterministic` + `SimClock` tests, Aspire `17.0.1` + `.NET 10` bidirectional E2E & performance benchmarks (`dotnet/BSignalR.E2E.Tests`), Cloudflare `workerd` Durable Objects tests (`tools-node`), and live Playwright Chromium WASM client tests.
-- Install packages from Git tags via `blood pkg add github:six-tech/BSignalR@v1.2.3 --path pkg/<name>`.
+- Install packages from Git tags via `blood pkg add github:six-tech/BSignalR@v1.2.4 --path pkg/<name>`.
 
 Next: switch to the [Server guide](../server/getting-started.md) to build and host hubs in Blood.

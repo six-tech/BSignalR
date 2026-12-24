@@ -1,7 +1,7 @@
 /// BSignalR client example 01 client: multi-user live chat room client and dashboard host.
 Package {
     name: "ex_client_01_client"
-    version: "1.2.3"
+    version: "1.2.4"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "bsignalr_protocol" }

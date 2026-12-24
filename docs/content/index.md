@@ -10,7 +10,7 @@ lede: >-
   state machine pure at caps: [], isolate live HTTP/WebSocket networking behind service seams, and
   generate deterministic hub descriptors and typed proxies with bsignalr_gen.
 install: |-
-  blood pkg add github:six-tech/BSignalR@v1.2.3 --path pkg/bsignalr_client
+  blood pkg add github:six-tech/BSignalR@v1.2.4 --path pkg/bsignalr_client
 facts:
   - { label: Blood, value: "0.0.19 (9 library packages)" }
   - { label: Targets, value: "Native, Web/WASM, iOS, Android, Cloudflare" }

@@ -1,7 +1,7 @@
 /// BSignalR client example 03 client: streaming download, upload batching, and risk-approval callback host.
 Package {
     name: "ex_client_03_client"
-    version: "1.2.3"
+    version: "1.2.4"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "bsignalr_protocol" }

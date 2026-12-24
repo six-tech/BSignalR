@@ -1,7 +1,7 @@
 /// BSignalR example client 04: HubFilter audit and rate-limit playground dashboard.
 Package {
     name: "ex_server_04_client"
-    version: "1.2.3"
+    version: "1.2.4"
     entry: "ex_server_04_client.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
